@@ -27,6 +27,8 @@ const (
 type Hub struct {
 	mu                        sync.Mutex
 	generation                uint64
+	finished                  bool   // advanced by finishGeneration, not an external Reset
+	lastPublished             uint64 // generation with a complete fragment
 	producer                  uint8
 	splitter                  fmp4.Splitter
 	init                      []byte
@@ -57,6 +59,7 @@ func (h *Hub) Reset(reason error) uint64 {
 
 func (h *Hub) reset(reason error) {
 	h.generation++
+	h.finished = false
 	h.producer = 0
 	h.splitter = fmp4.Splitter{}
 	h.init, h.gop, h.gopBytes = nil, nil, 0
@@ -73,7 +76,20 @@ func (h *Hub) finishGeneration(gen uint64, reason error) {
 	defer h.mu.Unlock()
 	if h.generation == gen {
 		h.reset(reason)
+		h.finished = true
 	}
+}
+
+// claimNext accepts a Runner that already called finishGeneration, but never
+// takes over a replacement producer or a generation reserved by Reset.
+func (h *Hub) claimNext(gen uint64) (published, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.finished || h.generation != gen+1 || h.producer != 0 {
+		return false, false
+	}
+	h.finished = false
+	return h.lastPublished == gen, true
 }
 
 func (h *Hub) Feed(generation uint64, data []byte) error {
@@ -148,6 +164,7 @@ func (h *Hub) FeedRemote(generation uint64, init, fragment []byte) error {
 }
 
 func (h *Hub) publish(fragment []byte) {
+	h.lastPublished = h.generation
 	if !fmp4.StartsWithNonSync(fragment) || len(h.gop) == 0 {
 		h.gop = nil
 		h.gopBytes = 0
