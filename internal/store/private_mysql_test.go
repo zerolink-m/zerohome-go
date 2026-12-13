@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -86,10 +87,19 @@ func TestPrivateMySQL(t *testing.T) {
 	if err := admin.QueryRowContext(ctx, `SELECT @@skip_networking AND @@socket = ? AND @@datadir = ?`, socket, filepath.Join(dir, "data")+"/").Scan(&isolated); err != nil || !isolated {
 		t.Fatalf("cannot verify private server: %v", err)
 	}
+	t.Run("cluster_lease", func(t *testing.T) {
+		cfg := mysql.NewConfig()
+		cfg.User, cfg.Net, cfg.Addr = "root", "unix", socket
+		t.Setenv("ZEROHOME_LEASE_TEST_MYSQL_DSN", cfg.FormatDSN())
+		TestClusterLeaseMySQL(t)
+	})
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T, context.Context, *sql.DB)
 	}{
+		{"camera_patch", testCameraPatchMySQL},
+		{"switch_patch", testSwitchPatchMySQL},
+		{"connection_create", testCreateDisabledConnectionMySQL},
 		{"connection_patch", testConnectionPatchMySQL},
 		{"user_delete", testDeleteUserMySQL},
 		{"switch_read", testSwitchReadsMySQL},
@@ -120,6 +130,87 @@ func mysqlWant(t *testing.T, db *sql.DB, query string, want string) {
 	if err := db.QueryRowContext(t.Context(), query).Scan(&got); err != nil || got != want {
 		t.Fatalf("%s: got %q, want %q (%v)", query, got, want, err)
 	}
+}
+
+func testCameraPatchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	// Reuse the account, invitation and resource fixtures for both device types.
+	setupSwitchMySQL(t, ctx, db)
+	mysqlExec(t, db, `ALTER TABLE users ADD allowrecord SMALLINT NOT NULL DEFAULT 0`)
+	mysqlExec(t, db, `CREATE TABLE cams (id INT PRIMARY KEY, owner INT NOT NULL, connection_resource_id INT, name VARCHAR(255),
+		enabled SMALLINT DEFAULT 1, notify SMALLINT DEFAULT 1, record SMALLINT DEFAULT 1, record_type VARCHAR(32), record_metadata JSON,
+		onvif_enabled SMALLINT DEFAULT 1, onvif_snapshot_enabled SMALLINT DEFAULT 1, onvif_ptz_enabled SMALLINT DEFAULT 1,
+		protocol VARCHAR(32), address VARCHAR(255), port INT DEFAULT 554, path VARCHAR(255) DEFAULT '',
+		username VARCHAR(255) DEFAULT '', password VARCHAR(255) DEFAULT '', control_protocol VARCHAR(32), control_address VARCHAR(255),
+		control_port INT, control_username VARCHAR(255), control_password VARCHAR(255), last_used BIGINT, last_used_by INT,
+		last_watched BIGINT, last_watched_by INT, updated_at BIGINT DEFAULT 20, added_at BIGINT DEFAULT 10)`)
+	mysqlExec(t, db, `INSERT INTO cams (id,owner,connection_resource_id,name) VALUES
+		(1,1,NULL,'first'),(2,1,NULL,'second'),(3,1,4,'imported'),(4,4,NULL,'invited'),(5,4,NULL,'hidden')`)
+	mysqlExec(t, db, `INSERT INTO invitations VALUES (8,'cams',4,'OWNER@example.invalid','accepted',1)`)
+	s := Store{DB: db}
+	owner := Principal{UserID: 1, Role: "user"}
+	name := "new name"
+	now := time.Unix(99, 0)
+	edits := []CameraPatchItem{
+		{ID: 1, Patch: CameraPatch{Name: &name, Disable: true, DisableNotification: true}},
+		{ID: 2, Patch: CameraPatch{DisableRecording: true, DisableONVIF: true, DisableONVIFSnapshot: true, DisableONVIFPTZ: true}},
+		{ID: 3, Patch: CameraPatch{Disable: true}}, {ID: 4, Patch: CameraPatch{Disable: true}}, {ID: 5, Patch: CameraPatch{Disable: true}},
+	}
+	const original = `SELECT COUNT(*) FROM cams WHERE enabled=1 AND notify=1 AND record=1 AND updated_at=20`
+	if got, err := s.PatchCameras(ctx, owner, edits, false, now); err != ErrCameraRecordingNotAllowed || got != nil {
+		t.Fatalf("record permission: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, original, "5")
+	mysqlExec(t, db, `UPDATE users SET allowrecord=1 WHERE id=1`)
+	mysqlExec(t, db, `CREATE TRIGGER reject_second BEFORE UPDATE ON cams FOR EACH ROW BEGIN IF OLD.id=2 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'; END IF; END`)
+	if got, err := s.PatchCameras(ctx, owner, edits, true, now); err == nil || got != nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("expected second SQL write to fail: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, original, "5")
+	mysqlExec(t, db, `DROP TRIGGER reject_second`)
+	got, err := s.PatchCameras(ctx, owner, edits, true, now)
+	if err != nil || len(got) != 5 || !got[0].Changed || got[0].Camera.Name != name || got[0].Camera.Enabled != 0 || got[0].Camera.CameraOwnerMetadata == nil || got[0].Camera.Notify != 0 ||
+		!got[1].Changed || got[1].Camera.Record != 0 || got[1].Camera.ONVIFEnabled != 0 || got[1].Camera.ONVIFSnapshotEnabled != 0 || got[1].Camera.ONVIFPTZEnabled != 0 ||
+		got[2].Err != ErrImportedCameraReadOnly || got[3].Err != ErrCameraNotManageable || got[4].Err != ErrCameraNotFound {
+		t.Fatalf("partial camera patch: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM cams WHERE updated_at=99`, "1,2")
+}
+
+func testSwitchPatchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	setupSwitchMySQL(t, ctx, db)
+	mysqlExec(t, db, `UPDATE switches SET notify=1 WHERE id=10`)
+	s := Store{DB: db}
+	owner := Principal{UserID: 1, Role: "user"}
+	guest := Principal{UserID: 2, Role: "user"}
+	name := "new name"
+	now := time.Unix(99, 0)
+	edits := []SwitchEdit{
+		{ID: 10, Patch: SwitchPatch{Name: &name, Disable: true, DisableNotification: true}},
+		{ID: 30, Patch: SwitchPatch{Disable: true}},
+		{ID: 50, Patch: SwitchPatch{Disable: true}},
+		{ID: 11, Patch: SwitchPatch{Name: &name}},
+	}
+	if got, err := s.PatchSwitches(ctx, guest, edits, true, now); err != nil || len(got) != 4 || got[0].Err != ErrSwitchNotManageable || got[1].Err != ErrSwitchNotFound || got[2].Err != ErrSwitchNotFound || got[3].Err != ErrSwitchNotFound {
+		t.Fatalf("guest switch scope: %+v, %v", got, err)
+	}
+	const original = `SELECT COUNT(*) FROM switches WHERE id=10 AND enabled=1 AND notify=1 AND name='direct' AND updated_at=20`
+	if got, err := s.PatchSwitches(ctx, owner, edits, false, now); err != ErrSwitchSynced || got != nil {
+		t.Fatalf("synced switch: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, original, "1")
+	mysqlExec(t, db, `UPDATE switches SET control_metadata='[]' WHERE id=11`)
+	if got, err := s.PatchSwitches(ctx, owner, edits, true, now); err != Error("invalid stored switch metadata") || got != nil {
+		t.Fatalf("projection failure: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, original, "1")
+	mysqlWant(t, db, `SELECT name FROM switches WHERE id=11 AND updated_at=20`, "disabled")
+	mysqlExec(t, db, `UPDATE switches SET control_metadata=NULL WHERE id=11`)
+	got, err := s.PatchSwitches(ctx, owner, edits, true, now)
+	if err != nil || len(got) != 4 || !got[0].Changed || got[0].Switch.Name != name || got[0].Switch.Enabled != 0 || got[0].Switch.Notify == nil || *got[0].Switch.Notify != 0 ||
+		got[1].Err != ErrSwitchSynced || got[2].Err != ErrSwitchNotFound || !got[3].Changed || got[3].Switch.ID != 11 {
+		t.Fatalf("partial switch patch: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM switches WHERE updated_at=99`, "10,11")
 }
 
 func testSessionCleanupMySQL(t *testing.T, ctx context.Context, db *sql.DB) {

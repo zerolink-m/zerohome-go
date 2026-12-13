@@ -155,7 +155,7 @@ func TestSwitchReadsMySQL(t *testing.T) {
 	testSwitchReadsMySQL(t, ctx, db)
 }
 
-func testSwitchReadsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+func setupSwitchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	for _, stmt := range []string{
 		`CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL)`,
 		`CREATE TABLE invitations (id INT PRIMARY KEY, device_type ENUM('cams','switches','connections'), device_id INT, email VARCHAR(255), status ENUM('pending','accepted'), recipient_id INT)`,
@@ -198,6 +198,10 @@ func testSwitchReadsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 			t.Fatalf("create switch fixtures: %v", err)
 		}
 	}
+}
+
+func testSwitchReadsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	setupSwitchMySQL(t, ctx, db)
 	s := Store{DB: db}
 	guest, owner, admin := Principal{UserID: 2, Role: "user"}, Principal{UserID: 1, Role: "user"}, Principal{UserID: 3, Role: "admin"}
 	checkIDs := func(rows []SwitchMetadata, want []int64) {

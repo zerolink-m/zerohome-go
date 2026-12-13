@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
@@ -112,6 +113,84 @@ func TestCreateDisabledConnection(t *testing.T) {
 			})
 		}
 	}
+}
+
+func testCreateDisabledConnectionMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	mysqlExec(t, db, `CREATE TABLE connections (id INT PRIMARY KEY AUTO_INCREMENT, uid INT NOT NULL, provider VARCHAR(64) NOT NULL,
+		name VARCHAR(255) NOT NULL, meta JSON NOT NULL, enabled SMALLINT NOT NULL, status VARCHAR(32) NOT NULL,
+		last_checked_at BIGINT, last_synced_at BIGINT, last_sync_error TEXT, added_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+		sync_revision BIGINT NOT NULL)`)
+	mysqlExec(t, db, `CREATE TABLE connection_credentials (connection_id INT PRIMARY KEY, credentials JSON NOT NULL, updated_at BIGINT NOT NULL,
+		FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE CASCADE)`)
+	mysqlExec(t, db, `CREATE TABLE invitations (device_type VARCHAR(16), device_id INT, status VARCHAR(16), recipient_id INT)`)
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(connectionKeyEnv, hex.EncodeToString(key))
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := Store{DB: db}
+	now := time.Unix(700, 0)
+	for _, tc := range []struct {
+		actor    Principal
+		provider string
+		meta     map[string]any
+	}{
+		{Principal{UserID: 8, Role: "user"}, "tuya_cloud", map[string]any{"access_id": "fixture", "endpoint": "eu", "access_secret": "fixture-secret", "tuya_uid": "test"}},
+		{Principal{UserID: 9, Role: "admin"}, "ufanet-smart-home", map[string]any{"contract": "0001", "password": "fixture-secret"}},
+	} {
+		input, err := NewDisabledConnection(tc.provider, "Home", tc.meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, err := s.CreateDisabledConnection(ctx, tc.actor, input, now)
+		if err != nil || !input.Matches(tc.actor, row) || row.Meta["access_secret"] != nil || row.Meta["password"] != nil {
+			t.Fatalf("disabled %s projection: %v", tc.provider, err)
+		}
+		var raw []byte
+		err = db.QueryRowContext(ctx, `SELECT cr.credentials FROM connections c JOIN connection_credentials cr ON cr.connection_id=c.id
+			WHERE c.id=? AND c.uid=? AND c.enabled=0 AND c.status='unknown' AND c.sync_revision=0 AND cr.updated_at=700
+			AND c.meta=CAST(? AS JSON)`, row.ID, tc.actor.UserID, string(input.public)).Scan(&raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var envelope map[string][]byte
+		if bytes.Contains(raw, []byte("fixture-secret")) || json.Unmarshal(raw, &envelope) != nil || len(envelope) != 1 {
+			t.Fatal("expected only an encrypted credential envelope")
+		}
+		sealed := envelope["aes256gcm_v1"]
+		aad := func(uid, id int64) []byte { return []byte(fmt.Sprintf("connection:v1:%d:%d:%s", uid, id, tc.provider)) }
+		plain, err := box.Open(nil, nil, sealed, aad(tc.actor.UserID, row.ID))
+		want, _ := json.Marshal(tc.meta)
+		if err != nil || !bytes.Equal(plain, want) {
+			t.Fatal("stored credentials failed round trip")
+		}
+		for _, other := range [][]byte{aad(tc.actor.UserID+1, row.ID), aad(tc.actor.UserID, row.ID+1)} {
+			if _, err := box.Open(nil, nil, sealed, other); err == nil {
+				t.Fatal("credential transplant accepted")
+			}
+		}
+		if _, err := s.GetConnections(ctx, Principal{Role: "user", UserID: 10}, []int64{row.ID}); err != ErrConnectionNotFound {
+			t.Fatalf("unrelated account access: %v", err)
+		}
+	}
+	mysqlExec(t, db, `CREATE TRIGGER reject_credentials BEFORE INSERT ON connection_credentials FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='reject credentials'`)
+	input, err := NewDisabledConnection("ufanet-smart-home", "rollback", map[string]any{"contract": "001", "password": "fixture-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, err := s.CreateDisabledConnection(ctx, Principal{UserID: 8, Role: "user"}, input, now); err == nil || !strings.Contains(err.Error(), "reject credentials") || row.ID != 0 {
+		t.Fatalf("credential failure should abort creation: %v", err)
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM connections`, "2")
+	mysqlWant(t, db, `SELECT COUNT(*) FROM connection_credentials`, "2")
 }
 
 func TestCreateDisabledConnectionGuards(t *testing.T) {
