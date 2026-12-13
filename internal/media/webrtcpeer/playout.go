@@ -195,7 +195,7 @@ func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, en
 				video = nil
 				continue
 			}
-			if !validVideo(f.Data, f.Duration) {
+			if !ValidVideo(f.Data, f.Duration) {
 				return ErrInvalidFrame
 			}
 			v.push(f, time.Now(), true)

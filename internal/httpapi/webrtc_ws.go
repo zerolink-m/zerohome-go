@@ -33,7 +33,7 @@ type WebRTCAccess struct {
 	Share     ShareToken
 }
 
-// WebRTCSource is an experimental injection point for synthetic media only.
+// WebRTCSource is a trusted, server-configured media adapter.
 // Authorize checks existence and visibility/availability of the requested
 // camera without opening media. Open creates a fresh peer for that camera.
 // Both methods must honor cancellation; Open's context is for startup only.
@@ -73,6 +73,15 @@ func (s *server) serveWebRTCWS(w http.ResponseWriter, r *http.Request, source We
 		http.Error(w, "Expected a WebSocket upgrade without a request body", http.StatusBadRequest)
 		return true
 	}
+	// Do not expose the live loopback transport as a remote ICE proxy.
+	// Use the socket peer, never client-supplied forwarding headers.
+	if _, live := source.(*liveWebRTCSource); live {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			http.Error(w, "Camera access denied", http.StatusForbidden)
+			return true
+		}
+	}
 	if !webRTCWSOriginAllowed(r) {
 		http.Error(w, "WebSocket origin denied", http.StatusForbidden)
 		return true
@@ -105,6 +114,11 @@ func (s *server) serveWebRTCWS(w http.ResponseWriter, r *http.Request, source We
 	if err == nil {
 		defer conn.Close()
 		ctx := r.Context()
+		if access.Share.ID != 0 {
+			var expire context.CancelFunc
+			ctx, expire = context.WithTimeout(ctx, time.Unix(access.Share.ExpiresAt, 0).Sub(s.now()))
+			defer expire()
+		}
 		runWebRTCWS(ctx, conn, source, id, webRTCWSAnswerTimeout, s.webRTCWatchHook(ctx, id, access))
 	}
 	return true
@@ -188,6 +202,17 @@ func runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSour
 	if err != nil || peer == nil || setup.Err() != nil {
 		webRTCWSFail(conn, websocket.CloseInternalServerErr, "WebRTC peer unavailable")
 		return
+	}
+	// Live ownership loss or playout failure must interrupt even an idle
+	// signaling read. A peer can terminate before an answer arrives.
+	if live, ok := peer.(interface{ Done() <-chan struct{} }); ok {
+		go func() {
+			select {
+			case <-live.Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 	}
 	offer, err := peer.CreateOffer(setup)
 	if err != nil || setup.Err() != nil || offer.Type != webrtcsignal.Offer || offer.SDP == "" {
