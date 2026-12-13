@@ -22,10 +22,18 @@ const supportedRevision = "49100_device_activity"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
 func configure(version, dsn string) (http.Handler, func(), error) {
-	return configureService(context.Background(), version, dsn, nil, nil)
+	h, db, err := configureService(context.Background(), version, dsn, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return h, func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}, nil
 }
 
-func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, func(), error) {
+func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, error) {
 	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
 	if err != nil {
 		return nil, nil, err
@@ -41,7 +49,7 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 			return nil, nil, errors.New("recording delivery requires ZEROHOME_MYSQL_DSN")
 		}
 		handler, err := httpapi.New(version)
-		return handler, func() {}, err
+		return handler, nil, err
 	}
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil || cfg.DBName == "" {
@@ -99,7 +107,7 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 		db.Close()
 		return nil, nil, err
 	}
-	return handler, func() { _ = db.Close() }, nil
+	return handler, db, nil
 }
 
 func legacyConfig(ctx context.Context, db *sql.DB, secret, algorithm string) (httpapi.AuthConfig, error) {
@@ -231,11 +239,13 @@ func run() error {
 			return errors.New("CLI media staging did not become ready")
 		}
 	}
-	handler, closeDB, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
+	handler, db, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
 	if err != nil {
 		return err
 	}
-	defer closeDB()
+	if db != nil {
+		defer db.Close()
+	}
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -283,6 +293,10 @@ func run() error {
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
 	log.Printf("zerohome listening on %s", ln.Addr())
+	if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
+		stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
+		defer stopCleanup()
+	}
 	var mediaErr error
 	select {
 	case err := <-done:

@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"strconv"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -36,22 +35,6 @@ func Open(dir string, maxObjectBytes int64) (*Local, error) {
 }
 
 func (s *Local) Close() error { return s.root.Close() }
-
-func splitKey(key string) (dir, filename string, err error) {
-	prefix, rest, ok := strings.Cut(key, "/")
-	if !ok || prefix != "motion" {
-		return "", "", ErrInvalidKey
-	}
-	camera, filename, ok := strings.Cut(rest, "/")
-	if !ok || len(camera) > 19 || !validFilename(filename) {
-		return "", "", ErrInvalidKey
-	}
-	id, parseErr := strconv.ParseInt(camera, 10, 64)
-	if parseErr != nil || id <= 0 || camera != strconv.FormatInt(id, 10) {
-		return "", "", ErrInvalidKey
-	}
-	return "motion/" + camera, filename, nil
-}
 
 // Put writes an object without storing content-type metadata. It creates
 // missing parents and atomically replaces the destination only after syncing
@@ -126,13 +109,9 @@ func (s *Local) Get(key string) ([]byte, error) {
 // GetScoped reads an object only from the event's camera directory. Unlike
 // internal object lifecycle operations, it rejects symlinks even inside the root.
 func (s *Local) GetScoped(cameraID int64, key string) ([]byte, error) {
-	_, filename, err := splitKey(key)
+	filename, err := scopedFilename(cameraID, key)
 	if err != nil {
 		return nil, err
-	}
-	expected, err := Key(cameraID, filename)
-	if err != nil || key != expected {
-		return nil, ErrInvalidKey
 	}
 	photo, err := s.readPhoto([]string{"motion", strconv.FormatInt(cameraID, 10)}, filename)
 	return photo.Data, err

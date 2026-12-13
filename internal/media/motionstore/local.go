@@ -1,9 +1,10 @@
-// Package motionstore stores motion photo objects in a trusted local directory.
+// Package motionstore stores motion photo objects locally or in S3-compatible storage.
 package motionstore
 
 import (
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,4 +44,32 @@ func validFilename(name string) bool {
 		}
 	}
 	return true
+}
+
+func splitKey(key string) (dir, filename string, err error) {
+	prefix, rest, ok := strings.Cut(key, "/")
+	if !ok || prefix != "motion" {
+		return "", "", ErrInvalidKey
+	}
+	camera, filename, ok := strings.Cut(rest, "/")
+	if !ok || len(camera) > 19 || !validFilename(filename) {
+		return "", "", ErrInvalidKey
+	}
+	id, parseErr := strconv.ParseInt(camera, 10, 64)
+	if parseErr != nil || id <= 0 || camera != strconv.FormatInt(id, 10) {
+		return "", "", ErrInvalidKey
+	}
+	return "motion/" + camera, filename, nil
+}
+
+func scopedFilename(cameraID int64, key string) (string, error) {
+	_, filename, err := splitKey(key)
+	if err != nil {
+		return "", err
+	}
+	expected, err := Key(cameraID, filename)
+	if err != nil || key != expected {
+		return "", ErrInvalidKey
+	}
+	return filename, nil
 }

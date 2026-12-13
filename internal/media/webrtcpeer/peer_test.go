@@ -234,6 +234,28 @@ func testLoopbackMedia(t *testing.T, trickle, enableAudio bool) {
 	if secondHeader.Timestamp-firstHeader.Timestamp != 3600 || secondHeader.SequenceNumber != firstHeader.SequenceNumber+1 || secondHeader.SSRC != firstHeader.SSRC {
 		t.Fatalf("unexpected RTP continuity: %+v -> %+v", firstHeader, secondHeader)
 	}
+	if enableAudio {
+		// Confirm that Pion maps an empty gap sample to timestamp ticks,
+		// not an extra RTP packet or a gap in sequence numbers.
+		if err := p.writeVideo(keyframe, duration, 250*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		third, _ := readFrame(t, track, keyframe)
+		if third.Timestamp-secondHeader.Timestamp != 26100 || third.SequenceNumber != secondHeader.SequenceNumber+uint16(n) {
+			t.Fatalf("unexpected RTP gap: %+v -> %+v", secondHeader, third)
+		}
+		video := make(chan EncodedFrame, 1)
+		video <- EncodedFrame{keyframe, duration}
+		close(video)
+		if err := p.Play(ctx, video, nil); err != nil {
+			t.Fatal(err)
+		}
+		readFrame(t, track, keyframe)
+		pkt, _, err := remote[webrtc.RTPCodecTypeAudio].ReadRTP()
+		if err != nil || !bytes.Equal(pkt.Payload, opusSilence) || firstFrames != 1 {
+			t.Fatalf("missing fallback silence or duplicate first frame: %v %v %d", pkt, err, firstFrames)
+		}
+	}
 }
 
 func checkMediaSDP(t *testing.T, raw, direction string, enableAudio bool) {

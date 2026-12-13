@@ -18,6 +18,9 @@ var _ connectionPatchRepository = store.Store{}
 
 type stubConnectionPatch struct {
 	stubSessions
+	edits     []store.ConnectionEdit
+	partial   bool
+	results   []store.ConnectionPatchResult
 	patch     store.ConnectionPatch
 	principal store.Principal
 	id        int64
@@ -31,6 +34,12 @@ func (s *stubConnectionPatch) PatchConnection(_ context.Context, p store.Princip
 	s.calls++
 	s.principal, s.id, s.patch = p, id, patch
 	return s.row, s.changed, s.err
+}
+
+func (s *stubConnectionPatch) PatchConnections(_ context.Context, p store.Principal, edits []store.ConnectionEdit, partial bool, _ time.Time) ([]store.ConnectionPatchResult, error) {
+	s.calls++
+	s.principal, s.edits, s.partial = p, edits, partial
+	return s.results, s.err
 }
 
 func connectionPatchRequest(s *server, path, body, auth string) *httptest.ResponseRecorder {
@@ -74,7 +83,7 @@ func TestConnectionPatchWire(t *testing.T) {
 		{label: "short name", path: "/7", body: `{"data":{"connection":{"name":""}}}`, code: "269", status: 422, fields: []string{"name"}},
 		{label: "long name", path: "/7", body: `{"data":{"connection":{"name":"` + boundary + `a"}}}`, code: "269", status: 422, fields: []string{"name"}},
 		{label: "unsafe fields reject valid name atomically", path: "/7", body: `{"data":{"connection":{"name":"safe","enabled":0,"provider":"never-return-me","meta":{"access_secret":"never-return-me"},"credentials":null,"uid":8}}}`, code: "269", status: 422, fields: []string{"enabled", "provider", "meta", "credentials", "uid"}},
-		{label: "bulk not dispatched", path: "/bulk/7,8", body: good, code: "217", status: 404},
+		{label: "bulk requires plural", path: "/bulk/7,8", body: good, code: "269", status: 422, fields: []string{"connections"}},
 		{label: "sync not dispatched", path: "/7/sync", body: good, code: "217", status: 404},
 		{label: "database errors redacted", path: "/7", body: good, code: "332", status: 500, patch: &store.ConnectionPatch{Name: &name}, repoErr: errors.New("never-return-me")},
 		{label: "foreign owner projection withheld", path: "/7", body: good, code: "332", status: 500, patch: &store.ConnectionPatch{Name: &name}, wrongUID: true},
@@ -149,11 +158,132 @@ func TestConnectionPatchWriteLimit(t *testing.T) {
 	for range 10 {
 		checkSessionItemEnvelope(t, connectionPatchRequest(s, "/7", body, auth), 200, "007")
 	}
-	w = connectionPatchRequest(s, "/7", body, auth)
+	w = connectionPatchRequest(s, "/bulk/7", `{"data":{"connections":[{}]}}`, auth)
 	checkSessionItemEnvelope(t, w, 429, "321")
 	if w.Header().Get("Retry-After") == "" || w.Header().Get("Cursed-Rate-Limit-Limit") != "10" || repo.calls != 10 {
 		t.Fatalf("unexpected write limit: %d %v", repo.calls, w.Header())
 	}
 	now = now.Add(6 * time.Second)
 	checkSessionItemEnvelope(t, connectionPatchRequest(s, "/7", body, auth), 200, "007")
+}
+
+func TestConnectionPatchBulkValidation(t *testing.T) {
+	for _, tc := range []struct {
+		ids, items, code string
+		status           int
+	}{
+		{"1", "", "073", 400},
+		{"1", strings.Repeat("{},", 50) + "{}", "132", 400},
+		{"1,x", "{},{}", "269", 422},
+		{"1,01", "{},{}", "269", 422},
+		{"1,2", `{},{"name":""}`, "269", 422},
+		{"1,2", `{},null`, "269", 422},
+		{"1,2", `{},{"name":"also rejected","provider":"never-return-me","enabled":1,"meta":{"token":"never-return-me"},"credentials":{}}`, "269", 422},
+	} {
+		repo := &stubConnectionPatch{stubSessions: stubSessions{p: store.Principal{UserID: 7, Role: "user"}}}
+		s, err := newServer("", time.Now, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := connectionPatchRequest(s, "/bulk/"+tc.ids, `{"data":{"connections":[`+tc.items+`]}}`, "Bearer view")
+		env := checkSessionItemEnvelope(t, w, tc.status, tc.code)
+		if repo.calls != 0 || strings.Contains(w.Body.String(), "never-return-me") {
+			t.Fatal("invalid request dispatched or reflected")
+		}
+		if tc.ids == "1,01" {
+			assertSessionItemJSON(t, env["error"], `{"error":"Some fields are invalid","fields":{"connections":{"error":"length must match the number of ids in the path","type":"array","actual_length":2,"value":1}}}`)
+		}
+	}
+}
+
+func TestConnectionPatchBulkWire(t *testing.T) {
+	name := "A"
+	edit := store.ConnectionEdit{ID: 7, Patch: store.ConnectionPatch{Name: &name}}
+	ok := store.ConnectionPatchResult{Connection: store.ConnectionMetadata{ID: 7, UID: 7, Name: name, Provider: "tuya_cloud", Meta: map[string]json.RawMessage{"access_secret": json.RawMessage(`"never-return-me"`)}}}
+	missing := store.ConnectionPatchResult{Err: store.ErrConnectionNotFound}
+	guest := store.ConnectionPatchResult{Err: store.ErrConnectionNotManageable}
+	const single = `{"data":{"connections":[{"name":"A"}]}}`
+	for _, tc := range []struct {
+		label, path, body, code string
+		status                  int
+		noAuth, partial         bool
+		edits                   []store.ConnectionEdit
+		rows                    []store.ConnectionPatchResult
+		err                     error
+		failed                  string
+	}{
+		{label: "no auth", path: "7",
+			body: single, noAuth: true,
+			code: "177", status: 401},
+		{label: "full including no-op", path: "7,07,2",
+			body: `{"data":{"connections":[{"name":"A"},{}]}}`,
+			code: "002", status: 200, edits: []store.ConnectionEdit{edit, {ID: 2}},
+			rows: []store.ConnectionPatchResult{ok, {Connection: store.ConnectionMetadata{ID: 2, UID: 7}}}},
+		{label: "atomic missing", path: "7,2",
+			body: `{"data":{"connections":[{"name":"A"},{}]}}`,
+			code: "215", status: 404, edits: []store.ConnectionEdit{edit, {ID: 2}}, err: store.ErrConnectionNotFound},
+		{label: "mixed in path order", path: "4,3,7,2?partial_allowed=true",
+			body: `{"data":{"connections":[{},{"name":"drop","meta":{"secret":"never-return-me"}},{"name":"A"},{}]}}`,
+			code: "004", status: 200, partial: true, edits: []store.ConnectionEdit{{ID: 4}, edit, {ID: 2}},
+			rows:   []store.ConnectionPatchResult{missing, ok, guest},
+			failed: `[{"id":4,"error":{"error":"Соединение не найдено"}},{"id":3,"error":{"error":"Validation error","fields":{"meta":{"error":"not supported by metadata-only connection PATCH"}}}},{"id":2,"error":{"error":"Изменение соединения доступно только владельцу или admin"}}]`},
+		{label: "all missing", path: "7?partial_allowed=false",
+			body: `{"data":{"connections":[{"name":"A"}]},"options":{"partial_allowed":true}}`,
+			code: "215", status: 404, partial: true, edits: []store.ConnectionEdit{edit},
+			rows:   []store.ConnectionPatchResult{missing},
+			failed: `[{"id":7,"error":{"error":"Соединение не найдено"}}]`},
+		{label: "mixed failures", path: "7,2?partial_allowed=true",
+			body: `{"data":{"connections":[{"name":"A"},{"name":""}]}}`,
+			code: "269", status: 422, partial: true, edits: []store.ConnectionEdit{edit},
+			rows:   []store.ConnectionPatchResult{guest},
+			failed: `[{"id":7,"error":{"error":"Изменение соединения доступно только владельцу или admin"}},{"id":2,"error":{"error":"Validation error","fields":{"name":{"error":"too short","type":"string","min_length":1,"actual_length":0}}}}]`},
+		{label: "all invalid", path: "7?partial_allowed=true",
+			body: `{"data":{"connections":[{"enabled":0}]}}`,
+			code: "269", status: 422,
+			failed: `[{"id":7,"error":{"error":"Validation error","fields":{"enabled":{"error":"not supported by metadata-only connection PATCH"}}}}]`},
+		{label: "foreign projection", path: "7",
+			body: single,
+			code: "332", status: 500, edits: []store.ConnectionEdit{edit},
+			rows: []store.ConnectionPatchResult{{Connection: store.ConnectionMetadata{ID: 7, UID: 1}}}},
+		{label: "database failure", path: "7?partial_allowed=true",
+			body: single,
+			code: "332", status: 500, partial: true, edits: []store.ConnectionEdit{edit}, err: errors.New("never-return-me")},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			p := store.Principal{UserID: 7, Role: "user"}
+			repo := &stubConnectionPatch{stubSessions: stubSessions{p: p}, results: tc.rows, err: tc.err}
+			s, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth := "Bearer view"
+			if tc.noAuth {
+				auth = ""
+			}
+			w := connectionPatchRequest(s, "/bulk/"+tc.path, tc.body, auth)
+			env := checkSessionItemEnvelope(t, w, tc.status, tc.code)
+			if !reflect.DeepEqual(repo.edits, tc.edits) || repo.partial != tc.partial || tc.edits != nil && (repo.calls != 1 || repo.principal != p) || tc.edits == nil && repo.calls != 0 {
+				t.Fatalf("unexpected calls=%d edits=%v", repo.calls, repo.edits)
+			}
+			if strings.Contains(w.Body.String(), "never-return-me") {
+				t.Fatal("leaked secrets")
+			}
+			data := env["data"].(map[string]any)
+			if tc.failed != "" {
+				bulk := data["connections"].(map[string]any)
+				assertSessionItemJSON(t, bulk["failed"], tc.failed)
+				if tc.code == "004" {
+					want, _ := json.Marshal([]store.ConnectionMetadata{ok.Connection.ForPrincipal(p)})
+					assertSessionItemJSON(t, bulk["succeeded"], string(want))
+				} else {
+					assertSessionItemJSON(t, bulk["succeeded"], `[]`)
+				}
+			} else if tc.code == "002" {
+				want, _ := json.Marshal(restrictConnections([]store.ConnectionMetadata{ok.Connection, tc.rows[1].Connection}, p))
+				assertSessionItemJSON(t, data["connections"], string(want))
+			} else {
+				assertSessionItemJSON(t, data, `{}`)
+			}
+		})
+	}
 }

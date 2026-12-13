@@ -82,6 +82,47 @@ func TestDeleteUserTransaction(t *testing.T) {
 	brokenDelete[3].err = failure
 	run("rollback after private rows deleted", id, complete(base, brokenDelete, rb), failure)
 	run("commit error", id, complete(base, deletes, step{kind: "commit", err: failure}), failure)
+	t.Run("bulk lock order and rollback on second blocker", func(t *testing.T) {
+		const high = int64(19)
+		blocked := lock(high, "user", "blocked@example.test", true)
+		steps := complete([]step{{kind: "begin"}, target, actor, blocked, credential}, deletes, rb)
+		failed, err := testStore(t, steps...).DeleteUsers(t.Context(), p, []int64{id, high})
+		if failed != high || !errors.Is(err, ErrUserDeleteLocked) {
+			t.Fatalf("failed=%d err=%v", failed, err)
+		}
+	})
+	t.Run("bulk self rolls back earlier work", func(t *testing.T) {
+		failed, err := testStore(t, complete(base, deletes, rb)...).DeleteUsers(t.Context(), p, []int64{id, actorID})
+		if failed != actorID || !errors.Is(err, ErrUserDeleteSelf) {
+			t.Fatalf("failed=%d err=%v", failed, err)
+		}
+	})
+	t.Run("bulk rechecks credential before any deletion", func(t *testing.T) {
+		steps := []step{{kind: "begin"}, target, actor, lock(19, "user", email, false), revokedCredential, rb}
+		_, err := testStore(t, steps...).DeleteUsers(t.Context(), p, []int64{19, id})
+		if !errors.Is(err, ErrTokenInvalid) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("bulk reversed targets one commit", func(t *testing.T) {
+		const high = int64(19)
+		const highEmail = "high@example.test"
+		steps := []step{{kind: "begin"}, target, actor, lock(high, "admin", highEmail, false), credential}
+		for _, op := range append(append([]step{}, guards...), deletes...) {
+			op.args = []any{high}
+			if strings.Contains(op.query, "invitations") {
+				op.args = []any{high, high, highEmail}
+			}
+			steps = append(steps, op)
+		}
+		steps = complete(steps, deletes, step{kind: "commit"})
+		ids := []int64{high, id}
+		failed, err := testStore(t, steps...).DeleteUsers(t.Context(), p, ids)
+		if err != nil || failed != 0 || ids[0] != high {
+			t.Fatalf("failed=%d err=%v ids=%v", failed, err, ids)
+		}
+	})
+
 }
 
 func TestDeleteUserRejectsUntrustedScopeBeforeSQL(t *testing.T) {

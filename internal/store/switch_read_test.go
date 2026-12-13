@@ -254,3 +254,16 @@ func TestSwitchReadsMySQL(t *testing.T) {
 		}
 	}
 }
+
+func TestReadSharedSwitch(t *testing.T) {
+	const projection = `SELECT id, owner, name, enabled, control_protocol, state, state_updated_at, updated_at, added_at FROM switches WHERE id = ?`
+	q := step{kind: "query", query: projection, args: []any{int64(42)}}
+	if _, err := testStore(t, q).ReadSharedSwitch(context.Background(), 42); !errors.Is(err, ErrSwitchNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	q.data = [][]driver.Value{{int64(42), int64(9), "Door", int64(0), "ufanet-smart-home", int64(1), int64(6), int64(5), int64(4)}}
+	row, err := testStore(t, q).ReadSharedSwitch(context.Background(), 42)
+	if err != nil || row.ID != 42 || row.State != 1 || row.StateUpdatedAt != 6 || row.Notify != nil || row.ControlMetadata != nil || row.Children != nil || row.LastUsed != nil || row.LastUsedBy != nil {
+		t.Fatalf("shared row: %+v (%v)", row, err)
+	}
+}

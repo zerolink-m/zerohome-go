@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 )
 
 type connectionPatchRepository interface {
+	PatchConnections(context.Context, store.Principal, []store.ConnectionEdit, bool, time.Time) ([]store.ConnectionPatchResult, error)
 	PatchConnection(context.Context, store.Principal, int64, store.ConnectionPatch, time.Time) (store.ConnectionMetadata, bool, error)
 }
 
@@ -23,7 +25,8 @@ func (s *server) serveConnectionPatch(w http.ResponseWriter, r *http.Request, li
 	}
 	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
 	rawID, ok := strings.CutPrefix(path, "/v1/connections/")
-	if !ok || rawID == "" || rawID == "bulk" || strings.ContainsRune(rawID, '/') {
+	rawID, bulk := strings.CutPrefix(rawID, "bulk/")
+	if !ok || rawID == "" || !bulk && rawID == "bulk" || strings.ContainsRune(rawID, '/') {
 		return false
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -48,14 +51,25 @@ func (s *server) serveConnectionPatch(w http.ResponseWriter, r *http.Request, li
 		s.writeSessionItems(w, r, cursedapi.Result{}, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil))
 		return true
 	}
-	result, err := s.patchConnection(r, repo, rawID, now)
+	result, err := s.patchConnection(r, repo, rawID, bulk, now)
 	s.writeSessionItems(w, r, result, err)
 	return true
 }
 
-func (s *server) patchConnection(r *http.Request, repo connectionPatchRepository, rawID string, now time.Time) (cursedapi.Result, error) {
+func (s *server) patchConnection(r *http.Request, repo connectionPatchRepository, rawID string, bulk bool, now time.Time) (cursedapi.Result, error) {
 	var result cursedapi.Result
-	patch, err := s.readConnectionPatch(r)
+	data, partial, err := s.userWriteEnvelope(r)
+	if err != nil {
+		return result, err
+	}
+	var patch store.ConnectionPatch
+	var patches []store.ConnectionPatch
+	var invalid []object
+	if bulk {
+		patches, invalid, err = s.readConnectionEdits(data, partial)
+	} else {
+		patch, err = s.readConnectionPatch(data)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -68,21 +82,25 @@ func (s *server) patchConnection(r *http.Request, repo connectionPatchRepository
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
 		return result, s.sessionError("167", "Токен невалиден или отозван", nil)
 	}
+	if bulk {
+		ids, err := s.parseConnectionBulkIDs(rawID)
+		if err != nil {
+			return result, err
+		}
+		if len(ids) != len(patches) {
+			return result, s.authFieldError(invalidFields, "connections", object{"error": "length must match the number of ids in the path",
+				"type": "array", "actual_length": len(patches), "value": len(ids)})
+		}
+		return s.patchConnectionBatch(ctx, repo, p, ids, patches, invalid, partial, now)
+	}
 	paths := object{}
 	id := parseItemPathInt(paths, "connection_id", rawID)
 	if len(paths) != 0 {
 		return result, s.sessionError("269", "Request validation failed", object{"path": paths})
 	}
 	row, changed, err := repo.PatchConnection(ctx, p, id, patch, now)
-	switch {
-	case errors.Is(err, store.ErrConnectionNotFound), errors.Is(err, store.ErrForbidden):
-		return result, s.connectionReadError(err)
-	case errors.Is(err, store.ErrConnectionNotManageable):
-		return result, s.sessionError("189", "Изменение соединения доступно только владельцу или admin", nil)
-	case errors.Is(err, store.ErrInvalidConnectionPatch):
-		return result, s.sessionError("269", invalidFields, nil)
-	case err != nil:
-		return result, s.sessionFailure("patch connection metadata")
+	if err != nil {
+		return result, s.connectionPatchError(err)
 	}
 	if row.ID != id || row.UID <= 0 || p.Role != "admin" && row.UID != p.UserID {
 		return result, s.sessionFailure("patch connection: invalid owner projection")
@@ -95,13 +113,21 @@ func (s *server) patchConnection(r *http.Request, repo connectionPatchRepository
 	return result, nil
 }
 
-func (s *server) readConnectionPatch(r *http.Request) (store.ConnectionPatch, error) {
-	var patch store.ConnectionPatch
-	// The pinned single-object handler validates options but never uses partial execution.
-	data, _, err := s.userWriteEnvelope(r)
-	if err != nil {
-		return patch, err
+func (s *server) connectionPatchError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrConnectionNotFound), errors.Is(err, store.ErrForbidden):
+		return s.connectionReadError(err)
+	case errors.Is(err, store.ErrConnectionNotManageable):
+		return s.sessionError("189", "Изменение соединения доступно только владельцу или admin", nil)
+	case errors.Is(err, store.ErrInvalidConnectionPatch):
+		return s.sessionError("269", invalidFields, nil)
+	default:
+		return s.sessionFailure("patch connection metadata")
 	}
+}
+
+func (s *server) readConnectionPatch(data object) (store.ConnectionPatch, error) {
+	var patch store.ConnectionPatch
 	raw, present := data["connection"]
 	if !present {
 		return patch, s.authFieldError(invalidFields, "connection", missingObject())
@@ -110,6 +136,15 @@ func (s *server) readConnectionPatch(r *http.Request) (store.ConnectionPatch, er
 	if !ok {
 		return patch, s.authFieldError(invalidFields, "connection", typeError("object", raw))
 	}
+	patch, fields := validateConnectionPatch(props)
+	if len(fields) != 0 {
+		return store.ConnectionPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
+	}
+	return patch, nil
+}
+
+func validateConnectionPatch(props object) (store.ConnectionPatch, object) {
+	var patch store.ConnectionPatch
 	fields := object{}
 	for key, value := range props {
 		switch key {
@@ -134,8 +169,109 @@ func (s *server) readConnectionPatch(r *http.Request) (store.ConnectionPatch, er
 			fields[key] = object{"error": "unknown field", "unknown": true}
 		}
 	}
-	if len(fields) != 0 {
-		return store.ConnectionPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
+	return patch, fields
+}
+
+func (s *server) readConnectionEdits(data object, partial bool) ([]store.ConnectionPatch, []object, error) {
+	const key = "connections"
+	raw, present := data[key]
+	if !present {
+		return nil, nil, s.authFieldError(invalidFields, key, object{"error": "is required", "required": true, "type": "array"})
 	}
-	return patch, nil
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, nil, s.authFieldError(invalidFields, key, typeError("array", raw))
+	}
+	if len(items) == 0 {
+		return nil, nil, s.sessionError("073", "The request body is empty", nil)
+	}
+	if len(items) > store.MaxConnectionBulk {
+		return nil, nil, s.sessionError("132", fmt.Sprintf("At most %d items per bulk request", store.MaxConnectionBulk), itemField("fields", key, object{
+			"error": "too many items", "type": "array", "max_length": store.MaxConnectionBulk, "actual_length": len(items),
+		}))
+	}
+	patches := make([]store.ConnectionPatch, len(items))
+	invalid := make([]object, len(items))
+	for i, raw := range items {
+		var fields, detail object
+		if props, ok := raw.(object); ok {
+			patches[i], fields = validateConnectionPatch(props)
+			if len(fields) == 0 {
+				continue
+			}
+			detail = object{"error": "nested validation failed", "nested": fields}
+		} else {
+			detail = typeError("object", raw)
+			addAuthSafeValue(detail, raw)
+			fields = object{"data": detail}
+		}
+		if !partial {
+			return nil, nil, s.authFieldError(invalidFields, key, object{
+				"error": fmt.Sprintf("invalid item at index %d", i), "type": "array",
+				"items": object{"index": i, "fields": detail},
+			})
+		}
+		invalid[i] = object{"error": "Validation error", "fields": fields}
+	}
+	return patches, invalid, nil
+}
+
+func (s *server) patchConnectionBatch(ctx context.Context, repo connectionPatchRepository, p store.Principal, ids []int64, patches []store.ConnectionPatch, invalid []object, partial bool, now time.Time) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	valid := make([]store.ConnectionEdit, 0, len(ids))
+	for i, id := range ids {
+		if invalid[i] == nil {
+			valid = append(valid, store.ConnectionEdit{ID: id, Patch: patches[i]})
+		}
+	}
+	var rows []store.ConnectionPatchResult
+	if len(valid) > 0 {
+		var err error
+		rows, err = repo.PatchConnections(ctx, p, valid, partial, now)
+		if err != nil {
+			return result, s.connectionPatchError(err)
+		}
+		if len(rows) != len(valid) {
+			return result, s.sessionFailure("incomplete connection patch results")
+		}
+	}
+	succeeded := make([]store.ConnectionMetadata, 0, len(valid))
+	failed := make([]object, 0)
+	common := ""
+	for i, id := range ids {
+		failure, cause := invalid[i], "269"
+		if failure == nil {
+			item := rows[0]
+			rows = rows[1:]
+			if item.Err == nil {
+				row := item.Connection
+				if row.ID != id || row.UID <= 0 || p.Role != "admin" && row.UID != p.UserID {
+					return result, s.sessionFailure("invalid connection patch projection")
+				}
+				succeeded = append(succeeded, row.ForPrincipal(p))
+				continue
+			}
+			mapped := s.connectionPatchError(item.Err)
+			if !partial || !errors.Is(item.Err, store.ErrConnectionNotFound) && !errors.Is(item.Err, store.ErrConnectionNotManageable) {
+				return result, mapped
+			}
+			action := mapped.(*cursedapi.Error)
+			cause = s.api.Profile.Code(action.Name).Number
+			failure = object{"error": action.Detail}
+		}
+		if common == "" {
+			common = cause
+		} else if common != cause {
+			common = "269"
+		}
+		failed = append(failed, object{"id": id, "error": failure})
+	}
+	if len(failed) == 0 {
+		return cursedapi.Result{Code: "EDITED", Data: object{"connections": succeeded}}, nil
+	}
+	result = cursedapi.Result{Code: "PARTIALLY_EDITED", Data: object{"connections": object{"succeeded": succeeded, "failed": failed}}}
+	if len(succeeded) == 0 {
+		return result, s.sessionError(common, failed[0]["error"].(object)["error"].(string), nil)
+	}
+	return result, nil
 }
