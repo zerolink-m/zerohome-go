@@ -58,7 +58,7 @@ ORDER BY id DESC LIMIT 1`
 // storage backend is opened. A validated photo key is only a locator, not a
 // guarantee that any object is present.
 func (s Store) LoadNotificationJob(ctx context.Context, claim NotificationClaim) (NotificationDeliveryJob, error) {
-	return s.readNotificationDelivery(ctx, claim, 0)
+	return s.readNotificationDelivery(ctx, claim, 0, nil)
 }
 
 // CheckNotificationRecipient rechecks in a fresh read-only snapshot, so changes
@@ -70,11 +70,37 @@ func (s Store) CheckNotificationRecipient(ctx context.Context, claim Notificatio
 	if userID <= 0 {
 		return false, nil
 	}
-	job, err := s.readNotificationDelivery(ctx, claim, userID)
+	job, err := s.readNotificationDelivery(ctx, claim, userID, nil)
 	return len(job.RecipientIDs) != 0, err
 }
 
-func (s Store) readNotificationDelivery(ctx context.Context, claim NotificationClaim, userID int64) (NotificationDeliveryJob, error) {
+// NotificationTelegramTarget is ephemeral and must never be logged or persisted.
+// A nonempty PhotoKey authorizes only the matching, still-present motion event.
+type NotificationTelegramTarget struct {
+	BotToken   string `json:"-"`
+	ChatID     int64  `json:"-"`
+	Kind       string `json:"-"`
+	DeviceType string `json:"-"`
+	DeviceID   int64  `json:"-"`
+	PhotoKey   string `json:"-"`
+}
+
+// ResolveNotificationTelegram rechecks eligibility, event existence and channel
+// in one fresh snapshot. A zero target means skip. No transaction spans HTTP.
+func (s Store) ResolveNotificationTelegram(ctx context.Context, claim NotificationClaim, userID int64) (NotificationTelegramTarget, error) {
+	var target NotificationTelegramTarget
+	if userID <= 0 {
+		return target, nil
+	}
+	job, err := s.readNotificationDelivery(ctx, claim, userID, &target)
+	if err != nil || target.BotToken == "" || target.ChatID <= 0 {
+		return NotificationTelegramTarget{}, err
+	}
+	target.Kind, target.DeviceType, target.DeviceID = job.Kind, job.DeviceType, job.DeviceID
+	return target, nil
+}
+
+func (s Store) readNotificationDelivery(ctx context.Context, claim NotificationClaim, userID int64, target *NotificationTelegramTarget) (NotificationDeliveryJob, error) {
 	var zero NotificationDeliveryJob
 	if claim.ID < 1 || claim.Generation < 1 || claim.Generation > math.MaxInt32 || !validNotificationNode(claim.NodeID) {
 		return zero, ErrInvalidNotificationClaim
@@ -130,6 +156,22 @@ func (s Store) readNotificationDelivery(ctx context.Context, claim NotificationC
 		}
 		if err != nil {
 			return zero, notificationLoadError(ctx)
+		}
+	}
+	if target != nil && len(out.RecipientIDs) != 0 {
+		var token, chat []byte
+		err := tx.QueryRowContext(ctx, `SELECT JSON_EXTRACT(push_metadata, '$.telegram.bot_token'),
+			JSON_EXTRACT(push_metadata, '$.telegram.telegram_id') FROM users
+			WHERE id = ? AND CAST(push AS BINARY) = 'telegram'`, userID).Scan(&token, &chat)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return zero, notificationLoadError(ctx)
+		}
+		if err == nil {
+			if json.Unmarshal(token, &target.BotToken) != nil || json.Unmarshal(chat, &target.ChatID) != nil {
+				*target = NotificationTelegramTarget{}
+			} else if event != nil {
+				target.PhotoKey = key.String
+			}
 		}
 	}
 	var photoRaw []byte
