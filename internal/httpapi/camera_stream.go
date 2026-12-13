@@ -23,12 +23,14 @@ type cameraStreamRepository interface {
 	ReadCameraStreamSource(context.Context, store.Principal, int64) (store.CameraStreamSource, error)
 }
 
-// fixtureCameraStream is a read-only binding to the single generation already
-// started by the staging runtime. It cannot resolve sources or start processes.
+// fixtureCameraStream is a read-only binding to a prestarted hub. Staging
+// pins a single generation; supervised cameras sample it once per request.
+// Neither mode can resolve sources or start processes.
 type fixtureCameraStream struct {
 	id         int64
 	hub        *ingest.Hub
 	generation uint64
+	follow     bool
 	ctx        context.Context
 	viewers    chan struct{}
 }
@@ -110,12 +112,18 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 	var viewer cameraStreamViewer
 	if ctx.Err() == nil && fixture != nil {
 		// The repository is used only for current access and camera eligibility.
-		// In staging the returned configuration is never used.
+		// The returned configuration is never used by a prestarted runtime.
 		select {
 		case fixture.viewers <- struct{}{}:
 			defer func() { <-fixture.viewers }()
 			if fixture.ctx.Err() == nil {
-				if sub, ok := fixture.hub.SubscribeGeneration(fixture.generation); ok {
+				gen := fixture.generation
+				if fixture.follow {
+					gen = fixture.hub.Generation().ID
+				}
+				if sub, ok := fixture.hub.SubscribeGeneration(gen); ok {
+					// Cancellation may precede producer reap by several seconds.
+					defer context.AfterFunc(fixture.ctx, sub.Close)()
 					viewer = sub
 					defer sub.Close()
 				}
@@ -141,7 +149,7 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 	if r.Context().Err() != nil {
 		return true
 	}
-	if err != nil || startupTimedOut {
+	if err != nil || startupTimedOut || (fixture != nil && fixture.ctx.Err() != nil) {
 		// Use our own deadline state, not the runner error, to distinguish a timeout.
 		code := "361"
 		if startupTimedOut {
@@ -166,6 +174,9 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 		}
 	}()
 	for {
+		if fixture != nil && fixture.ctx.Err() != nil {
+			return true
+		}
 		if err := ctl.SetWriteDeadline(time.Now().Add(cameraStreamWriteTimeout)); err != nil {
 			return true
 		}
