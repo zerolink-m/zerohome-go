@@ -202,6 +202,9 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 	if _, err := s.api.Profile.Register("TUYA_LOCAL_NOT_ALLOWED", "385", "Local Tuya control is not allowed for this device.", http.StatusForbidden); err != nil {
 		return nil, err
 	}
+	if _, err := s.api.Profile.Register("CONNECTION_DISABLED", "398", "The connection is disabled.", http.StatusBadRequest); err != nil {
+		return nil, err
+	}
 	if err := s.registerCameraPatchCodes(); err != nil {
 		return nil, err
 	}
@@ -318,7 +321,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
 			s.allowQuiescentCameraDelete && s.serveCameraDelete(w, r) || s.serveCameraRead(w, r) ||
 			s.allowQuiescentSwitchDelete && s.serveSwitchDelete(w, r) || s.serveSwitchWrite(w, r) || s.serveSwitchRead(w, r) ||
-			s.serveConnectionCreate(w, r) || s.serveConnectionPatch(w, r, &s.connectionWriteLimit) || s.serveConnectionRead(w, r) ||
+			s.serveConnectionSync(w, r) || s.serveConnectionCreate(w, r) || s.serveConnectionPatch(w, r, &s.connectionWriteLimit) || s.serveConnectionRead(w, r) ||
 			s.servePushSettings(w, r) || s.servePersonalization(w, r) ||
 			s.serveInvitationBulkCreate(w, r) || s.serveInvitationBulkDelete(w, r) || s.serveInvitationWrite(w, r) ||
 			s.serveInvitationRead(w, r) || s.serveShares(w, r) || s.serveClusterRead(w, r) || s.serveStats(w, r) ||

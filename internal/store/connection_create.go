@@ -92,8 +92,23 @@ const insertDisabledConnection = `INSERT INTO connections
 	VALUES (?, ?, ?, ?, 0, 'unknown', NULL, NULL, NULL, ?, ?, 0)`
 const insertConnectionCredentials = `INSERT INTO connection_credentials (connection_id, credentials, updated_at) VALUES (?, ?, ?)`
 
-// Both providers use a versioned encrypted credentials record, never the
-// legacy plaintext format. A future sync reader must explicitly support it.
+func connectionBox() (cipher.AEAD, error) {
+	key, err := hex.DecodeString(os.Getenv(connectionKeyEnv))
+	if err != nil || len(key) != 32 {
+		return nil, ErrConnectionKeyUnavailable
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, ErrConnectionKeyUnavailable
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func connectionAAD(owner, id int64, provider string) []byte {
+	return []byte(fmt.Sprintf("connection:v1:%d:%d:%s", owner, id, provider))
+}
+
+// Both providers use a versioned encrypted credentials record, never the legacy plaintext format.
 func (s Store) CreateDisabledConnection(ctx context.Context, p Principal, input DisabledConnection, now time.Time) (ConnectionMetadata, error) {
 	rows, err := s.CreateDisabledConnections(ctx, p, []DisabledConnection{input}, now)
 	if err != nil {
@@ -116,15 +131,7 @@ func (s Store) CreateDisabledConnections(ctx context.Context, p Principal, input
 			return nil, ErrInvalidConnection
 		}
 	}
-	key, err := hex.DecodeString(os.Getenv(connectionKeyEnv))
-	if err != nil || len(key) != 32 {
-		return nil, ErrConnectionKeyUnavailable
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, ErrConnectionKeyUnavailable
-	}
-	box, err := cipher.NewGCMWithRandomNonce(block)
+	box, err := connectionBox()
 	if err != nil {
 		return nil, ErrConnectionKeyUnavailable
 	}
@@ -147,8 +154,8 @@ func (s Store) CreateDisabledConnections(ctx context.Context, p Principal, input
 		if err != nil || id <= 0 {
 			return nil, Error("missing connection insert id")
 		}
-		aad := fmt.Sprintf("connection:v1:%d:%d:%s", p.UserID, id, input.provider)
-		sealed, err := json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, []byte(aad))})
+		aad := connectionAAD(p.UserID, id, input.provider)
+		sealed, err := json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, aad)})
 		if err != nil {
 			return nil, err
 		}
