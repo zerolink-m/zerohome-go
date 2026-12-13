@@ -25,3 +25,5 @@ COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 
 # Keep the normal build independent of the optional FFmpeg image.
 FROM runtime AS local-test
+# Check the Compose probe applet as the runtime user without making a request.
+RUN busybox --list | grep -qx wget
