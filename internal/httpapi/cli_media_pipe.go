@@ -1,11 +1,15 @@
-//go:build linux && staging_media
+//go:build linux
 
 package httpapi
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -31,7 +35,7 @@ const (
 
 var errCLIMediaFD = errors.New("CLI media requires only the supervisor's anonymous read pipe on fd 3")
 
-// CLIMediaPipe owns one receive-only staging bridge. It has no source or
+// CLIMediaPipe owns one receive-only media bridge. It has no source or
 // restart mechanism. The supervisor must establish and verify isolation.
 type CLIMediaPipe struct {
 	stream *fixtureCameraStream
@@ -42,21 +46,93 @@ type CLIMediaPipe struct {
 	err    error // published by closing done
 }
 
-// StartCLIMediaPipe adopts the supervisor's fixed read descriptor and starts
-// validation. Call once, before initializing the database or network poller.
-// This checks descriptor shape, not whether the launcher ran its preflight.
-func StartCLIMediaPipe(ctx context.Context, cameraID int64) (*CLIMediaPipe, error) {
-	if cameraID <= 0 {
-		return nil, errors.New("CLI media requires a positive fixture camera ID")
+type cliReadPipe interface {
+	stagingpipe.ReadPipe
+	io.Closer
+}
+
+// The trusted supervisor must exclusively connect one isolated, source-pinned
+// worker to fd 3 for this process lifetime. Neither descriptor checks nor the
+// digest authenticate the producer. Keep the credential-derived digest private.
+// Wire: ASCII ZHMEDIA1, uint64 camera ID, 32-byte SHA-256, stagingpipe frames.
+// All integers big endian. Hash the first 16 bytes followed by address, decimal
+// port, path, username and password (each uint64 byte length + exact DB bytes).
+const workerMagic = "ZHMEDIA1"
+
+type workerPipe struct {
+	*os.File
+	id          int64
+	digest      [sha256.Size]byte
+	initialized bool
+}
+
+// Read inside Receive so its absolute startup and cancellation deadlines also
+// cover a partial header. Raw staging fixtures cannot activate a worker pipe.
+func (p *workerPipe) Read(b []byte) (int, error) {
+	if !p.initialized {
+		var header [16 + sha256.Size]byte
+		if _, err := io.ReadFull(p.File, header[:]); err != nil {
+			return 0, err
+		}
+		if string(header[:8]) != workerMagic || binary.BigEndian.Uint64(header[8:16]) != uint64(p.id) {
+			return 0, errors.New("invalid media worker identity")
+		}
+		copy(p.digest[:], header[16:])
+		p.initialized = true
+	}
+	return p.File.Read(b)
+}
+
+func workerSourceDigest(id int64, src store.CameraStreamSource) []byte {
+	h := sha256.New()
+	h.Write(binary.BigEndian.AppendUint64([]byte(workerMagic), uint64(id)))
+	for _, v := range []string{src.Address, strconv.Itoa(src.Port), src.Path, src.Username, src.Password} {
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(v))))
+		io.WriteString(h, v)
+	}
+	return h.Sum(nil)
+}
+
+// StartMediaWorker adopts only the inherited anonymous read end, before DB or
+// listener startup. A source change invalidates this generation permanently.
+func StartMediaWorker(ctx context.Context, id int64) (*CLIMediaPipe, error) {
+	if id <= 0 {
+		return nil, errors.New("media worker requires a positive camera ID")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pipe, err := adoptCLIMediaPipe()
+	file, err := adoptCLIMediaPipe()
 	if err != nil {
 		return nil, err
 	}
-	return receiveCLIMediaPipe(ctx, cameraID, pipe, stagingpipe.ReceiveOptions{}), nil
+	return receiveMediaWorker(ctx, id, file), nil
+}
+
+func receiveMediaWorker(ctx context.Context, id int64, file *os.File) *CLIMediaPipe {
+	p := &workerPipe{File: file, id: id}
+	m := receiveCLIMediaPipe(ctx, id, p, stagingpipe.ReceiveOptions{})
+	m.stream.verifySource = func(src store.CameraStreamSource) bool {
+		select {
+		case <-m.ready: // publishes the immutable header to HTTP readers
+		default:
+			return false
+		}
+		if subtle.ConstantTimeCompare(p.digest[:], workerSourceDigest(id, src)) != 1 {
+			m.cancel()
+			return false
+		}
+		return m.stream.ctx.Err() == nil
+	}
+	return m
+}
+
+// NewWithAccountsAndMediaWorker never accepts an unbound staging runtime.
+func NewWithAccountsAndMediaWorker(version string, repo SessionRepository, config AuthConfig, media MediaConfig, runtime *CLIMediaPipe) (http.Handler, error) {
+	if runtime == nil || runtime.stream == nil || runtime.stream.verifySource == nil {
+		return nil, errors.New("bound media worker required")
+	}
+	return newWithAccountsAndCLIMediaPipe(version, repo, config, media, runtime)
 }
 
 func adoptCLIMediaPipe() (*os.File, error) {
@@ -71,6 +147,13 @@ func adoptCLIMediaPipe() (*os.File, error) {
 	var stat unix.Stat_t
 	if err := unix.Fstat(cliMediaFD, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFIFO {
 		return nil, errCLIMediaFD
+	}
+	// An inherited writer alias on stdio could mask worker EOF.
+	for fd := 0; fd < cliMediaFD; fd++ {
+		var other unix.Stat_t
+		if err := unix.Fstat(fd, &other); err != nil || (stat.Dev == other.Dev && stat.Ino == other.Ino) {
+			return nil, errCLIMediaFD
+		}
 	}
 	link, err := os.Readlink("/proc/self/fd/3")
 	if err != nil || !strings.HasPrefix(link, "pipe:[") || !strings.HasSuffix(link, "]") {
@@ -121,7 +204,7 @@ func adoptCLIMediaPipe() (*os.File, error) {
 	return pipe, nil
 }
 
-func receiveCLIMediaPipe(parent context.Context, id int64, pipe *os.File, opts stagingpipe.ReceiveOptions) *CLIMediaPipe {
+func receiveCLIMediaPipe(parent context.Context, id int64, pipe cliReadPipe, opts stagingpipe.ReceiveOptions) *CLIMediaPipe {
 	ctx, cancel := context.WithCancel(parent)
 	hub := ingest.New(0, 0)
 	m := &CLIMediaPipe{
@@ -291,10 +374,7 @@ func (r *cliHLSSegmentReader) ReadAt(p []byte, off int64) (int, error) {
 
 func (r *cliHLSSegmentReader) Close() error { return nil }
 
-// NewWithAccountsAndCLIMediaPipe binds a single read-only pipe generation to
-// the existing media handlers without changing ordinary CLI routing. Wait for
-// runtime readiness before opening the HTTP listener.
-func NewWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, config AuthConfig, media MediaConfig, runtime *CLIMediaPipe) (http.Handler, error) {
+func newWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, config AuthConfig, media MediaConfig, runtime *CLIMediaPipe) (http.Handler, error) {
 	if runtime == nil || runtime.stream == nil || runtime.hls == nil {
 		return nil, errors.New("CLI media pipe runtime is required")
 	}
@@ -302,7 +382,7 @@ func NewWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, conf
 		return nil, errors.New("CLI media requires a camera stream repository")
 	}
 	if media != (MediaConfig{}) || config.WebRTCICEEnabled || config.TrustProxyRealIP {
-		return nil, errors.New("CLI media cannot be combined with other staging opt-ins")
+		return nil, errors.New("CLI media cannot be combined with other media or proxy opt-ins")
 	}
 	s, err := newServerWithAccountsAndMedia(version, repo, config, media)
 	if err != nil {

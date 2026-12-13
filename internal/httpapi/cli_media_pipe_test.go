@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -24,50 +23,6 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/store"
 	"golang.org/x/sys/unix"
 )
-
-func cliPipeBox(kind string, pieces ...[]byte) []byte {
-	b := append(make([]byte, 4), kind...)
-	for _, p := range pieces {
-		b = append(b, p...)
-	}
-	binary.BigEndian.PutUint32(b, uint32(len(b)))
-	return b
-}
-
-func cliPipeInit() stagingpipe.Record {
-	box := cliPipeBox
-	ftyp := box("ftyp", []byte("iso5\x00\x00\x00\x00"))
-	movie := box("moov", box("mvhd", make([]byte, 100)),
-		box("trak", box("tkhd", make([]byte, 4)), box("mdia", box("mdhd", []byte{0}), box("hdlr", []byte{0}), box("minf", []byte{0}))),
-		box("mvex", box("trex", make([]byte, 24))))
-	return stagingpipe.Record{Kind: stagingpipe.Init, MP4: append(ftyp, movie...)}
-}
-
-func cliPipeFragment(seq uint32) stagingpipe.Record {
-	box := cliPipeBox
-	mfhd := binary.BigEndian.AppendUint32(make([]byte, 4), seq)
-	frag := box("moof", box("mfhd", mfhd), box("traf", box("tfhd", []byte{0, 2, 0, 0, 0, 0, 0, 1}),
-		box("tfdt", make([]byte, 8)), box("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})))
-	return stagingpipe.Record{Kind: stagingpipe.Fragment, MP4: append(frag, box("mdat", []byte{1, 2, 3})...)}
-}
-
-func cliPipeSnapshot(first, count int) stagingpipe.Record {
-	var p strings.Builder
-	fmt.Fprintf(&p, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%d\n", first)
-	snap := &stagingpipe.Snapshot{}
-	for seq := first + count - 1; seq >= first; seq-- {
-		// Use reverse asset order, unlike the playlist, to test retention order.
-		name := fmt.Sprintf("seg_%d_ABCDEFGHIJKLMNOPQRSTUVWXYZ-0.ts", seq)
-		ts := make([]byte, 188)
-		copy(ts, []byte{0x47, 0x40, 0x30, 0x10, byte(seq)})
-		snap.Assets = append(snap.Assets, stagingpipe.Asset{Name: name, TS: ts})
-	}
-	for i := len(snap.Assets) - 1; i >= 0; i-- {
-		fmt.Fprintf(&p, "#EXTINF:2.000000,\n%s\n", snap.Assets[i].Name)
-	}
-	snap.Playlist = p.String()
-	return stagingpipe.Record{Kind: stagingpipe.HLS, Snapshot: snap}
-}
 
 func cliPipeFixture(t *testing.T, opts stagingpipe.ReceiveOptions) (*CLIMediaPipe, *os.File, func(...stagingpipe.Record)) {
 	t.Helper()
@@ -89,15 +44,6 @@ func cliPipeFixture(t *testing.T, opts stagingpipe.ReceiveOptions) (*CLIMediaPip
 				t.Fatal(err)
 			}
 		}
-	}
-}
-
-func cliPipeWait(t *testing.T, m *CLIMediaPipe) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if err := m.WaitReady(ctx); err != nil {
-		t.Fatal(err)
 	}
 }
 

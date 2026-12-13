@@ -27,12 +27,13 @@ type cameraStreamRepository interface {
 // pins a single generation; supervised cameras sample it once per request.
 // Neither mode can resolve sources or start processes.
 type fixtureCameraStream struct {
-	id         int64
-	hub        *ingest.Hub
-	generation uint64
-	follow     bool
-	ctx        context.Context
-	viewers    chan struct{}
+	id           int64
+	hub          *ingest.Hub
+	generation   uint64
+	follow       bool
+	ctx          context.Context
+	viewers      chan struct{}
+	verifySource func(store.CameraStreamSource) bool
 }
 
 type cameraStreamViewer interface {
@@ -101,6 +102,9 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	}
 	fields, err := repo.ReadCameraStreamSource(ctx, p, id)
+	if err == nil && fixture != nil && fixture.verifySource != nil && !fixture.verifySource(fields) {
+		err = store.ErrCameraNotFound
+	}
 	switch {
 	case errors.Is(err, store.ErrCameraNotFound):
 		s.writeError(w, r, s.api.Profile.ByNumber("215"), "Camera not found")
@@ -111,8 +115,7 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 	}
 	var viewer cameraStreamViewer
 	if ctx.Err() == nil && fixture != nil {
-		// The repository is used only for current access and camera eligibility.
-		// The returned configuration is never used by a prestarted runtime.
+		// A prestarted runtime never opens the configured source.
 		select {
 		case fixture.viewers <- struct{}{}:
 			defer func() { <-fixture.viewers }()
