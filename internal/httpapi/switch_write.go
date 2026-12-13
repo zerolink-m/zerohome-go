@@ -19,17 +19,24 @@ type switchWriteRepository interface {
 }
 
 func (s *server) serveSwitchWrite(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method != http.MethodPatch {
-		return false
-	}
 	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
-	rawID, ok := strings.CutPrefix(path, "/v1/switches/")
-	rawID, bulk := strings.CutPrefix(rawID, "bulk/")
-	if !ok || rawID == "" || strings.ContainsRune(rawID, '/') {
-		return false
-	}
-	repo, ok := s.sessions.(switchWriteRepository)
-	if !ok {
+	var action func() (cursedapi.Result, error)
+	switch r.Method {
+	case http.MethodPost:
+		repo, ok := s.sessions.(switchCreateRepository)
+		if !ok || path != "/v1/switches" && path != "/v1/switches/bulk" {
+			return false
+		}
+		action = func() (cursedapi.Result, error) { return s.createSwitches(r, repo, path == "/v1/switches/bulk") }
+	case http.MethodPatch:
+		rawID, ok := strings.CutPrefix(path, "/v1/switches/")
+		rawID, bulk := strings.CutPrefix(rawID, "bulk/")
+		repo, supported := s.sessions.(switchWriteRepository)
+		if !ok || rawID == "" || strings.ContainsRune(rawID, '/') || !supported {
+			return false
+		}
+		action = func() (cursedapi.Result, error) { return s.patchSwitch(r, repo, rawID, bulk) }
+	default:
 		return false
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -46,7 +53,7 @@ func (s *server) serveSwitchWrite(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		return true
 	}
-	result, err := s.patchSwitch(r, repo, rawID, bulk)
+	result, err := action()
 	s.writeSessionItems(w, r, result, err)
 	return true
 }
@@ -65,9 +72,9 @@ func (s *server) patchSwitch(r *http.Request, repo switchWriteRepository, rawID 
 	var patches []store.SwitchPatch
 	var invalid []object
 	if bulk {
-		patches, invalid, err = s.readSwitchEdits(data, partial)
+		patches, invalid, err = readSwitchBatch(s, data, partial, validateSwitchPatch)
 	} else {
-		patch, err = s.readSwitchPatch(data)
+		patch, err = readSwitchInput(s, data, validateSwitchPatch)
 	}
 	if err != nil {
 		return result, err
@@ -145,21 +152,21 @@ func (s *server) switchPatchError(err error) error {
 	return s.switchReadError(err)
 }
 
-func (s *server) readSwitchPatch(data object) (store.SwitchPatch, error) {
-	var patch store.SwitchPatch
+func readSwitchInput[T any](s *server, data object, validate func(object) (T, object)) (T, error) {
+	var zero T
 	raw, present := data["switch"]
 	if !present {
-		return patch, s.authFieldError(invalidFields, "switch", missingObject())
+		return zero, s.authFieldError(invalidFields, "switch", missingObject())
 	}
 	props, ok := raw.(object)
 	if !ok {
-		return patch, s.authFieldError(invalidFields, "switch", typeError("object", raw))
+		return zero, s.authFieldError(invalidFields, "switch", typeError("object", raw))
 	}
-	patch, fields := validateSwitchPatch(props)
+	input, fields := validate(props)
 	if len(fields) != 0 {
-		return store.SwitchPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
+		return zero, s.sessionError("269", invalidFields, object{"fields": fields})
 	}
-	return patch, nil
+	return input, nil
 }
 
 func validateSwitchPatch(props object) (store.SwitchPatch, object) {
@@ -202,7 +209,7 @@ func validateSwitchPatch(props object) (store.SwitchPatch, object) {
 	return patch, fields
 }
 
-func (s *server) readSwitchEdits(data object, partial bool) ([]store.SwitchPatch, []object, error) {
+func readSwitchBatch[T any](s *server, data object, partial bool, validate func(object) (T, object)) ([]T, []object, error) {
 	const key = "switches"
 	raw, present := data[key]
 	if !present {
@@ -220,12 +227,12 @@ func (s *server) readSwitchEdits(data object, partial bool) ([]store.SwitchPatch
 			"error": "too many items", "type": "array", "max_length": store.MaxSwitchBulk, "actual_length": len(items),
 		}))
 	}
-	patches := make([]store.SwitchPatch, len(items))
+	inputs := make([]T, len(items))
 	invalid := make([]object, len(items))
 	for i, raw := range items {
 		var fields, detail object
 		if props, ok := raw.(object); ok {
-			patches[i], fields = validateSwitchPatch(props)
+			inputs[i], fields = validate(props)
 			if len(fields) == 0 {
 				continue
 			}
@@ -243,7 +250,7 @@ func (s *server) readSwitchEdits(data object, partial bool) ([]store.SwitchPatch
 		}
 		invalid[i] = object{"error": "Validation error", "fields": fields}
 	}
-	return patches, invalid, nil
+	return inputs, invalid, nil
 }
 
 func (s *server) patchSwitchBatch(ctx context.Context, repo switchWriteRepository, p store.Principal, ids []int64, patches []store.SwitchPatch, invalid []object, partial bool, now time.Time) (cursedapi.Result, error) {
