@@ -76,6 +76,8 @@ func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
 	if err == nil {
 		scope := "process"
 		switch section {
+		case "":
+			scope = "mixed"
 		case "users", "motion", "cameras":
 			scope = "database"
 		case "recordings":
@@ -117,51 +119,63 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 		}
 	}
 
-	var data any
+	sections := []string{section}
+	if section == "" {
+		sections = []string{"system", "streams", "cameras", "recordings", "motion", "users", "errors", "performance"}
+	}
+	// Share one authentication, timestamp and deadline across the entire read.
+	// Missing collectors are null in the aggregate, but a failed read must
+	// never be mistaken for an empty or unconfigured collector.
+	data := cursedapi.Record{}
+	for _, name := range sections {
+		value, err := s.collectStats(ctx, principal, name, now, period)
+		if err != nil {
+			return result, s.sessionFailure("read " + name + " statistics")
+		}
+		if value == nil && section != "" {
+			return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+		}
+		data[name] = value
+	}
+	return cursedapi.Result{Code: "SUCCESS", Data: data}, nil
+}
+
+func (s *server) collectStats(ctx context.Context, principal store.Principal, section string, now time.Time, period int64) (any, error) {
 	switch section {
 	case "system":
-		data = s.stats.system(now)
+		return s.stats.system(now), nil
 	case "streams":
-		data = s.stats.streams()
+		return s.stats.streams(), nil
 	case "errors":
-		data = s.stats.errors()
+		return s.stats.errors(), nil
 	case "performance":
-		data = s.stats.performance()
+		return s.stats.performance(), nil
 	case "recordings":
 		repo, ok := s.sessions.(interface {
 			ReadRecordingStatsCameraIDs(context.Context, store.Principal, string) ([]int64, error)
 		})
 		if !ok || s.recordingRoot == "" || runtime.GOOS != "linux" {
-			return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+			return nil, nil
 		}
 		ids, err := repo.ReadRecordingStatsCameraIDs(ctx, principal, s.recordingRoot)
 		if err != nil {
-			return result, s.sessionFailure("read recording statistics cameras")
+			return nil, err
 		}
 		totals, err := recording.Aggregate(ctx, s.recordingRoot, ids)
 		if err != nil {
-			return result, s.sessionFailure("scan recording statistics")
+			return nil, err
 		}
-		data = cursedapi.Record{
+		return cursedapi.Record{
 			"total_recordings": totals.Count,
 			"total_size_gb":    roundStats(float64(totals.Bytes) / (1 << 30)),
 			"total_size_bytes": totals.Bytes,
-		}
+		}, nil
 	case "users", "motion", "cameras":
-		repo, ok := s.sessions.(statsRepository)
-		if !ok {
-			return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+		if repo, ok := s.sessions.(statsRepository); ok {
+			return readDatabaseStats(ctx, repo, principal, section, now, period)
 		}
-		data, err = readDatabaseStats(ctx, repo, principal, section, now, period)
-		if err != nil {
-			return result, s.sessionFailure("read " + section + " statistics")
-		}
-	case "":
-		return result, s.sessionError("353", "Aggregate statistics are not available in the Go service", nil)
-	default:
-		return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
 	}
-	return cursedapi.Result{Code: "SUCCESS", Data: cursedapi.Record{section: data}}, nil
+	return nil, nil
 }
 
 func readDatabaseStats(ctx context.Context, repo statsRepository, p store.Principal, section string, now time.Time, period int64) (any, error) {
@@ -309,7 +323,7 @@ func (c *statsCollector) errors() cursedapi.Record {
 	// No dedicated RTSP/ONVIF failure hooks are wired into the Go collector.
 	return cursedapi.Record{
 		"errors_by_type": byType, "http_4xx": clientErrors, "http_5xx": serverErrors,
-		"rtsp_failures": 0, "onvif_failures": 0,
+		"rtsp_failures": nil, "onvif_failures": nil,
 	}
 }
 
@@ -324,11 +338,11 @@ func (c *statsCollector) performance() cursedapi.Record {
 }
 
 func (c *statsCollector) streams() cursedapi.Record {
-	// Count live Go fMP4 HTTP responses, not upstream ingest processes. The
-	// Python HLS/WebRTC/legacy streaming protocols are not served here.
+	// Totals cover only measured live fMP4 HTTP responses. Other protocols
+	// have no counters here, so their activity is unknown, not zero.
 	active := max(0, c.activeFMP4.Load())
 	return cursedapi.Record{
-		"active_streams": cursedapi.Record{"hls": 0, "webrtc": 0, "legacy": 0, "fmp4": active, "total": active},
+		"active_streams": cursedapi.Record{"hls": nil, "webrtc": nil, "legacy": nil, "fmp4": active, "total": active},
 		"total_clients":  active,
 	}
 }
@@ -344,7 +358,7 @@ func (c *statsCollector) system(now time.Time) cursedapi.Record {
 	// This is an estimate of Go runtime CPU use relative to its GOMAXPROCS
 	// budget over the process lifetime, not a sampled host CPU percentage.
 	total, idle := samples[0].Value.Float64(), samples[1].Value.Float64()
-	cpu := 0.0
+	var cpu any // No estimate until the runtime reports a CPU budget.
 	if total > 0 {
 		cpu = roundStats(min(100, max(0, 100*(1-idle/total))))
 	}
