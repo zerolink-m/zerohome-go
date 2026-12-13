@@ -80,6 +80,49 @@ func (s Store) ReadCameraStats(ctx context.Context, p Principal) (CameraStats, e
 	return stats, nil
 }
 
+const recordingStatsCameraLimit = 1024
+
+// ReadRecordingStatsCameraIDs returns only cameras whose persisted local path
+// matches their assigned directory. As in the collector, neither enabled nor
+// record_type is a filter. Never pass a database path to the filesystem.
+func (s Store) ReadRecordingStatsCameraIDs(ctx context.Context, p Principal, root string) ([]int64, error) {
+	if err := s.checkStatsAccess(p); err != nil {
+		return nil, err
+	}
+	if resolved, err := ResolveRecordingRoot(root); err != nil || resolved == "" {
+		return nil, ErrRecordingNotConfigured
+	}
+	const query = `SELECT id, LEFT(record_metadata, 65537) FROM cams
+		WHERE record = 1 AND connection_resource_id IS NULL AND record_metadata IS NOT NULL LIMIT ?`
+	rows, err := s.DB.QueryContext(ctx, query, recordingStatsCameraLimit+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for n := 0; rows.Next(); n++ {
+		if n >= recordingStatsCameraLimit {
+			return nil, Error("recording statistics camera limit exceeded")
+		}
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) > 65536 {
+			return nil, Error("recording statistics metadata limit exceeded")
+		}
+		dir, err := localRecordingDirectory(raw)
+		if err == nil && MatchesCameraRecordingDirectory(root, id, dir.Path) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 func (s Store) ReadMotionStats(ctx context.Context, p Principal, cutoff time.Time) (MotionStats, error) {
 	if err := s.checkStatsAccess(p); err != nil {
 		return MotionStats{}, err

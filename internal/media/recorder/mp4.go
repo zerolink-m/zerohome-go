@@ -41,41 +41,44 @@ func validSource(src []byte) bool {
 	if len(src) == 0 || len(src) > MaxInputBytes {
 		return false
 	}
-	r, end := bytes.NewReader(src), int64(len(src))
-	var off int64
-	for _, want := range []string{"ftyp", "moov"} {
-		kind, n, header, ok := boxAt(r, off, end)
-		if !ok || kind != want || n == header {
-			return false
-		}
-		off += n
-	}
-	if off > fmp4.MaxInitBytes {
+	r := bytes.NewReader(src)
+	off := pairSize(r, "ftyp", "moov", fmp4.MaxInitBytes)
+	if off == 0 {
 		return false
 	}
 	pairs := 0
-	for off < end {
-		kind, n, header, ok := boxAt(r, off, end)
-		if !ok || n == header {
+	for off < len(src) {
+		r.Reset(src[off:])
+		n := pairSize(r, "moof", "mdat", fmp4.MaxFragmentBytes)
+		if n == 0 {
+			return pairs > 0 && isTrailer(src[off:])
+		}
+		if pairs == 0 && fmp4.StartsWithNonSync(src[off:off+n]) {
 			return false
 		}
-		if kind == "mfra" {
-			return pairs > 0 && n <= fmp4.MaxFragmentBytes && off+n == end
-		}
-		if kind != "moof" {
-			return false
-		}
-		kind, data, header, ok := boxAt(r, off+n, end)
-		if !ok || kind != "mdat" || data == header || n+data > fmp4.MaxFragmentBytes {
-			return false
-		}
-		if pairs == 0 && fmp4.StartsWithNonSync(src[off:off+n+data]) {
-			return false
-		}
-		off += n + data
+		off += n
 		pairs++
 	}
 	return pairs > 0
+}
+
+// pairSize returns zero unless both boxes are nonempty and fit the limit.
+func pairSize(r *bytes.Reader, first, second string, limit int) int {
+	end := r.Size()
+	var off int64
+	for _, want := range []string{first, second} {
+		kind, n, header, ok := boxAt(r, off, end)
+		if !ok || kind != want || n == header || off+n > int64(limit) {
+			return 0
+		}
+		off += n
+	}
+	return int(off)
+}
+
+func isTrailer(src []byte) bool {
+	kind, n, header, ok := boxAt(bytes.NewReader(src), 0, int64(len(src)))
+	return ok && kind == "mfra" && n > header && n == int64(len(src)) && n <= fmp4.MaxFragmentBytes
 }
 
 func completeOutput(r io.ReaderAt, end int64) bool {

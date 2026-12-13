@@ -70,6 +70,14 @@ func record(ctx context.Context, root string, cameraID int64, source []byte, ffm
 	return name, nil
 }
 
+func checkDestination(root string, cameraID int64) error {
+	dir, err := cameraDirectory(root, cameraID)
+	if err == nil {
+		unix.Close(dir)
+	}
+	return err
+}
+
 func cameraDirectory(root string, cameraID int64) (int, error) {
 	if cameraID <= 0 || !filepath.IsAbs(root) || filepath.Clean(root) == "/" || strings.ContainsRune(root, 0) {
 		return -1, ErrDestination

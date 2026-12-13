@@ -23,6 +23,7 @@ type Manager struct {
 	run      Runner
 	capacity int
 	idle     time.Duration
+	retry    RestartPolicy
 	closed   bool
 	drained  chan struct{}
 	sources  map[int64]*liveSource
@@ -33,6 +34,8 @@ type liveSource struct {
 	hub          *Hub
 	generation   uint64
 	cancel       context.CancelFunc
+	cancelRun    context.CancelFunc
+	restarting   bool
 	viewers      int
 	idleTimer    *time.Timer
 	idleSequence uint64
@@ -52,8 +55,9 @@ func NewManager(run Runner, capacity int, idle time.Duration) *Manager {
 }
 
 // Attach shares one process per camera. A source change fences the old process
-// and requires a fresh request after it is fully reaped. Process errors end all
-// current viewers; only a new attachment can start another run.
+// and requires a fresh request after it is fully reaped. Viewers never span
+// generations. With supervision, Attach during backoff waits for the next run
+// via Viewer.Next. Callers must still authorize each attachment separately.
 func (m *Manager) Attach(cameraID int64, source string) (*Viewer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -69,13 +73,23 @@ func (m *Manager) Attach(cameraID int64, source string) (*Viewer, error) {
 			m.stop(entry)
 			return nil, ErrSourceChanging
 		}
+		if entry.restarting {
+			return nil, ErrSourceChanging
+		}
 		const maxViewersPerSource = 64
 		if entry.viewers >= maxViewersPerSource {
 			return nil, ErrViewerLimit
 		}
 		sub, ok := entry.hub.SubscribeGeneration(entry.generation)
 		if !ok {
-			m.stop(entry)
+			// A Runner may finish its generation just before returning.
+			// Preserve supervised retries only for that expected transition.
+			entry.hub.mu.Lock()
+			finished := entry.hub.finished && entry.hub.generation == entry.generation+1
+			entry.hub.mu.Unlock()
+			if m.retry.MaxRetries == 0 || !finished {
+				m.stop(entry)
+			}
 			return nil, ErrSourceChanging
 		}
 		entry.idleSequence++
@@ -95,17 +109,7 @@ func (m *Manager) Attach(cameraID int64, source string) (*Viewer, error) {
 	entry = &liveSource{url: source, hub: hub, generation: gen, cancel: cancel, viewers: 1}
 	m.sources[cameraID] = entry
 	viewer := &Viewer{sub: hub.Subscribe(true), manager: m, entry: entry}
-	go func() {
-		err := m.run(ctx, hub, gen, source)
-		hub.finishGeneration(gen, err)
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.stop(entry)
-		delete(m.sources, cameraID)
-		if m.closed && len(m.sources) == 0 {
-			close(m.drained)
-		}
-	}()
+	go m.supervise(ctx, cameraID, entry)
 	return viewer, nil
 }
 

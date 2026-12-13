@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"runtime"
 	"runtime/metrics"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	cursedapi "github.com/zerolink-m/cursedapi-go"
+	"github.com/zerolink-m/zerohome-go/internal/media/recording"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
@@ -76,6 +78,8 @@ func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
 		switch section {
 		case "users", "motion", "cameras":
 			scope = "database"
+		case "recordings":
+			scope = "local"
 		}
 		w.Header().Set("Cursed-Stats-Scope", scope)
 	}
@@ -123,6 +127,26 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 		data = s.stats.errors()
 	case "performance":
 		data = s.stats.performance()
+	case "recordings":
+		repo, ok := s.sessions.(interface {
+			ReadRecordingStatsCameraIDs(context.Context, store.Principal, string) ([]int64, error)
+		})
+		if !ok || s.recordingRoot == "" || runtime.GOOS != "linux" {
+			return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+		}
+		ids, err := repo.ReadRecordingStatsCameraIDs(ctx, principal, s.recordingRoot)
+		if err != nil {
+			return result, s.sessionFailure("read recording statistics cameras")
+		}
+		totals, err := recording.Aggregate(ctx, s.recordingRoot, ids)
+		if err != nil {
+			return result, s.sessionFailure("scan recording statistics")
+		}
+		data = cursedapi.Record{
+			"total_recordings": totals.Count,
+			"total_size_gb":    roundStats(float64(totals.Bytes) / (1 << 30)),
+			"total_size_bytes": totals.Bytes,
+		}
 	case "users", "motion", "cameras":
 		repo, ok := s.sessions.(statsRepository)
 		if !ok {

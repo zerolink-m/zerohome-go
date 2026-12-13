@@ -33,6 +33,38 @@ func TestDatabaseStatsAccess(t *testing.T) {
 	}
 }
 
+func TestRecordingStatsCameraIDs(t *testing.T) {
+	root := t.TempDir()
+	other := t.TempDir()
+	ctx := context.Background()
+	admin := Principal{UserID: 1, Role: "admin"}
+	row := func(id int64, path string) []driver.Value {
+		return []driver.Value{id, `{"local":{"path":"` + path + `"}}`}
+	}
+	query := step{kind: "query", query: `SELECT id, LEFT(record_metadata, 65537) FROM cams
+		WHERE record = 1 AND connection_resource_id IS NULL AND record_metadata IS NOT NULL LIMIT ?`, args: []any{int64(recordingStatsCameraLimit + 1)}}
+	query.data = [][]driver.Value{row(1, root+"/1"), row(2, root+"/1"), row(3, root+"/x/../3"), row(4, other+"/4"), row(5, root+"/5/"), {int64(6), `{}`}, {int64(7), `bad`}, row(8, root+"/8")}
+	s := testStore(t, query)
+	for _, p := range []Principal{{Role: "admin"}, {UserID: 1, Role: "user"}} {
+		if _, err := s.ReadRecordingStatsCameraIDs(ctx, p, root); err != ErrForbidden {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.ReadRecordingStatsCameraIDs(ctx, admin, ""); err != ErrRecordingNotConfigured {
+		t.Fatal(err)
+	}
+	ids, err := s.ReadRecordingStatsCameraIDs(ctx, admin, root)
+	if err != nil || !reflect.DeepEqual(ids, []int64{1, 8}) {
+		t.Fatalf("IDs %v, %v", ids, err)
+	}
+	for len(query.data) <= recordingStatsCameraLimit {
+		query.data = append(query.data, row(9, ""))
+	}
+	if ids, err := testStore(t, query).ReadRecordingStatsCameraIDs(ctx, admin, root); err == nil || ids != nil {
+		t.Fatalf("partial IDs %v, %v", ids, err)
+	}
+}
+
 func TestMotionStatsRollbackOnBreakdownFailure(t *testing.T) {
 	cutoff := time.Unix(1_700_000_000, 0)
 	args := []any{cutoff.Unix()}

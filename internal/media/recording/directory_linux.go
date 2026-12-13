@@ -62,6 +62,22 @@ func (d directory) stat(name string) (Metadata, error) {
 }
 
 func (d directory) walk(ctx context.Context, yield func(Metadata) error) error {
+	return d.walkNames(ctx, func(name string) error {
+		if !ValidID(name) {
+			return nil
+		}
+		row, err := d.stat(name)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return yield(row)
+	})
+}
+
+func (d directory) walkNames(ctx context.Context, yield func(string) error) error {
 	fd, err := unix.Openat(int(d.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return ErrDirectory
@@ -80,17 +96,7 @@ func (d directory) walk(ctx context.Context, yield func(Metadata) error) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if !ValidID(name) {
-				continue
-			}
-			row, err := d.stat(name)
-			if errors.Is(err, ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := yield(row); err != nil {
+			if err := yield(name); err != nil {
 				return err
 			}
 		}
