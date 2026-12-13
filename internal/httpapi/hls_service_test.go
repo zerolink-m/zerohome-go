@@ -3,12 +3,15 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,10 +32,21 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ "${ZEROHOME_TEST_HLS_FRAMED:-}" = 1 ]; then
+    # The previous child's scratch directory must be gone before launch.
+    set -- ../*
+    [ "$#" = 1 ] || touch ../overlap
+    # Skip synthetic ftyp, moof and mdat headers, leaving the generation marker.
+    dd bs=1 count=24 of=/dev/null 2>/dev/null
+fi
 while IFS= read -r line; do
-    [ "$line" = publish ] || exit 17
+    case "$line" in
+        publish) payload=0123456789 ;;
+        generation-*) payload=$line ;;
+        *) exit 17 ;;
+    esac
     name=$(printf "$pattern" "$seq")
-    printf '0123456789' > "$name"
+    printf '%s' "$payload" > "$name"
     printf '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:%s\n#EXTINF:1,\n%s\n' "$seq" "$name" > playlist.tmp
     /bin/mv playlist.tmp playlist.m3u8
     seq=$((seq + 1))
@@ -217,6 +231,153 @@ func TestScratchHLSFollowsLatestGeneration(t *testing.T) {
 		t.Fatalf("stop during loss: %v", err)
 	}
 	assertScratchHLSClean(t, scratch, hub)
+}
+
+func TestScratchHLSSupervisedIngest(t *testing.T) {
+	t.Setenv("ZEROHOME_TEST_HLS_FRAMED", "1")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	svc, scratch := scratchHLSFixture(t, ctx)
+	const id = 42
+	type run struct {
+		ctx context.Context
+		hub *ingest.Hub
+		gen uint64
+	}
+	started := make(chan run)
+	loss := make(chan struct{})
+	var active atomic.Int32
+	manager, err := ingest.NewSupervisedManager(func(c context.Context, hub *ingest.Hub, gen uint64, _ string) error {
+		if active.Add(1) != 1 {
+			t.Error("overlapping ingest runners")
+		}
+		defer active.Add(-1)
+		select {
+		case started <- run{c, hub, gen}:
+		case <-c.Done():
+			return c.Err()
+		}
+		select {
+		case <-loss:
+			return ingest.ErrProcessExit
+		case <-c.Done():
+			return c.Err()
+		}
+	}, 1, 0, ingest.RestartPolicy{Initial: time.Millisecond, Max: time.Millisecond, Stable: time.Minute, MaxRetries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown(ctx)
+	viewer, err := manager.Attach(id, "synthetic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewer.Close()
+	next := func() run {
+		t.Helper()
+		select {
+		case r := <-started:
+			return r
+		case <-ctx.Done():
+			t.Fatal("ingest did not start")
+			return run{}
+		}
+	}
+	r := next()
+	supervisor, err := svc.Start(id, r.hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale string
+	for seq := 0; seq < 3; seq++ {
+		g := r.hub.Generation()
+		if g.ID != r.gen {
+			t.Fatalf("hub generation %d, runner %d", g.ID, r.gen)
+		}
+		// Use the local splitter and GOP replay, not FeedRemote or a manual Reset.
+		marker := fmt.Sprintf("generation-%d", r.gen)
+		boxes := []byte("\x00\x00\x00\x08ftyp\x00\x00\x00\x08moof\x00\x00\x00\x00mdat" + marker + "\n")
+		boxes[19] = byte(len(boxes) - 16) // size of the small mdat box
+		if err := r.hub.Feed(r.gen, boxes); err != nil {
+			t.Fatal(err)
+		}
+		waitScratchHLSReady(t, supervisor)
+		// The manager viewer is generation-bound; only HLS follows replacements.
+		wantViewers := 1
+		if seq == 0 {
+			wantViewers++
+		}
+		if n := r.hub.Viewers(); n != wantViewers {
+			t.Fatalf("generation %d: unexpected subscriptions: %d", r.gen, n)
+		}
+		body, err := svc.Playlist(ctx, id)
+		want := fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d\n", seq)
+		if seq > 1 {
+			want += fmt.Sprintf("#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", seq-1)
+		}
+		if seq > 0 {
+			want += "#EXT-X-DISCONTINUITY\n"
+			assertScratchHLSSegmentMissing(t, svc, id, stale)
+		}
+		if err != nil || !strings.Contains(body, want) {
+			t.Fatalf("playlist %d: %q, %v", seq, body, err)
+		}
+		stale = scratchHLSSegmentName(t, body)
+		segment, err := svc.OpenSegment(ctx, id, stale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(io.NewSectionReader(segment.File, 0, segment.Size))
+		segment.File.Close()
+		if err != nil || string(data) != marker {
+			t.Fatalf("expected %q, got %q, %v", marker, data, err)
+		}
+		switch seq {
+		case 0:
+			if !viewer.Restart() {
+				t.Fatal("restart rejected")
+			}
+		case 1:
+			if viewer.Restart() {
+				t.Fatal("stale viewer restarted replacement")
+			}
+			select {
+			case loss <- struct{}{}:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		case 2:
+			if err := manager.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case <-g.Ended:
+		case <-ctx.Done():
+			t.Fatal("generation not retired")
+		}
+		if r.ctx.Err() != context.Canceled {
+			t.Fatal("runner context not canceled")
+		}
+		if _, err := svc.Playlist(ctx, id); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("retired playlist: %v", err)
+		}
+		assertScratchHLSSegmentMissing(t, svc, id, stale)
+		if _, err := svc.Start(id, r.hub); !errors.Is(err, hls.ErrActive) {
+			t.Fatalf("supervisor ownership during loss: %v", err)
+		}
+		if seq < 2 {
+			newRun := next()
+			if newRun.hub != r.hub || newRun.gen != r.gen+1 {
+				t.Fatal("expected next generation on same hub")
+			}
+			r = newRun
+		}
+	}
+	if err := svc.Stop(id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop after ingest shutdown: %v", err)
+	}
+	assertScratchHLSClean(t, scratch, r.hub)
 }
 
 func TestScratchHLSServiceParentCancellation(t *testing.T) {
