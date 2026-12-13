@@ -1,12 +1,25 @@
 package httpapi
 
-import "github.com/zerolink-m/zerohome-go/internal/store"
+import (
+	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
+	"github.com/zerolink-m/zerohome-go/internal/store"
+)
 
-// MediaConfig controls opt-in media delivery. The zero value leaves recording
+// MotionPhotoReader must enforce the camera scope and bound object size.
+// Both motionstore.Local and motionstore.S3 implement this read-only contract.
+type MotionPhotoReader interface {
+	GetScoped(cameraID int64, key string) ([]byte, error)
+}
+
+// MediaConfig controls opt-in media delivery. The zero value leaves media
 // routes disabled. Use the same resolved root in the store for recording share
 // issuance.
 type MediaConfig struct {
 	RecordingRoot string
+	// The caller owns these stores for the handler lifetime. Only events
+	// without an object key may use the legacy local layout.
+	MotionPhotoStore       MotionPhotoReader
+	MotionPhotoLegacyStore *motionstore.Local
 	// AllowQuiescentCameraDelete is only for an isolated deployment without
 	// Python/media workers. Database predicates alone cannot fence them.
 	AllowQuiescentCameraDelete bool

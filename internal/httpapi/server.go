@@ -115,7 +115,7 @@ type server struct {
 	assignmentReadLimit        pointLimiter
 	statsLimit                 pointLimiter
 	motionReadLimit            pointLimiter
-	motionPhotoStore           *motionstore.Local
+	motionPhotoStore           MotionPhotoReader
 	motionPhotoLegacyStore     *motionstore.Local
 	motionPhotoLimit           pointLimiter
 	stats                      statsCollector
@@ -142,12 +142,15 @@ func NewWithAccounts(version string, repo SessionRepository, config AuthConfig) 
 	return NewWithAccountsAndMedia(version, repo, config, MediaConfig{})
 }
 
-// NewWithAccountsAndMedia enables explicitly configured local media reads.
+// NewWithAccountsAndMedia enables explicitly configured media reads.
 func NewWithAccountsAndMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (http.Handler, error) {
 	s, err := newServerWithAccountsAndMedia(version, repo, config, media)
 	if err != nil {
 		return nil, err
 	}
+	// Staging constructors share the base server, not the normal photo stores.
+	s.motionPhotoStore = media.MotionPhotoStore
+	s.motionPhotoLegacyStore = media.MotionPhotoLegacyStore
 	return s, nil
 }
 

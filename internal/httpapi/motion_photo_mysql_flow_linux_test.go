@@ -79,13 +79,10 @@ func TestMotionPhotoMySQLFlow(t *testing.T) {
 			t.Errorf("close photo store: %v", err)
 		}
 	})
-	api, err := newServerWithAccountsAndMedia("", repo, AuthConfig{}, MediaConfig{})
+	api, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, MediaConfig{MotionPhotoStore: local, MotionPhotoLegacyStore: local})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The HTTP server has no public photo-store wiring yet. Use its real route
-	// with the same storage root and SQL repository as the motion session.
-	api.motionPhotoStore = local
 	server := httptest.NewServer(api)
 	t.Cleanup(server.Close)
 
