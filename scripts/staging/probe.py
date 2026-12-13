@@ -35,7 +35,7 @@ def request(method, path, status, code, *, payload=None, token=None):
         connection.close()
 
 
-def main():
+def check_health():
     deadline = time.monotonic() + 40
     while True:
         try:
@@ -49,6 +49,9 @@ def main():
     require(version["version"]["app"] == "staging-smoke", "Wrong Go instance/version marker")
     print("PASS: Go HTTP health and staging version marker", flush=True)
 
+
+def main():
+    check_health()
     credentials = {"email": "staging-smoke@example.test", "password": "staging-only-user-password"}
     user = {**credentials, "name": "Stage", "surname": "Smoke"}
     registered = request("POST", "/v1/auth/register", 201, "039", payload={"data": {"user": user}})
