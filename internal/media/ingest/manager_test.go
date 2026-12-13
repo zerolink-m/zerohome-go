@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,6 +75,124 @@ func TestManagerSharesSourceAndWaitsForReap(t *testing.T) {
 	}
 	if _, err := m.Attach(2, "source-b"); !errors.Is(err, ErrSourceLimit) {
 		t.Fatalf("capacity released before reap: %v", err)
+	}
+}
+
+func TestManagerPinOwnership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{}, 2)
+	reap := make(chan struct{})
+	m := NewManager(func(c context.Context, _ *Hub, _ uint64, _ string) error {
+		started <- struct{}{}
+		<-c.Done()
+		<-reap
+		return c.Err()
+	}, 1, 0)
+	defer m.Shutdown(ctx)
+	defer close(reap)
+	pin, err := m.Pin(1, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	v, err := m.Attach(1, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin.Hub().Viewers() != 1 {
+		t.Fatal("pin allocated a viewer queue")
+	}
+	v.Close()
+	other, err := m.Pin(1, "a")
+	if err != nil || other.Hub() != pin.Hub() || other.Done() != pin.Done() || pin.Hub().Viewers() != 0 {
+		t.Fatalf("pin did not hold source: %v", err)
+	}
+	other.Release()
+	other.Release()
+	if _, err := m.Pin(2, "b"); !errors.Is(err, ErrSourceLimit) {
+		t.Fatal(err)
+	}
+	if _, err := m.Pin(1, "b"); !errors.Is(err, ErrSourceChanging) {
+		t.Fatal(err)
+	}
+	select {
+	case <-pin.Done():
+		t.Fatal("done before reap")
+	default:
+	}
+	select {
+	case reap <- struct{}{}:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-pin.Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	fresh, err := m.Pin(1, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin.Release()
+	v, err = m.Attach(1, "b")
+	if err != nil || fresh.Hub() == pin.Hub() {
+		t.Fatalf("stale release affected replacement: %v", err)
+	}
+	v.Close()
+	fresh.Release()
+	select {
+	case reap <- struct{}{}:
+	case <-fresh.Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-fresh.Done():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestManagerPinShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m := NewManager(func(c context.Context, _ *Hub, _ uint64, _ string) error { <-c.Done(); return c.Err() }, 1, time.Hour)
+	owner, err := m.Pin(1, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			p, err := m.Pin(1, "a")
+			if errors.Is(err, ErrManagerClosed) {
+				return
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			p.Release()
+		})
+	}
+	if err := m.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	select {
+	case <-owner.Done():
+	default:
+		t.Fatal("shutdown returned before closing pin")
+	}
+	owner.Release()
+	if _, err := m.Pin(1, "a"); !errors.Is(err, ErrManagerClosed) {
+		t.Fatal(err)
 	}
 }
 

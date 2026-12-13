@@ -112,6 +112,7 @@ func (m *Manager) supervise(ctx context.Context, id int64, e *liveSource) {
 	}
 	m.stop(e)
 	delete(m.sources, id)
+	close(e.done)
 	if m.closed && len(m.sources) == 0 {
 		close(m.drained)
 	}

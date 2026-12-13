@@ -470,7 +470,7 @@ func TestScratchHLSServiceFailedStartAndChildExit(t *testing.T) {
 	}
 }
 
-func scratchHLSFixture(t *testing.T, parent context.Context) (*scratchHLSService, string) {
+func scratchHLSOptions(t *testing.T) (hls.ProcessOptions, string) {
 	t.Helper()
 	scratch := t.TempDir()
 	t.Setenv("TMPDIR", scratch)
@@ -478,9 +478,15 @@ func scratchHLSFixture(t *testing.T, parent context.Context) (*scratchHLSService
 	if err := os.WriteFile(bin, []byte(scratchHLSChild), 0700); err != nil {
 		t.Fatal(err)
 	}
-	svc := newScratchHLSService(parent, 1, 2, hls.ProcessOptions{
+	return hls.ProcessOptions{
 		Binary: bin, ReadyTimeout: 5 * time.Second, StallTimeout: 15 * time.Second,
-	})
+	}, scratch
+}
+
+func scratchHLSFixture(t *testing.T, parent context.Context) (*scratchHLSService, string) {
+	t.Helper()
+	opts, scratch := scratchHLSOptions(t)
+	svc := newScratchHLSService(parent, 1, 2, opts)
 	t.Cleanup(svc.Close)
 	return svc, scratch
 }
