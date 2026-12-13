@@ -36,6 +36,10 @@ const (
 // or fragment. An empty endpoint disables that service. An empty username and
 // password omit WS-Security. Timeout defaults to 10 seconds and is capped at 30.
 type ClientConfig struct {
+	// DeviceEndpoint enables media discovery only with a pinned MediaEndpoint.
+	DeviceEndpoint string
+	// StreamPort pins the RTSP port on the media host (zero means 554).
+	StreamPort    uint16
 	MediaEndpoint string
 	PTZEndpoint   string
 	Username      string
@@ -43,15 +47,17 @@ type ClientConfig struct {
 	Timeout       time.Duration
 }
 
-// Client sends only the codec's three operations to its configured endpoints.
+// Client sends SOAP operations only to its configured endpoints.
 // A Client constructed by NewClient is safe for concurrent calls.
 type Client struct {
-	mediaEndpoint *url.URL
-	ptzEndpoint   *url.URL
-	username      string
-	password      string
-	timeout       time.Duration
-	transport     http.RoundTripper
+	deviceEndpoint *url.URL
+	streamPort     uint16
+	mediaEndpoint  *url.URL
+	ptzEndpoint    *url.URL
+	username       string
+	password       string
+	timeout        time.Duration
+	transport      http.RoundTripper
 }
 
 // String and GoString keep credentials and endpoints out of formatted logs.
@@ -78,7 +84,10 @@ func NewClient(cfg ClientConfig, transport http.RoundTripper) (*Client, error) {
 
 	mediaURL, mediaOK := fixtureEndpoint(cfg.MediaEndpoint)
 	ptzURL, ptzOK := fixtureEndpoint(cfg.PTZEndpoint)
-	if !mediaOK || !ptzOK || (mediaURL == nil && ptzURL == nil) ||
+	deviceURL, deviceOK := fixtureEndpoint(cfg.DeviceEndpoint)
+	if !mediaOK || !ptzOK || !deviceOK || (mediaURL == nil && ptzURL == nil) ||
+		(deviceURL != nil && (mediaURL == nil || deviceURL.Hostname() != mediaURL.Hostname())) ||
+		(cfg.StreamPort != 0 && mediaURL == nil) ||
 		cfg.Timeout < 0 || cfg.Timeout > maxClientTimeout ||
 		!validUsername(cfg.Username) || len(cfg.Password) > maxCredentialBytes ||
 		!utf8.ValidString(cfg.Password) || (cfg.Username == "" && cfg.Password != "") {
@@ -87,13 +96,18 @@ func NewClient(cfg ClientConfig, transport http.RoundTripper) (*Client, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = defaultClientTimeout
 	}
+	if cfg.StreamPort == 0 {
+		cfg.StreamPort = defaultStreamPort
+	}
 	return &Client{
-		mediaEndpoint: mediaURL,
-		ptzEndpoint:   ptzURL,
-		username:      cfg.Username,
-		password:      cfg.Password,
-		timeout:       cfg.Timeout,
-		transport:     transport,
+		deviceEndpoint: deviceURL,
+		streamPort:     cfg.StreamPort,
+		mediaEndpoint:  mediaURL,
+		ptzEndpoint:    ptzURL,
+		username:       cfg.Username,
+		password:       cfg.Password,
+		timeout:        cfg.Timeout,
+		transport:      transport,
 	}, nil
 }
 

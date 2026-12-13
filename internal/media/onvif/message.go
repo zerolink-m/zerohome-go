@@ -1,7 +1,6 @@
-// Package onvif encodes and decodes local ONVIF SOAP messages for the
-// GetStatus, GetProfiles, and AbsoluteMove slice of app/services/onvif_client.py
-// at Python revision 2d9667fa5862e34a8cf7240a017bc40a61cc5a61.
-// It does not discover devices, authenticate, or perform I/O with cameras.
+// Package onvif provides bounded SOAP codecs and a pinned loopback fixture
+// client for ONVIF media discovery, stream URI retrieval and PTZ operations.
+// It does not scan for devices or open streams.
 package onvif
 
 import (
@@ -159,7 +158,7 @@ func MarshalGetProfilesRequest() []byte {
 
 // MarshalGetStatusRequest builds a SOAP 1.2 envelope with no security header.
 func MarshalGetStatusRequest(profileToken string) ([]byte, error) {
-	token, err := tokenXML(profileToken)
+	token, err := tokenXML("ptz", profileToken)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +169,7 @@ func MarshalGetStatusRequest(profileToken string) ([]byte, error) {
 // The caller supplies the fully resolved target, already checked against the
 // camera's configured ranges; this codec rejects only invalid wire values.
 func MarshalAbsoluteMoveRequest(profileToken string, target Position) ([]byte, error) {
-	token, err := tokenXML(profileToken)
+	token, err := tokenXML("ptz", profileToken)
 	if err != nil || !finite(target.Pan) || !finite(target.Tilt) || !finite(target.Zoom) {
 		return nil, ErrBadRequest
 	}
@@ -194,15 +193,15 @@ func validToken(s string) bool {
 	return true
 }
 
-func tokenXML(s string) (string, error) {
+func tokenXML(prefix, s string) (string, error) {
 	if !validToken(s) {
 		return "", ErrBadRequest
 	}
 	var b strings.Builder
-	b.WriteString(`<ptz:ProfileToken>`)
+	b.WriteString(`<` + prefix + `:ProfileToken>`)
 	if err := xml.EscapeText(&b, []byte(s)); err != nil {
 		return "", ErrBadRequest
 	}
-	b.WriteString(`</ptz:ProfileToken>`)
+	b.WriteString(`</` + prefix + `:ProfileToken>`)
 	return b.String(), nil
 }
