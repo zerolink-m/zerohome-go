@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/fmp4"
 	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
 )
 
-// Rotation targets a fragment count, not a wall-clock duration. MaxBytes
-// includes the initialization segment and may not exceed MaxInputBytes.
-// All fields must be positive; MaxClips is capped at 1024 per call.
+// Rotation requires exactly one positive target; leave the other zero.
+// TargetDuration measures video decode time, independent of delivery speed.
+// It requires a video track with a positive timescale and strictly increasing
+// tfdt timestamps in each retained fragment. MaxBytes includes initialization
+// and must be in [1, MaxInputBytes]; MaxClips must be in [1, 1024].
 type Rotation struct {
 	TargetFragments int
+	TargetDuration  time.Duration
 	MaxBytes        int
 	MaxClips        int
 }
@@ -34,7 +38,9 @@ func RecordGeneration(ctx context.Context, root string, cameraID int64, hub *ing
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if hub == nil || limits.TargetFragments <= 0 || limits.MaxBytes <= 0 || limits.MaxBytes > MaxInputBytes || limits.MaxClips <= 0 || limits.MaxClips > 1024 {
+	countMode := limits.TargetFragments > 0 && limits.TargetDuration == 0
+	durationMode := limits.TargetDuration > 0 && limits.TargetFragments == 0
+	if hub == nil || (!countMode && !durationMode) || limits.MaxBytes <= 0 || limits.MaxBytes > MaxInputBytes || limits.MaxClips <= 0 || limits.MaxClips > 1024 {
 		return nil, ErrInput
 	}
 	if err := checkDestination(root, cameraID); err != nil {
@@ -58,6 +64,13 @@ func (r Rotation) consume(ctx context.Context, sub *ingest.Subscription, publish
 	if len(init) >= r.MaxBytes || pairSize(bytes.NewReader(init), "ftyp", "moov", fmp4.MaxInitBytes) != len(init) {
 		return nil, ErrInput
 	}
+	var clock videoClock
+	if r.TargetDuration > 0 {
+		clock, err = readVideoClock(init)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Reuse a single clip across synchronous remuxes. The Hub independently
 	// bounds its subscriber queue and disconnects us if publication falls behind.
 	clip := init
@@ -66,6 +79,9 @@ func (r Rotation) consume(ctx context.Context, sub *ingest.Subscription, publish
 	flush := func() error {
 		if count == 0 {
 			return ErrInput
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		id, err := publish(clip)
 		if err != nil {
@@ -93,13 +109,25 @@ func (r Rotation) consume(ctx context.Context, sub *ingest.Subscription, publish
 		if count == 0 && nonSync {
 			continue
 		}
-		if count > 0 && !nonSync && (count >= r.TargetFragments || len(fragment) > r.MaxBytes-len(clip)) {
+		reached := count >= r.TargetFragments
+		if r.TargetDuration > 0 {
+			stamp, err := clock.decodeTime(fragment)
+			if err != nil || (count > 0 && stamp <= clock.last) {
+				return ids, ErrInput
+			}
+			clock.last = stamp
+			reached = count > 0 && clock.reached(r.TargetDuration)
+		}
+		if count > 0 && !nonSync && (reached || len(fragment) > r.MaxBytes-len(clip)) {
 			if err := flush(); err != nil || len(ids) == r.MaxClips {
 				return ids, err
 			}
 		}
 		if len(fragment) > r.MaxBytes-len(clip) {
 			return ids, ErrInput
+		}
+		if count == 0 {
+			clock.start = clock.last
 		}
 		clip = append(clip, fragment...)
 		count++

@@ -33,14 +33,14 @@ func TestRotationBoundaries(t *testing.T) {
 		want      []string
 		wantErr   error
 	}{
-		{"sync and tail", Rotation{1, 1024, 3}, [][]byte{b, a, b, c}, []string{"ab", "c"}, nil},
-		{"byte rotation", Rotation{10, one, 3}, [][]byte{a, c}, []string{"a", "c"}, nil},
-		{"clip limit", Rotation{1, 1024, 1}, [][]byte{a, c}, []string{"a"}, nil},
-		{"oversized GOP", Rotation{1, one, 3}, [][]byte{a, b}, nil, ErrInput},
-		{"oversized fragment", Rotation{1, one - 1, 3}, [][]byte{a}, nil, ErrInput},
-		{"no sync", Rotation{1, 1024, 3}, [][]byte{b}, nil, ErrInput},
-		{"malformed tail", Rotation{1, 1024, 3}, [][]byte{a, c, b[:10]}, []string{"a"}, ErrInput},
-		{"trailer", Rotation{1, 1024, 3}, [][]byte{a, box("mfra", []byte{1})}, []string{"a"}, nil},
+		{"sync and tail", Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 3}, [][]byte{b, a, b, c}, []string{"ab", "c"}, nil},
+		{"byte rotation", Rotation{TargetFragments: 10, MaxBytes: one, MaxClips: 3}, [][]byte{a, c}, []string{"a", "c"}, nil},
+		{"clip limit", Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 1}, [][]byte{a, c}, []string{"a"}, nil},
+		{"oversized GOP", Rotation{TargetFragments: 1, MaxBytes: one, MaxClips: 3}, [][]byte{a, b}, nil, ErrInput},
+		{"oversized fragment", Rotation{TargetFragments: 1, MaxBytes: one - 1, MaxClips: 3}, [][]byte{a}, nil, ErrInput},
+		{"no sync", Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 3}, [][]byte{b}, nil, ErrInput},
+		{"malformed tail", Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 3}, [][]byte{a, c, b[:10]}, []string{"a"}, ErrInput},
+		{"trailer", Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 3}, [][]byte{a, box("mfra", []byte{1})}, []string{"a"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := ingest.New(0, 0)
@@ -81,7 +81,7 @@ func TestRotationBoundaries(t *testing.T) {
 func TestGenerationFailures(t *testing.T) {
 	root, dir := scratch(t)
 	src := framingFixture()
-	limits := Rotation{1, 1024, 3}
+	limits := Rotation{TargetFragments: 1, MaxBytes: 1024, MaxClips: 3}
 	for _, tc := range []struct {
 		name string
 		want error

@@ -101,7 +101,12 @@ func TestFFmpegRecording(t *testing.T) {
 				hub.Reset(err)
 				feed <- err
 			}()
-			ids, err := RecordGeneration(ctx, root, 42, hub, gen, Rotation{TargetFragments: 1, MaxBytes: MaxInputBytes, MaxClips: 3})
+			limits := Rotation{TargetFragments: 1, MaxBytes: MaxInputBytes, MaxClips: 3}
+			if audio {
+				limits.TargetFragments = 0
+				limits.TargetDuration = time.Second
+			}
+			ids, err := RecordGeneration(ctx, root, 42, hub, gen, limits)
 			if err != nil || len(ids) != 2 || ids[0] == ids[1] {
 				t.Fatalf("rotation = %v, %v", ids, err)
 			}
