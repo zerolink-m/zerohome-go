@@ -274,3 +274,19 @@ func readSwitchRows(ctx context.Context, tx *sql.Tx, query string, args []any) (
 	}
 	return out, rows.Err()
 }
+
+// ReadSharedSwitch requires prior CheckShareAccess for this exact device_use
+// scope. Unlike session reads, the grant covers only the row, regardless of
+// enabled/provider availability, and never grants children or usage history.
+func (s Store) ReadSharedSwitch(ctx context.Context, id int64) (SwitchMetadata, error) {
+	var row SwitchMetadata
+	if s.DB == nil {
+		return row, ErrNoDB
+	}
+	err := s.DB.QueryRowContext(ctx, `SELECT id, owner, name, enabled, control_protocol, state, state_updated_at, updated_at, added_at FROM switches WHERE id = ?`, id).Scan(
+		&row.ID, &row.Owner, &row.Name, &row.Enabled, &row.ControlProtocol, &row.State, &row.StateUpdatedAt, &row.UpdatedAt, &row.AddedAt)
+	if err == sql.ErrNoRows {
+		return row, ErrSwitchNotFound
+	}
+	return row, err
+}

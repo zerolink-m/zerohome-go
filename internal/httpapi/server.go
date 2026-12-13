@@ -99,6 +99,7 @@ type server struct {
 	recordingSnapshotSlots     chan struct{}
 	webrtcICELimit             pointLimiter
 	switchReadLimit            pointLimiter
+	switchStateReadLimit       pointLimiter
 	switchWriteLimit           pointLimiter
 	connectionReadLimit        pointLimiter
 	connectionWriteLimit       pointLimiter

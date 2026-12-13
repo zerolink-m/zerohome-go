@@ -19,6 +19,12 @@ type switchReadRepository interface {
 	GetSwitches(context.Context, store.Principal, []int64) ([]store.SwitchMetadata, error)
 }
 
+type switchItemRepository interface {
+	ShareAccessRepository
+	GetSwitches(context.Context, store.Principal, []int64) ([]store.SwitchMetadata, error)
+	ReadSharedSwitch(context.Context, int64) (store.SwitchMetadata, error)
+}
+
 var switchColumns = []string{"id", "name", "enabled", "control_protocol", "state", "added_at", "updated_at"}
 
 func (s *server) serveSwitchRead(w http.ResponseWriter, r *http.Request) bool {
@@ -27,17 +33,27 @@ func (s *server) serveSwitchRead(w http.ResponseWriter, r *http.Request) bool {
 	}
 	const collection = "/v1/switches"
 	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
-	var rawIDs string
+	var rawIDs, rawID string
 	if path != collection {
 		var ok bool
-		rawIDs, ok = strings.CutPrefix(path, collection+"/bulk/")
-		if !ok || rawIDs == "" || strings.ContainsRune(rawIDs, '/') {
-			return false
+		if rawIDs, ok = strings.CutPrefix(path, collection+"/bulk/"); ok {
+			if rawIDs == "" || strings.ContainsRune(rawIDs, '/') {
+				return false
+			}
+		} else {
+			rawID, ok = strings.CutPrefix(path, collection+"/")
+			if !ok || rawID == "" || strings.ContainsRune(rawID, '/') {
+				return false
+			}
 		}
 	}
-	repo, ok := s.sessions.(switchReadRepository)
-	if !ok {
+	repo, _ := s.sessions.(switchReadRepository)
+	item, _ := s.sessions.(switchItemRepository)
+	if rawID == "" && repo == nil || rawID != "" && item == nil {
 		return false
+	}
+	if rawID != "" {
+		w.Header().Set("Cache-Control", "private, no-store")
 	}
 	if trailingSlash {
 		target := *r.URL
@@ -52,9 +68,78 @@ func (s *server) serveSwitchRead(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		return true
 	}
-	result, err := s.readSwitches(r, repo, rawIDs)
+	var result cursedapi.Result
+	var err error
+	if rawID != "" {
+		result, err = s.readSwitch(r, item, rawID)
+	} else {
+		result, err = s.readSwitches(r, repo, rawIDs)
+	}
 	s.writeSessionItems(w, r, result, err)
 	return true
+}
+
+func (s *server) readSwitch(r *http.Request, repo switchItemRepository, rawID string) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	now := s.now()
+	const capacity, refill = 300, 5
+	if remaining, retry := s.switchStateReadLimit.take(s.clientIP(r), now, capacity, refill); retry > 0 {
+		info := r.Context().Value(requestKey{}).(requestInfo)
+		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
+		return result, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+	}
+	paths := cursedapi.Record{}
+	id := parseItemPathInt(paths, "switch_id", rawID)
+	if len(paths) != 0 {
+		return result, s.sessionError("269", "Request validation failed", cursedapi.Record{"path": paths})
+	}
+	raw, query := recordingCredential(r)
+	if raw == "" {
+		return result, s.sessionError("177", "Токен отсутствует", itemField("headers", "Authorization", cursedapi.Record{"error": "token is required", "required": true, "type": "string"}))
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	p, err := s.authenticateRecordingSession(ctx, r.UserAgent(), raw, query, now)
+	if err != nil {
+		return result, err
+	}
+	var row store.SwitchMetadata
+	if p.UserID > 0 {
+		// Bulk and item session reads have identical visibility and child rules.
+		rows, err := repo.GetSwitches(ctx, p, []int64{id})
+		if err != nil {
+			return result, s.switchReadError(err)
+		}
+		if len(rows) != 1 {
+			return result, s.switchReadError(store.ErrSwitchNotFound)
+		}
+		row = rows[0]
+	} else {
+		scope := store.ShareScope{Type: "device_use", DeviceType: "switches", DeviceID: id}
+		if _, err := s.authConfig.AuthorizeShareAccess(ctx, repo, raw, query, scope, now); err != nil {
+			switch {
+			case errors.Is(err, ErrShareTokenInvalid):
+				return result, s.sessionError("167", "Токен невалиден или отозван", nil)
+			case errors.Is(err, ErrShareTokenExpired):
+				return result, s.sessionError("170", "Токен истёк", nil)
+			case errors.Is(err, ErrShareScopeMismatch):
+				return result, s.sessionError("167", "Токен доступа не подходит для этого ресурса", nil)
+			case errors.Is(err, store.ErrShareNotFound), errors.Is(err, store.ErrShareInvalidScope):
+				return result, s.sessionError("167", "Ссылка доступа отозвана или невалидна", nil)
+			default:
+				return result, s.sessionFailure("check switch share")
+			}
+		}
+		row, err = repo.ReadSharedSwitch(ctx, id)
+		if err != nil {
+			return result, s.switchReadError(err)
+		}
+		row.Notify, row.ControlMetadata, row.LastUsed, row.LastUsedBy, row.Children = nil, nil, nil, nil, nil
+	}
+	if row.ID != id {
+		return result, s.switchReadError(store.ErrSwitchNotFound)
+	}
+	return cursedapi.Result{Code: "SUCCESS", Data: cursedapi.Record{"switch": row}}, nil
 }
 
 func (s *server) readSwitches(r *http.Request, repo switchReadRepository, rawIDs string) (cursedapi.Result, error) {
