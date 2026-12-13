@@ -171,7 +171,8 @@ type relayChannel struct {
 	queue      [][]byte
 	bytes      int
 	ended      bool
-	catchingUp bool // suppress a redundant SUBSCRIBE after overflow
+	catchingUp bool           // suppress a redundant SUBSCRIBE after overflow
+	producer   *boundProducer // fence queued media even before Next wakes
 }
 
 func (r *subscriptionConn) read(conn net.Conn, incoming chan<- Frame) {
@@ -254,6 +255,10 @@ func (r *subscriptionConn) pop() []byte {
 		}
 		r.order.MoveToBack(e)
 		if len(ch.queue) > 0 {
+			if ch.producer != nil && !ch.producer.valid() {
+				ch.queue, ch.bytes = nil, 0
+				continue
+			}
 			b := popRelayFrame(&ch.queue)
 			ch.bytes -= len(b)
 			return b
@@ -358,6 +363,7 @@ func (r *subscriptionConn) pump(ctx context.Context, ch *relayChannel) {
 	}()
 
 	var reason string
+	var retryAfter time.Time
 	for ctx.Err() == nil {
 		if reason != "" && !r.cfg.Owns(ctx, ch.camera) {
 			r.reset(ctx, ch, ErrorNotOwner, true)
@@ -371,6 +377,10 @@ func (r *subscriptionConn) pump(ctx context.Context, ch *relayChannel) {
 		}
 		sub, snapshot, err := r.cfg.OpenMedia(ctx, ch.camera)
 		if err != nil || sub == nil {
+			if errors.Is(err, errNotOwner) {
+				r.reset(ctx, ch, ErrorNotOwner, true)
+				return
+			}
 			r.mu.Lock()
 			if ctx.Err() == nil {
 				r.enqueue(ch, TypeError, []byte(ErrorUnknownCam))
@@ -384,6 +394,17 @@ func (r *subscriptionConn) pump(ctx context.Context, ch *relayChannel) {
 			// already in-flight frame still completes before the RESET.
 			r.mu.Lock()
 			ch.queue, ch.bytes = nil, 0
+			// Hub replay arrives through Next. Allow one immediate recovery,
+			// but never spin reopening a GOP larger than the wire queue.
+			if ch.producer != nil && reason == "overflow" && ch.producer.valid() {
+				if time.Now().Before(retryAfter) {
+					r.enqueue(ch, TypeReset, []byte("overflow"))
+					r.enqueue(ch, TypeError, []byte("overflow"))
+					reason = ""
+				}
+				retryAfter = time.Now().Add(time.Second)
+			}
+			ch.producer = nil
 			r.mu.Unlock()
 		}
 		sub.Close()
@@ -413,6 +434,9 @@ func (r *subscriptionConn) stream(ctx context.Context, ch *relayChannel, sub Med
 	var haveInit, haveSync bool
 	r.mu.Lock()
 	if ctx.Err() == nil {
+		if s, ok := sub.(*producerSubscription); ok {
+			ch.producer = s.producer
+		}
 		state = relayWireState(snap.State)
 		if state != "" {
 			r.enqueue(ch, TypeState, []byte(state))
