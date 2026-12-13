@@ -1,0 +1,33 @@
+# Standalone; see docs/local-compose.md. Never overlay a production stack.
+name: zerohome-go-local
+services:
+  api:
+    build:
+      context: ..
+      target: local-test
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8000"
+      ZEROHOME_MYSQL_DSN: "${ZEROHOME_LOCAL_MYSQL_DSN:?Supply a DSN for an already migrated disposable MySQL database}"
+    ports:
+      - "127.0.0.1:18000:8000"
+    networks: [test-db]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 20s
+    restart: "no"
+    # With a required DSN, the CLI checks the schema before opening the listener.
+    healthcheck:
+      test: ["CMD", "busybox", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8000/v1/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
+networks:
+  test-db:
+    external: true
+    name: "${ZEROHOME_LOCAL_MYSQL_NETWORK:?Supply the dedicated test network containing MySQL}"
