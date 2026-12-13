@@ -84,18 +84,18 @@ func checkStagingCLIScratchOwner(config *stagingCLIConfig, uid uint32) error {
 	return nil
 }
 
-func reportStagingCLIReady(addr string) error {
-	const fd = 1 // The supervisor supplies a dedicated stdout pipe.
-	var stat unix.Stat_t
-	link, err := os.Readlink("/proc/self/fd/1")
-	if err != nil || !strings.HasPrefix(link, "pipe:[") || unix.Fstat(fd, &stat) != nil ||
-		stat.Mode&unix.S_IFMT != unix.S_IFIFO || unix.SetNonblock(fd, true) != nil {
-		return errors.New("CLI media staging requires a supervisor readiness pipe on stdout")
+func auditStagingCLIReadiness() error {
+	if !prepareStagingReadinessPipe() {
+		return errors.New("CLI media staging requires a separate anonymous write-only readiness pipe on stdout")
 	}
-	// The fixed record is well below PIPE_BUF, and the nonblocking write
-	// fails instead of waiting for a stalled or absent supervisor.
+	return nil
+}
+
+func reportStagingCLIReady(addr string) error {
+	// Startup already audited stdout and set it nonblocking. The fixed
+	// record is well below PIPE_BUF.
 	record := []byte("READY " + addr + "\n")
-	if n, err := unix.Write(fd, record); err != nil || n != len(record) {
+	if n, err := unix.Write(stagingReadinessFD, record); err != nil || n != len(record) {
 		return errors.New("CLI media staging could not report readiness")
 	}
 	return nil

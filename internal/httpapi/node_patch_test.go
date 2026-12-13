@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,13 @@ type stubNodePatch struct {
 	stubSessions
 	id       string
 	policies []store.NodeCapabilityPolicy
+	settings map[string]any
 	err      error
+}
+
+func (s *stubNodePatch) PatchNodeSettings(_ context.Context, _ store.Principal, id string, settings map[string]any, _ time.Time) (map[string]json.RawMessage, int64, error) {
+	s.id, s.settings = id, settings
+	return map[string]json.RawMessage{"INGEST_STALL_SECONDS": json.RawMessage(`1.25`), "CACHE_DIR": json.RawMessage(`"caching"`)}, 8, s.err
 }
 
 func (s *stubNodePatch) PatchNodeCapabilities(_ context.Context, _ store.Principal, id string, policies []store.NodeCapabilityPolicy, _ time.Time) (map[string]store.NodeCapability, int64, error) {
@@ -95,15 +102,75 @@ func TestNodeCapabilityPatchHTTP(t *testing.T) {
 	}
 }
 
-func TestNodeCapabilityPatchRateLimit(t *testing.T) {
+func TestNodeSettingsPatchHTTP(t *testing.T) {
+	const path = "/v1/nodes/node-test/node_settings"
+	const valid = `{"data":{"node_settings":{"INGEST_STALL_SECONDS":1.25}}}`
+	for _, tc := range []struct {
+		name, body, role, code string
+		status                 int
+		err                    error
+		called                 bool
+	}{
+		{"edited", valid, "admin", "002", 200, nil, true},
+		{"empty", `{"data":{"node_settings":{}}}`, "admin", "002", 200, nil, true},
+		{"forbidden", valid, "user", "186", 403, nil, false},
+		{"unauthenticated", valid, "", "177", 401, nil, false},
+		{"missing node", valid, "admin", "215", 404, store.ErrNodeNotFound, true},
+		{"missing map", `{"data":{}}`, "admin", "269", 422, nil, false},
+		{"non-object map", `{"data":{"node_settings":"not-public"}}`, "admin", "269", 422, nil, false},
+		{"malformed body", `{`, "admin", "063", 400, nil, false},
+		{"unknown key", `{"data":{"node_settings":{"not-public":"not-public"}}}`, "admin", "295", 422, store.ErrUnknownNodeSetting, true},
+		{"read-only key", `{"data":{"node_settings":{"CLUSTER_MEDIA_HOST":"not-public"}}}`, "admin", "269", 422, store.ErrNodeSettingNotWritable, true},
+		{"invalid value", `{"data":{"node_settings":{"INGEST_STALL_SECONDS":"not-public"}}}`, "admin", "269", 422, store.ErrInvalidNodeConfiguration, true},
+		{"database failure", valid, "admin", "332", 500, errors.New("not-public"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubNodePatch{stubSessions: stubSessions{p: store.Principal{UserID: 1, Role: tc.role}}, err: tc.err}
+			h, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(tc.body))
+			if tc.role != "" {
+				r.Header.Set("Authorization", "Bearer example")
+			}
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			var body struct {
+				Code     string                     `json:"code"`
+				Metadata map[string]any             `json:"metadata"`
+				Data     map[string]json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != tc.status || body.Code != tc.code || (repo.id == "node-test") != tc.called || strings.Contains(w.Body.String(), "not-public") {
+				t.Fatalf("unexpected result %d %s (called for %q)", w.Code, w.Body, repo.id)
+			}
+			if tc.code == "002" && (body.Metadata["revision"] != float64(8) || body.Metadata["restart_required"] != true ||
+				w.Header().Get("Cache-Control") != "private, no-store" || string(body.Data["node_settings"]) != `{"CACHE_DIR":"caching","INGEST_STALL_SECONDS":1.25}`) {
+				t.Fatalf("bad success response %v %s", w.Header(), w.Body)
+			}
+			if tc.name == "edited" && repo.settings["INGEST_STALL_SECONDS"] != json.Number("1.25") {
+				t.Fatalf("did not preserve JSON number: %#v", repo.settings)
+			}
+		})
+	}
+}
+
+func TestNodePatchSharedRateLimit(t *testing.T) {
 	repo := &stubNodePatch{stubSessions: stubSessions{p: store.Principal{UserID: 1, Role: "admin"}}}
 	h, err := newServer("", func() time.Time { return time.Unix(100, 0) }, repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const path = "/v1/nodes/node-test/node_capabilities"
 	for i := 0; i < 31; i++ {
-		r := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"data":{"node_capabilities":{}}}`))
+		resource := nodeCapabilitiesResource
+		if i%2 == 0 {
+			resource = nodeSettingsResource
+		}
+		r := httptest.NewRequest(http.MethodPatch, "/v1/nodes/node-test/"+resource, strings.NewReader(`{"data":{"`+resource+`":{}}}`))
 		r.Header.Set("Authorization", "Bearer example")
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()

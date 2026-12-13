@@ -208,8 +208,11 @@ func run() error {
 	var pipe stagingCLIRuntime
 	var pipeDone <-chan struct{}
 	if staging != nil {
-		// The pipe must own and check the inherited descriptors before Go
-		// initializes its network poller, and before any DB or HTTP activity.
+		// Audit readiness output and adopt the media input before Go initializes
+		// its network poller and before any DB or HTTP activity.
+		if err := auditStagingCLIReadiness(); err != nil {
+			return err
+		}
 		pipe, err = startStagingCLI(staging)
 		if err != nil {
 			return err

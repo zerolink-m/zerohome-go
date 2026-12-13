@@ -14,15 +14,21 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
-const nodeCapabilitiesResource = "node_capabilities"
+const (
+	nodeCapabilitiesResource = "node_capabilities"
+	nodeSettingsResource     = "node_settings"
+)
 
 type nodePatchRepository interface {
 	PatchNodeCapabilities(context.Context, store.Principal, string, []store.NodeCapabilityPolicy, time.Time) (map[string]store.NodeCapability, int64, error)
 }
 
+type nodeSettingsPatchRepository interface {
+	PatchNodeSettings(context.Context, store.Principal, string, map[string]any, time.Time) (map[string]json.RawMessage, int64, error)
+}
+
 func (s *server) serveNodePatch(w http.ResponseWriter, r *http.Request) bool {
-	repo, ok := s.sessions.(nodePatchRepository)
-	if !ok || r.Method != http.MethodPatch {
+	if r.Method != http.MethodPatch {
 		return false
 	}
 	tail, ok := strings.CutPrefix(r.URL.Path, "/v1/nodes/")
@@ -30,23 +36,100 @@ func (s *server) serveNodePatch(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	id, resource, _ := strings.Cut(tail, "/")
-	if id == "" || resource != nodeCapabilitiesResource {
+	if id == "" {
 		return false
 	}
-	result, err := s.patchNodeCapabilities(r, repo, id)
+	var result cursedapi.Result
+	var err error
+	switch resource {
+	case nodeSettingsResource:
+		repo, ok := s.sessions.(nodeSettingsPatchRepository)
+		if !ok {
+			return false
+		}
+		result, err = s.patchNodeSettings(r, repo, id)
+		if err == nil {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
+	case nodeCapabilitiesResource:
+		repo, ok := s.sessions.(nodePatchRepository)
+		if !ok {
+			return false
+		}
+		result, err = s.patchNodeCapabilities(r, repo, id)
+	default:
+		return false
+	}
 	s.writeSessionItems(w, r, result, err)
 	return true
 }
 
-func (s *server) patchNodeCapabilities(r *http.Request, repo nodePatchRepository, id string) (cursedapi.Result, error) {
-	var result cursedapi.Result
-	now := s.now()
+func (s *server) limitNodeWrite(r *http.Request, now time.Time) error {
 	const capacity, refill = 30., 0.5
 	remaining, retry := s.nodeWriteLimit.take(s.clientIP(r), now, capacity, refill)
 	if retry > 0 {
 		info := r.Context().Value(requestKey{}).(requestInfo)
 		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
-		return result, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+		return s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+	}
+	return nil
+}
+
+func (s *server) patchNodeSettings(r *http.Request, repo nodeSettingsPatchRepository, id string) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	now := s.now()
+	if err := s.limitNodeWrite(r, now); err != nil {
+		return result, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	p, err := s.authenticateSession(ctx, r, now)
+	if err != nil {
+		return result, err
+	}
+	forbidden := s.sessionError("186", "Недостаточно роли для эндпоинта", nil)
+	if p.Role != "admin" || p.UserID <= 0 {
+		return result, forbidden
+	}
+	data, _, err := s.userWriteEnvelope(r)
+	if err != nil {
+		return result, err
+	}
+	value, present := data[nodeSettingsResource]
+	if !present {
+		return result, s.authFieldError(invalidFields, nodeSettingsResource, missingObject())
+	}
+	patch, ok := value.(object)
+	if !ok {
+		return result, s.authFieldError(invalidFields, nodeSettingsResource, typeError("object", value))
+	}
+	settings, revision, err := repo.PatchNodeSettings(ctx, p, id, patch, now)
+	switch {
+	case errors.Is(err, store.ErrForbidden):
+		return result, forbidden
+	case errors.Is(err, store.ErrNodeNotFound):
+		return result, s.sessionError("215", "Node not found", nil)
+	case errors.Is(err, store.ErrUnknownNodeSetting):
+		return result, s.sessionError("295", "Unknown or non-node setting", itemField("fields", "settings", cursedapi.Record{
+			"error": "contains unknown or non-node keys",
+		}))
+	case errors.Is(err, store.ErrNodeSettingNotWritable):
+		return result, s.authFieldError("Setting is not writable on this backend", "settings", object{
+			"error": "contains settings that are read-only on this backend",
+		})
+	case errors.Is(err, store.ErrInvalidNodeConfiguration):
+		return result, s.sessionError("269", "Invalid node configuration", nil)
+	case err != nil:
+		return result, s.sessionFailure("patch node settings")
+	}
+	return s.nodeEditedResult(r, nodeSettingsResource, settings, revision), nil
+}
+
+func (s *server) patchNodeCapabilities(r *http.Request, repo nodePatchRepository, id string) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	now := s.now()
+	if err := s.limitNodeWrite(r, now); err != nil {
+		return result, err
 	}
 	policies, err := s.readNodeCapabilityPolicies(r)
 	if err != nil {
@@ -82,12 +165,14 @@ func (s *server) patchNodeCapabilities(r *http.Request, repo nodePatchRepository
 	case err != nil:
 		return result, s.sessionFailure("patch node capabilities")
 	}
-	result.Code = "EDITED"
-	result.Data = cursedapi.Record{nodeCapabilitiesResource: capabilities}
-	result.Metadata = metadata(r, s.now())
-	result.Metadata["revision"] = revision
-	result.Metadata["restart_required"] = true
-	return result, nil
+	return s.nodeEditedResult(r, nodeCapabilitiesResource, capabilities, revision), nil
+}
+
+func (s *server) nodeEditedResult(r *http.Request, resource string, value any, revision int64) cursedapi.Result {
+	meta := metadata(r, s.now())
+	meta["revision"] = revision
+	meta["restart_required"] = true
+	return cursedapi.Result{Code: "EDITED", Data: cursedapi.Record{resource: value}, Metadata: meta}
 }
 
 func (s *server) readNodeCapabilityPolicies(r *http.Request) ([]store.NodeCapabilityPolicy, error) {

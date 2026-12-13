@@ -137,14 +137,14 @@ func (s *webRTCFixtureSource) Authorize(ctx context.Context, cameraID int64, acc
 	return ctx.Err()
 }
 
-func (s *webRTCFixtureSource) Open(ctx context.Context, cameraID int64) (WebRTCPeer, error) {
+func (s *webRTCFixtureSource) Open(ctx context.Context, cameraID int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if cameraID <= 0 || cameraID != s.cameraID || len(s.frames) == 0 {
 		return nil, errWebRTCFixtureUnavailable
 	}
-	peer, err := webrtcpeer.New(webrtcpeer.Options{})
+	peer, err := webrtcpeer.New(webrtcpeer.Options{OnFirstVideoFrame: onFirstVideoFrame})
 	if err != nil {
 		return nil, err
 	}

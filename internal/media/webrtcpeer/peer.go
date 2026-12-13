@@ -51,6 +51,9 @@ type Options struct {
 	HidePrivateAddresses bool
 	// EnableAudio offers mono Opus after VP8. The answer must accept both tracks.
 	EnableAudio bool
+	// OnFirstVideoFrame runs once after a successful video sample write, not
+	// on negotiation or audio. It runs on the writer's goroutine; return promptly.
+	OnFirstVideoFrame func()
 }
 
 // Peer owns a Pion connection with a send-only VP8 track and optionally a
@@ -357,7 +360,13 @@ func (p *Peer) WaitConnected(ctx context.Context) error {
 // This checks size and duration, not whether the bitstream is decodable.
 func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
 	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
+	var onFirstFrame func()
+	defer func() {
+		p.writeMu.Unlock()
+		if onFirstFrame != nil {
+			onFirstFrame()
+		}
+	}()
 	if p.isClosed() {
 		return ErrClosed
 	}
@@ -367,7 +376,11 @@ func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
 	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
-	return p.video.WriteSample(media.Sample{Data: data, Duration: duration})
+	if err := p.video.WriteSample(media.Sample{Data: data, Duration: duration}); err != nil {
+		return err
+	}
+	onFirstFrame, p.options.OnFirstVideoFrame = p.options.OnFirstVideoFrame, nil
+	return nil
 }
 
 // WriteAudioFrame sends one complete, already encoded 20 ms mono Opus packet.

@@ -67,24 +67,28 @@ func (s *server) registerClientConfigRoutes(version string, rules []frontendRule
 		if err := s.api.Action(http.MethodGet, rt.path, s.withMetadata(rt.handler)); err != nil {
 			return err
 		}
+		if err := s.registerEndpointDiscovery(rt.path, http.MethodGet, s.clientConfigContract(rt.path)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// Call after the global limiter. Discovery (OPTIONS/schema) is not part of
-// this slice. supported_streams is intentionally not registered: the Go
-// service has no corresponding media handlers to advertise.
+// supported_streams is intentionally not registered or advertised.
 func (s *server) serveClientConfig(w http.ResponseWriter, r *http.Request) bool {
-	switch r.URL.Path {
+	path, schema := discoveryTarget(r.URL.Path)
+	switch path {
 	case clientConfigFrontendPath, clientConfigTimePath, clientConfigPath:
 	default:
 		return false
 	}
+	if schema {
+		s.serveEndpointSchema(w, r)
+		return true
+	}
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodOptions:
 		s.api.ServeHTTP(w, r)
-	case http.MethodOptions:
-		return false
 	default:
 		w.Header().Set("Allow", "GET, OPTIONS")
 		s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")

@@ -31,7 +31,11 @@ type InvalidNodeCapabilityPolicyError struct{ Name, Reason string }
 
 func (e *InvalidNodeCapabilityPolicyError) Error() string { return e.Reason + ": " + e.Name }
 
-const ErrInvalidNodeConfiguration Error = "invalid node configuration"
+const (
+	ErrInvalidNodeConfiguration Error = "invalid node configuration"
+	ErrUnknownNodeSetting       Error = "unknown or non-node setting"
+	ErrNodeSettingNotWritable   Error = "node setting is not writable"
+)
 
 const (
 	ensureNodeRevisionSQL = `INSERT INTO system_settings (id, revision, updated_at) VALUES (1, 0, ?) ON DUPLICATE KEY UPDATE id = id`
@@ -41,7 +45,138 @@ const (
 	lockGlobalSettingsSQL = "SELECT `key`, value FROM global_settings FOR UPDATE"
 	lockCapabilitiesSQL   = `SELECT capability, supported FROM node_capabilities WHERE node_id = ? FOR UPDATE`
 	updateNodeRevisionSQL = `UPDATE system_settings SET revision = ?, updated_at = ? WHERE id = 1`
+	insertNodeSettingSQL  = "INSERT INTO node_settings (node_id, `key`, value) VALUES (?, ?, ?)"
+	updateNodeSettingSQL  = "UPDATE node_settings SET value = ? WHERE node_id = ? AND CAST(`key` AS BINARY) = CAST(? AS BINARY)"
 )
+
+// PatchNodeSettings changes only allowlisted independent scalar settings. The
+// returned map uses the same public projection as GET, not the raw locked rows.
+func (s Store) PatchNodeSettings(ctx context.Context, p Principal, id string, patch map[string]any, now time.Time) (map[string]json.RawMessage, int64, error) {
+	if p.Role != "admin" || p.UserID <= 0 {
+		return nil, 0, ErrForbidden
+	}
+	if s.DB == nil {
+		return nil, 0, ErrNoDB
+	}
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	nodeID, revision, err := lockNodePatch(ctx, tx, id, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	keys, values, err := validateNodeSettingsPatch(patch)
+	if err != nil {
+		return nil, 0, err
+	}
+	node, err := readLockedSettings(ctx, tx, lockNodeSettingsSQL, nodeID)
+	if err != nil {
+		return nil, 0, err
+	}
+	global, err := readLockedSettings(ctx, tx, lockGlobalSettingsSQL)
+	if err != nil {
+		return nil, 0, err
+	}
+	existing := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		_, existing[key] = node[key]
+		node[key] = values[key]
+	}
+	if !validStoredNodeConfiguration(global, node) {
+		return nil, 0, ErrInvalidNodeConfiguration
+	}
+	if _, err := readLockedCapabilities(ctx, tx, nodeID); err != nil {
+		return nil, 0, err
+	}
+	for _, key := range keys {
+		value := string(values[key])
+		if existing[key] {
+			_, err = tx.ExecContext(ctx, updateNodeSettingSQL, value, nodeID, key)
+		} else {
+			_, err = tx.ExecContext(ctx, insertNodeSettingSQL, nodeID, key, value)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	revision, err = bumpNodePatchRevision(ctx, tx, revision, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	for key, value := range node {
+		if !publicNodeSetting(key, value) {
+			delete(node, key)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return node, revision, nil
+}
+
+func validateNodeSettingsPatch(patch map[string]any) ([]string, map[string]json.RawMessage, error) {
+	keys := make([]string, 0, len(patch))
+	for key := range patch {
+		if _, known := nodePatchSettingKinds[key]; !known {
+			return nil, nil, ErrUnknownNodeSetting
+		}
+		keys = append(keys, key)
+	}
+	for _, key := range keys {
+		if !writableNodeSetting(key) {
+			return nil, nil, ErrNodeSettingNotWritable
+		}
+	}
+	sort.Strings(keys)
+	values := make(map[string]json.RawMessage, len(keys))
+	for _, key := range keys {
+		number, ok := patch[key].(json.Number)
+		if !ok || !json.Valid([]byte(number)) {
+			return nil, nil, ErrInvalidNodeConfiguration
+		}
+		var scalar any
+		var err error
+		switch nodePatchSettingKinds[key] {
+		case settingInt:
+			scalar, err = number.Int64()
+		case settingFloat:
+			scalar, err = number.Float64()
+		default:
+			return nil, nil, ErrNodeSettingNotWritable
+		}
+		if err != nil {
+			return nil, nil, ErrInvalidNodeConfiguration
+		}
+		encoded, err := json.Marshal(scalar) // also rejects non-finite floats
+		if err != nil {
+			return nil, nil, ErrInvalidNodeConfiguration
+		}
+		values[key] = encoded
+	}
+	return keys, values, nil
+}
+
+// Pinned Python Settings gives these node knobs scalar types without extra
+// bounds or cross-field validators. Use canonical JSON numbers, not Pydantic
+// coercions. Exclude paths/binaries, cluster addressing (including its peer
+// dial fallback port), the WebRTC public-IP/UDP-range group, and the ingest
+// restart window (its endpoints are used together by the supervisor).
+func writableNodeSetting(key string) bool {
+	switch key {
+	case "INGEST_MAX_BUFFER_BYTES", "INGEST_SNAPSHOT_MAX_PARALLEL", "INGEST_MOTION_RESTART_ATTEMPTS",
+		"INGEST_STALL_SECONDS", "INGEST_BACKOFF_MAX_SECONDS", "INGEST_STOP_TIMEOUT_SECONDS",
+		"INGEST_IDLE_TRANSCODE_LINGER_SECONDS", "INGEST_HUB_WAIT_SECONDS", "INGEST_TRANSCODE_STALL_SECONDS",
+		"INGEST_SNAPSHOT_HUB_WAIT_SECONDS", "INGEST_SNAPSHOT_TIMEOUT_SECONDS",
+		"INGEST_MOTION_FIRST_FRAME_TIMEOUT_SECONDS", "INGEST_MOTION_STALL_SECONDS", "INGEST_MOTION_MAX_FRAME_AGE_SECONDS",
+		"WEBRTC_MAX_BITRATE", "WEBRTC_ICE_TIMEOUT_SECONDS", "WEBRTC_FIRST_FRAME_TIMEOUT_SECONDS",
+		"WEBRTC_STALL_SECONDS", "WEBRTC_MAX_LATENCY_MS":
+		return true
+	default:
+		return false
+	}
+}
 
 // PatchNodeCapabilities locks the shared revision first, as the Python
 // configuration writers do, and commits the edits and revision together.
@@ -57,20 +192,8 @@ func (s Store) PatchNodeCapabilities(ctx context.Context, p Principal, id string
 		return nil, 0, err
 	}
 	defer tx.Rollback()
-	// Use a single upsert to acquire the singleton lock even on an empty DB;
-	// two concurrent requests must not both try to insert after a gap read.
-	if _, err := tx.ExecContext(ctx, ensureNodeRevisionSQL, now.Unix()); err != nil {
-		return nil, 0, err
-	}
-	var revision int64
-	if err := tx.QueryRowContext(ctx, lockNodeRevisionSQL).Scan(&revision); err != nil {
-		return nil, 0, err
-	}
-	var nodeID string
-	if err := tx.QueryRowContext(ctx, lockPatchNodeSQL, id).Scan(&nodeID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, 0, ErrNodeNotFound
-		}
+	nodeID, revision, err := lockNodePatch(ctx, tx, id, now)
+	if err != nil {
 		return nil, 0, err
 	}
 	node, err := readLockedSettings(ctx, tx, lockNodeSettingsSQL, nodeID)
@@ -98,20 +221,9 @@ func (s Store) PatchNodeCapabilities(ctx context.Context, p Principal, id string
 			return nil, 0, err
 		}
 	}
-	if revision == math.MaxInt64 {
-		return nil, 0, errors.New("system settings revision overflow")
-	}
-	revision++ // Python bumps the revision even for empty and unchanged patches.
-	updated, err := tx.ExecContext(ctx, updateNodeRevisionSQL, revision, now.Unix())
+	revision, err = bumpNodePatchRevision(ctx, tx, revision, now)
 	if err != nil {
 		return nil, 0, err
-	}
-	n, err := updated.RowsAffected()
-	if err != nil {
-		return nil, 0, err
-	}
-	if n != 1 {
-		return nil, 0, errors.New("system settings revision update did not affect the singleton")
 	}
 	capabilities, err := readPatchedCapabilities(ctx, tx, nodeID)
 	if err != nil {
@@ -121,6 +233,45 @@ func (s Store) PatchNodeCapabilities(ctx context.Context, p Principal, id string
 		return nil, 0, err
 	}
 	return capabilities, revision, nil
+}
+
+func lockNodePatch(ctx context.Context, tx *sql.Tx, id string, now time.Time) (string, int64, error) {
+	// Use a single upsert to acquire the singleton lock even on an empty DB;
+	// two concurrent requests must not both try to insert after a gap read.
+	if _, err := tx.ExecContext(ctx, ensureNodeRevisionSQL, now.Unix()); err != nil {
+		return "", 0, err
+	}
+	var revision int64
+	if err := tx.QueryRowContext(ctx, lockNodeRevisionSQL).Scan(&revision); err != nil {
+		return "", 0, err
+	}
+	var nodeID string
+	if err := tx.QueryRowContext(ctx, lockPatchNodeSQL, id).Scan(&nodeID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", 0, ErrNodeNotFound
+		}
+		return "", 0, err
+	}
+	return nodeID, revision, nil
+}
+
+func bumpNodePatchRevision(ctx context.Context, tx *sql.Tx, revision int64, now time.Time) (int64, error) {
+	if revision < 0 || revision == math.MaxInt64 {
+		return 0, errors.New("system settings revision out of range")
+	}
+	revision++ // Python bumps the revision even for empty and unchanged patches.
+	updated, err := tx.ExecContext(ctx, updateNodeRevisionSQL, revision, now.Unix())
+	if err != nil {
+		return 0, err
+	}
+	n, err := updated.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n != 1 {
+		return 0, errors.New("system settings revision update did not affect the singleton")
+	}
+	return revision, nil
 }
 
 const readPatchedCapabilitiesSQL = `SELECT capability, supported, enabled, capacity FROM node_capabilities WHERE node_id = ? ORDER BY capability`
@@ -243,10 +394,9 @@ func validateNodeCapabilityPolicies(policies []NodeCapabilityPolicy, supported m
 	return changes, nil
 }
 
-// The capability endpoint does not accept settings edits. It still validates
-// the existing global + target-node configuration before applying any policy,
-// matching validate_runtime_settings in the pinned app. Missing rows use the
-// valid Python defaults; unknown rows are ignored, never returned or logged.
+// Validate the locked global + target-node candidate before either node PATCH
+// writes anything, as in validate_runtime_settings in the pinned app. Missing
+// rows use the Python defaults; unknown rows are ignored.
 func validStoredNodeConfiguration(global, node map[string]json.RawMessage) bool {
 	values := make(map[string]any, len(global)+len(node))
 	for key, raw := range global {

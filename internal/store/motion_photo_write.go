@@ -23,6 +23,8 @@ const updateMotionPhotoState = `UPDATE motion_events SET photo_state = ?
 WHERE id = ? AND cam_id = ? AND CAST(photo_filename AS BINARY) = CAST(? AS BINARY)
   AND CAST(photo_key AS BINARY) = CAST(? AS BINARY) AND CAST(photo_state AS BINARY) = 'uploading'`
 
+const recoverQuiescedMotionPhoto = updateMotionPhotoState + ` AND detected_at = ?`
+
 // FinalizeMotionPhoto performs the second transaction of the local photo flow.
 // Only the exact uploading event returned by PersistMotionDetection can move
 // to a terminal state. A false result with no error means the fence did not
@@ -33,6 +35,29 @@ func (s Store) FinalizeMotionPhoto(ctx context.Context, cameraID int64, write Mo
 	if !valid || (state != MotionPhotoReady && state != MotionPhotoFailed) {
 		return false, ErrInvalidMotionPhoto
 	}
+	return s.transitionUploadingMotionPhoto(ctx, updateMotionPhotoState, string(state), write.EventID, cameraID, filename, write.PhotoKey)
+}
+
+// RecoverQuiescedMotionPhoto marks one abandoned upload failed. Before reading
+// the reference, the caller must prevent new photo writes for the camera on all
+// nodes (Go and Python) and drain or terminate any in-flight writers. Keep them
+// stopped through this call. Neither an old detected_at nor a DB row lock
+// proves that an uploader has stopped: object writes happen outside the DB
+// transaction. Do not call this if writer quiescence cannot be guaranteed.
+//
+// Pass the exact event ID, photo key, and detected_at (Unix seconds) observed
+// on the quiesced camera; JobID is ignored. False with no error means the row
+// no longer matches or is not uploading. This does not inspect or delete any
+// object (a crash may have left bytes behind), delete events, or touch jobs.
+func (s Store) RecoverQuiescedMotionPhoto(ctx context.Context, cameraID int64, write MotionWriteResult, detectedAt int64) (bool, error) {
+	filename, valid := motionPhotoWriteFilename(cameraID, write)
+	if !valid || detectedAt <= 0 {
+		return false, ErrInvalidMotionPhoto
+	}
+	return s.transitionUploadingMotionPhoto(ctx, recoverQuiescedMotionPhoto, string(MotionPhotoFailed), write.EventID, cameraID, filename, write.PhotoKey, detectedAt)
+}
+
+func (s Store) transitionUploadingMotionPhoto(ctx context.Context, query string, args ...any) (bool, error) {
 	if s.DB == nil {
 		return false, ErrNoDB
 	}
@@ -41,7 +66,7 @@ func (s Store) FinalizeMotionPhoto(ctx context.Context, cameraID int64, write Mo
 		return false, motionWriteError(ctx)
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, updateMotionPhotoState, string(state), write.EventID, cameraID, filename, write.PhotoKey)
+	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return false, motionWriteError(ctx)
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -36,10 +37,11 @@ type WebRTCAccess struct {
 // Authorize checks existence and visibility/availability of the requested
 // camera without opening media. Open creates a fresh peer for that camera.
 // Both methods must honor cancellation; Open's context is for startup only.
-// The returned peer owns and closes any associated media.
+// The returned peer owns and closes any associated media. Call onFirstVideoFrame,
+// if non-nil, only after the peer successfully writes its first video frame.
 type WebRTCSource interface {
 	Authorize(ctx context.Context, cameraID int64, access WebRTCAccess) error
-	Open(ctx context.Context, cameraID int64) (WebRTCPeer, error)
+	Open(ctx context.Context, cameraID int64, onFirstVideoFrame func()) (WebRTCPeer, error)
 }
 
 // WebRTCPeer creates a gathered server offer and accepts an answer and/or
@@ -102,9 +104,26 @@ func (s *server) serveWebRTCWS(w http.ResponseWriter, r *http.Request, source We
 	conn, err := upgrader.Upgrade(webRTCWSWriter{w}, r, http.Header{"Cache-Control": {"private, no-store"}})
 	if err == nil {
 		defer conn.Close()
-		runWebRTCWS(r.Context(), conn, source, id, webRTCWSAnswerTimeout)
+		ctx := r.Context()
+		runWebRTCWS(ctx, conn, source, id, webRTCWSAnswerTimeout, s.webRTCWatchHook(ctx, id, access))
 	}
 	return true
+}
+
+func (s *server) webRTCWatchHook(ctx context.Context, id int64, access WebRTCAccess) func() {
+	recorder, ok := s.sessions.(cameraWatchRecorder)
+	if !ok {
+		return nil
+	}
+	// Use only the principal from the verified session. The verified share
+	// carries a zero principal: its issuer is not its viewer.
+	principal := access.Principal
+	return sync.OnceFunc(func() {
+		at := s.now()
+		// Use the shared bounded, best-effort write without stalling media or
+		// signaling, even if the viewer disconnects immediately after a frame.
+		go recordDeviceActivity(ctx, "camera watched", recorder.RecordCameraWatched, id, principal, at)
+	})
 }
 
 func (s *server) authorizeWebRTCWS(ctx context.Context, r *http.Request, id int64) (WebRTCAccess, bool) {
@@ -155,14 +174,14 @@ func (w webRTCWSWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-func runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSource, id int64, answerTimeout time.Duration) {
+func runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSource, id int64, answerTimeout time.Duration, onFirstVideoFrame func()) {
 	ctx, cancel := context.WithTimeout(parent, webRTCWSLifetime)
 	defer cancel()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	setup, stopSetup := context.WithTimeout(ctx, webRTCWSStartupTimeout)
 	defer stopSetup()
-	peer, err := source.Open(setup, id)
+	peer, err := source.Open(setup, id, onFirstVideoFrame)
 	if peer != nil {
 		defer peer.Close()
 	}

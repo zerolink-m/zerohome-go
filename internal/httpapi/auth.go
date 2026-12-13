@@ -61,21 +61,26 @@ func (s *server) registerAuth(repo accountRepository) error {
 		})); err != nil {
 			return err
 		}
+		if err := s.registerEndpointDiscovery(path, http.MethodPost, s.authContract(rt.name)); err != nil {
+			return err
+		}
 		s.authRoutes[path] = struct{}{}
 	}
 	return nil
 }
 
 func (s *server) serveAuth(w http.ResponseWriter, r *http.Request) bool {
-	if _, ok := s.authRoutes[r.URL.Path]; !ok {
+	path, schema := discoveryTarget(r.URL.Path)
+	if _, ok := s.authRoutes[path]; !ok {
 		return false
 	}
+	if schema {
+		s.serveEndpointSchema(w, r)
+		return true
+	}
 	switch r.Method {
-	case http.MethodPost:
+	case http.MethodPost, http.MethodOptions:
 		s.api.ServeHTTP(w, r)
-	case http.MethodOptions:
-		// Protected/public auth discovery is not part of this operational slice.
-		s.writeError(w, r, s.api.Profile.ByNumber("217"), "Route not found")
 	default:
 		w.Header().Set("Allow", "OPTIONS, POST")
 		s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")

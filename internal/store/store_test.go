@@ -110,6 +110,36 @@ func TestAuthenticateRequest(t *testing.T) {
 	}
 }
 
+func TestAuthenticateDiscoveryDoesNotWrite(t *testing.T) {
+	now := time.Unix(2_900_000, 0)
+	cutoff := idleCutoff(now)
+	token := strings.Repeat("a", 43)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+	for _, tc := range []struct {
+		name, ua string
+		seen     int64
+		wantErr  error
+	}{
+		{"no activity refresh", "Browser/10.1", cutoff + 1, nil},
+		{"no rebind", "Browser/12.3", cutoff + 1, nil},
+		{"no revoke", "Other/1.0", cutoff + 1, ErrUserAgentMismatch},
+		{"no cleanup", "Browser/10.1", cutoff, ErrTokenExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t, step{kind: "query", query: lookupRequestBearer, args: []any{digest},
+				data: [][]driver.Value{{int64(7), int64(11), "user", tc.seen, digest, "Browser/10.1"}}})
+			want := Principal{}
+			if tc.wantErr == nil {
+				want = Principal{SessionID: 7, UserID: 11, Role: "user"}
+			}
+			p, err := s.AuthenticateDiscovery(context.Background(), token, tc.ua, now)
+			if p != want || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("AuthenticateDiscovery = %#v, %v; want %#v, %v", p, err, want, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestListSessions(t *testing.T) {
 	now := time.Unix(3_000_000, 0)
 	uid, cutoff := int64(11), idleCutoff(now)

@@ -14,7 +14,14 @@ import (
 	"time"
 
 	cursedapi "github.com/zerolink-m/cursedapi-go"
+	"github.com/zerolink-m/zerohome-go/internal/store"
 )
+
+type statsRepository interface {
+	ReadUserStats(context.Context, store.Principal, time.Time) (store.UserStats, error)
+	ReadCameraStats(context.Context, store.Principal) (store.CameraStats, error)
+	ReadMotionStats(context.Context, store.Principal, time.Time) (store.MotionStats, error)
+}
 
 const (
 	statsPath          = "/v1/stats"
@@ -65,7 +72,12 @@ func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "private, no-store")
 	result, err := s.readStats(r, section)
 	if err == nil {
-		w.Header().Set("Cursed-Stats-Scope", "process")
+		scope := "process"
+		switch section {
+		case "users", "motion", "cameras":
+			scope = "database"
+		}
+		w.Header().Set("Cursed-Stats-Scope", scope)
 	}
 	s.writeSessionItems(w, r, result, err)
 	return true
@@ -90,15 +102,18 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 	if principal.UserID <= 0 || principal.Role != "admin" {
 		return result, s.sessionError("186", "Доступ только для администраторов", nil)
 	}
+	var period int64
 	if section == "" || section == "motion" {
-		if field := statsPeriodError(r.URL.RawQuery); field != nil {
+		var field cursedapi.Record
+		period, field = parseStatsPeriod(r.URL.RawQuery)
+		if field != nil {
 			return result, s.sessionError("066", "Invalid query parameters", cursedapi.Record{
 				"query": cursedapi.Record{"period": field},
 			})
 		}
 	}
 
-	var data cursedapi.Record
+	var data any
 	switch section {
 	case "system":
 		data = s.stats.system(now)
@@ -108,6 +123,15 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 		data = s.stats.errors()
 	case "performance":
 		data = s.stats.performance()
+	case "users", "motion", "cameras":
+		repo, ok := s.sessions.(statsRepository)
+		if !ok {
+			return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+		}
+		data, err = readDatabaseStats(ctx, repo, principal, section, now, period)
+		if err != nil {
+			return result, s.sessionFailure("read " + section + " statistics")
+		}
 	case "":
 		return result, s.sessionError("353", "Aggregate statistics are not available in the Go service", nil)
 	default:
@@ -116,30 +140,50 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 	return cursedapi.Result{Code: "SUCCESS", Data: cursedapi.Record{section: data}}, nil
 }
 
+func readDatabaseStats(ctx context.Context, repo statsRepository, p store.Principal, section string, now time.Time, period int64) (any, error) {
+	switch section {
+	case "users":
+		return repo.ReadUserStats(ctx, p, now)
+	case "cameras":
+		stats, err := repo.ReadCameraStats(ctx, p)
+		// Go does not collect the Python supervisor's ingest telemetry.
+		return struct {
+			store.CameraStats
+			Ingest any `json:"ingest"`
+		}{CameraStats: stats}, err
+	default: // motion
+		stats, err := repo.ReadMotionStats(ctx, p, now.Add(-time.Duration(period)*time.Hour))
+		stats.AvgConfidence = roundStats(stats.AvgConfidence)
+		return struct {
+			store.MotionStats
+			PeriodHours int64 `json:"period_hours"`
+		}{MotionStats: stats, PeriodHours: period}, err
+	}
+}
+
 // Only the aggregate and motion endpoints accept a period (default 24 hours).
-// Neither is collected by Go, but validation still follows the pinned API.
-func statsPeriodError(rawQuery string) cursedapi.Record {
+func parseStatsPeriod(rawQuery string) (int64, cursedapi.Record) {
 	query, _ := url.ParseQuery(strings.ReplaceAll(rawQuery, ";", "%3B"))
 	values := query["period"]
 	if len(values) == 0 {
-		return nil
+		return 24, nil
 	}
 	raw := values[len(values)-1]
 	fields := cursedapi.Record{}
 	period := parseItemPathInt(fields, "period", raw)
 	if field, ok := fields["period"].(cursedapi.Record); ok {
-		return field
+		return 0, field
 	}
 	if chars := []rune(raw); len(chars) > 200 {
 		raw = string(chars[:200]) + "..."
 	}
 	switch {
 	case period < 1:
-		return cursedapi.Record{"error": "out of range", "min": 1, "value": raw}
+		return 0, cursedapi.Record{"error": "out of range", "min": 1, "value": raw}
 	case period > 168:
-		return cursedapi.Record{"error": "out of range", "max": 168, "value": raw}
+		return 0, cursedapi.Record{"error": "out of range", "max": 168, "value": raw}
 	default:
-		return nil
+		return period, nil
 	}
 }
 

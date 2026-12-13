@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -128,6 +130,85 @@ func TestStatsAuthAndSharedRateLimit(t *testing.T) {
 	}
 	now = now.Add(3 * time.Second)
 	checkSessionItemEnvelope(t, request("/v1/stats/system", "example"), http.StatusOK, "000")
+}
+
+type statsStub struct {
+	stubSessions
+	err   error
+	calls []string
+	since time.Time
+	now   time.Time
+}
+
+func (s *statsStub) ReadUserStats(_ context.Context, _ store.Principal, now time.Time) (store.UserStats, error) {
+	s.calls = append(s.calls, "users")
+	s.now = now
+	return store.UserStats{TotalUsers: 9, ActiveSessions: 4, ActiveShares: 3}, s.err
+}
+
+func (s *statsStub) ReadCameraStats(context.Context, store.Principal) (store.CameraStats, error) {
+	s.calls = append(s.calls, "cameras")
+	return store.CameraStats{Total: 7, Enabled: 5, Disabled: 2, ONVIFEnabled: 3, PTZEnabled: 1, RecordingEnabled: 4}, s.err
+}
+
+func (s *statsStub) ReadMotionStats(_ context.Context, _ store.Principal, since time.Time) (store.MotionStats, error) {
+	s.calls = append(s.calls, "motion")
+	s.since = since
+	return store.MotionStats{
+		TotalEvents: 2, EventsByObject: map[string]int64{"person": 1, "car": 1}, AvgConfidence: 0.826,
+		LicensePlatesDetected: 1, TopCameras: []store.MotionCameraStats{{CameraID: 2, Events: 2}},
+	}, s.err
+}
+
+func TestDatabaseStatsRoutes(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	repo := &statsStub{}
+	repo.p = store.Principal{UserID: 8, Role: "user"}
+	s, err := newServer("", func() time.Time { return now }, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(path, token string) *httptest.ResponseRecorder {
+		return statsRequest(s, http.MethodGet, "/v1/stats/"+path, token)
+	}
+	for _, path := range []string{"users", "cameras", "motion?period=bad"} {
+		checkSessionItemEnvelope(t, request(path, ""), http.StatusUnauthorized, "177")
+		checkSessionItemEnvelope(t, request(path, "example"), http.StatusForbidden, "186")
+	}
+	repo.p.Role = "admin"
+	checkSessionItemEnvelope(t, request("motion?period=169", "example"), http.StatusBadRequest, "066")
+	if len(repo.calls) != 0 {
+		t.Fatalf("unexpected queries before authorization or validation: %v", repo.calls)
+	}
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{"users?period=bad", `{"users":{"total_users":9,"active_sessions":4,"active_shares":3}}`},
+		{"cameras", `{"cameras":{"total":7,"enabled":5,"disabled":2,"onvif_enabled":3,"ptz_enabled":1,"recording_enabled":4,"ingest":null}}`},
+		{"motion", `{"motion":{"period_hours":24,"total_events":2,"events_by_object":{"person":1,"car":1},"avg_confidence":0.83,"license_plates_detected":1,"top_cameras":[{"cam_id":2,"events":2}]}}`},
+		{"motion?period=ignored&period=1_2", `{"motion":{"period_hours":12,"total_events":2,"events_by_object":{"person":1,"car":1},"avg_confidence":0.83,"license_plates_detected":1,"top_cameras":[{"cam_id":2,"events":2}]}}`},
+	} {
+		w := request(tc.path, "example")
+		env := checkSessionItemEnvelope(t, w, http.StatusOK, "000")
+		assertSessionItemJSON(t, env["data"], tc.want)
+		if w.Header().Get("Cursed-Stats-Scope") != "database" || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("unexpected statistics headers: %v", w.Header())
+		}
+		if tc.path == "motion" && !repo.since.Equal(now.Add(-24*time.Hour)) {
+			t.Fatalf("unexpected default motion cutoff: %v", repo.since)
+		}
+	}
+	if !repo.now.Equal(now) || !repo.since.Equal(now.Add(-12*time.Hour)) {
+		t.Fatalf("unexpected repository times: now=%v cutoff=%v", repo.now, repo.since)
+	}
+	repo.err = errors.New("driver error containing secret_value")
+	w := request("motion", "example")
+	env := checkSessionItemEnvelope(t, w, http.StatusInternalServerError, "332")
+	assertSessionItemJSON(t, env["error"], `{"error":"Internal server error"}`)
+	assertSessionItemJSON(t, env["data"], `{}`)
+	if strings.Contains(w.Body.String(), "secret_value") || w.Header().Get("Cursed-Stats-Scope") != "" {
+		t.Fatalf("unexpected error response: %s (%v)", w.Body, w.Header())
+	}
 }
 
 func TestStatsCollectorBoundsAndConcurrency(t *testing.T) {

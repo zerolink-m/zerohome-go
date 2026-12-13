@@ -10,6 +10,7 @@ func validateStagingCLIConfig(_, _, _, _, _ string) (*stagingCLIConfig, error) {
 	return nil, errStagingCLIUnavailable
 }
 
+func auditStagingCLIReadiness() error                { return errStagingCLIUnavailable }
 func checkStagingCLIScratch(*stagingCLIConfig) error { return errStagingCLIUnavailable }
 func reportStagingCLIReady(string) error             { return errStagingCLIUnavailable }
 

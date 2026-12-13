@@ -28,15 +28,15 @@ var webRTCTestPrincipal = store.Principal{UserID: 10, SessionID: 11}
 
 type webRTCTestSource struct {
 	authorize func(context.Context, int64, WebRTCAccess) error
-	open      func(context.Context, int64) (WebRTCPeer, error)
+	open      func(context.Context, int64, func()) (WebRTCPeer, error)
 }
 
 func (s webRTCTestSource) Authorize(ctx context.Context, id int64, access WebRTCAccess) error {
 	return s.authorize(ctx, id, access)
 }
 
-func (s webRTCTestSource) Open(ctx context.Context, id int64) (WebRTCPeer, error) {
-	return s.open(ctx, id)
+func (s webRTCTestSource) Open(ctx context.Context, id int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
+	return s.open(ctx, id, onFirstVideoFrame)
 }
 
 type webRTCTestPeer struct {
@@ -49,23 +49,58 @@ func (p webRTCTestPeer) Close() error {
 	return p.Peer.Close()
 }
 
+type webRTCTestWatchCall struct {
+	activityCall
+	ctx context.Context
+}
+
+type webRTCTestWatchRecorder struct {
+	iceShareRepo
+	calls   chan webRTCTestWatchCall
+	release <-chan struct{}
+}
+
+func (r webRTCTestWatchRecorder) RecordCameraWatched(ctx context.Context, id int64, actor *store.Principal, at time.Time) error {
+	r.calls <- webRTCTestWatchCall{activityCall{"watched", id, actor, at}, ctx}
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+	}
+	return errors.New("synthetic telemetry error")
+}
+
 func TestWebRTCWSLoopbackVP8(t *testing.T) {
+	t.Run("session viewer", func(t *testing.T) { testWebRTCWSLoopbackVP8(t, false) })
+	t.Run("share viewer", func(t *testing.T) { testWebRTCWSLoopbackVP8(t, true) })
+}
+
+func testWebRTCWSLoopbackVP8(t *testing.T, share bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	opened := make(chan webRTCTestPeer, 1)
+	scope := store.ShareScope{Type: "stream", DeviceType: "cams", DeviceID: 42}
+	token := webRTCTestToken
+	wantActor := &webRTCTestPrincipal
+	wantAccess := WebRTCAccess{Principal: webRTCTestPrincipal}
+	if share {
+		token = localHLSTestShare(t, "stream", 42, 1060)
+		wantActor = nil
+		wantAccess = WebRTCAccess{Share: ShareToken{ID: 7, UserID: 11, ShareScope: scope, IssuedAt: 1000, ExpiresAt: 1060}}
+	}
 	source := webRTCTestSource{
 		authorize: func(_ context.Context, id int64, access WebRTCAccess) error {
-			if id != 42 || access.Principal != webRTCTestPrincipal || access.Share != (ShareToken{}) {
-				return errors.New("unexpected synthetic camera or principal")
+			if id != 42 || access != wantAccess {
+				return errors.New("unexpected synthetic camera or access")
 			}
 			return nil
 		},
-		open: func(_ context.Context, id int64) (WebRTCPeer, error) {
+		open: func(_ context.Context, id int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
 			if id != 42 {
 				return nil, errors.New("unexpected synthetic camera")
 			}
-			peer, err := webrtcpeer.New(webrtcpeer.Options{})
+			peer, err := webrtcpeer.New(webrtcpeer.Options{OnFirstVideoFrame: onFirstVideoFrame})
 			if err != nil {
 				return nil, err
 			}
@@ -74,13 +109,30 @@ func TestWebRTCWSLoopbackVP8(t *testing.T) {
 			return p, nil
 		},
 	}
-	s := &server{now: time.Now, sessions: iceSessionRepo{checkSession: func(_ context.Context, raw, ua string, _ time.Time) (store.Principal, error) {
-		if raw != webRTCTestToken || ua != "LocalTest/1" {
-			return store.Principal{}, store.ErrTokenInvalid
-		}
-		return webRTCTestPrincipal, nil
-	}}}
+	release := make(chan struct{})
+	defer close(release)
+	repo := webRTCTestWatchRecorder{
+		iceShareRepo: iceShareRepo{
+			iceSessionRepo{checkSession: func(_ context.Context, raw, ua string, _ time.Time) (store.Principal, error) {
+				if share || raw != webRTCTestToken || ua != "LocalTest/1" {
+					return store.Principal{}, store.ErrTokenInvalid
+				}
+				return webRTCTestPrincipal, nil
+			}},
+			func(_ context.Context, id int64, got store.ShareScope) error {
+				if !share || id != 7 || got != scope {
+					return store.ErrShareNotFound
+				}
+				return nil
+			},
+		},
+		calls: make(chan webRTCTestWatchCall, 2), release: release,
+	}
+	s := &server{now: func() time.Time { return localHLSTestNow }, sessions: repo}
+	s.authConfig.ShareSecret = shareAccessTestSecret
+	handlerDone := make(chan struct{})
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
 		// Simulate the real API wrapper; Gorilla must unwrap it to hijack.
 		wrapped := &responseWriter{ResponseWriter: w, now: s.now, info: requestInfo{start: s.now()}}
 		if !s.serveWebRTCWS(wrapped, r, source) {
@@ -88,7 +140,7 @@ func TestWebRTCWSLoopbackVP8(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	conn, res, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(h.URL, "http")+"/v1/cams/42/webrtc?token="+dashShareAccessFixture(webRTCTestToken),
+	conn, res, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(h.URL, "http")+"/v1/cams/42/webrtc?token="+dashShareAccessFixture(token),
 		http.Header{"Origin": {h.URL}, "User-Agent": {"LocalTest/1"}})
 	if err != nil {
 		t.Fatal(err)
@@ -165,6 +217,11 @@ func TestWebRTCWSLoopbackVP8(t *testing.T) {
 	if err := p.WaitConnected(ctx); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-repo.calls:
+		t.Fatal("signaling or connection alone recorded a watch")
+	default:
+	}
 
 	// Synthetic 16x16 black VP8 keyframe, no capture or provider involved.
 	frame, err := hex.DecodeString("1002009d012a100010000047088585888584880202000c0d6000feffab5080")
@@ -174,17 +231,36 @@ func TestWebRTCWSLoopbackVP8(t *testing.T) {
 	if err := p.WriteVideoFrame(frame, 40*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
+	var call webRTCTestWatchCall
+	select {
+	case call = <-repo.calls:
+	case <-ctx.Done():
+		t.Fatal("first video frame did not record a watch")
+	}
+	if call.id != 42 || !call.at.Equal(localHLSTestNow) ||
+		(call.actor == nil) != (wantActor == nil) || wantActor != nil && *call.actor != *wantActor {
+		t.Fatalf("unexpected activity call: %+v, want camera 42 with actor %+v", call.activityCall, wantActor)
+	}
+	if deadline, ok := call.ctx.Deadline(); !ok || time.Until(deadline) > deviceActivityTimeout {
+		t.Fatal("activity write did not get a bounded context")
+	}
+	// The recorder is still blocked. A second video frame must go through.
+	if err := p.WriteVideoFrame(frame, 40*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case track := <-tracks:
 		_ = track.SetReadDeadline(deadline)
-		pkt, _, err := track.ReadRTP()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var vp8 codecs.VP8Packet
-		got, err := vp8.Unmarshal(pkt.Payload)
-		if err != nil || !bytes.Equal(got, frame) || !pkt.Marker {
-			t.Fatalf("unexpected VP8 packet: %x, %v", got, err)
+		for range 2 {
+			pkt, _, err := track.ReadRTP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var vp8 codecs.VP8Packet
+			got, err := vp8.Unmarshal(pkt.Payload)
+			if err != nil || !bytes.Equal(got, frame) || !pkt.Marker {
+				t.Fatalf("unexpected VP8 packet: %x, %v", got, err)
+			}
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
@@ -197,6 +273,19 @@ func TestWebRTCWSLoopbackVP8(t *testing.T) {
 	case <-p.closed:
 	case <-ctx.Done():
 		t.Fatal("peer was not closed on disconnect")
+	}
+	select {
+	case <-handlerDone:
+	case <-ctx.Done():
+		t.Fatal("WebSocket handler waited for telemetry")
+	}
+	if err := call.ctx.Err(); err != nil {
+		t.Fatalf("disconnect canceled telemetry: %v", err)
+	}
+	select {
+	case <-repo.calls:
+		t.Fatal("later video frame recorded another watch")
+	default:
 	}
 }
 
@@ -276,7 +365,7 @@ func TestWebRTCWSPreUpgrade(t *testing.T) {
 					}
 					return nil
 				},
-				open: func(context.Context, int64) (WebRTCPeer, error) {
+				open: func(context.Context, int64, func()) (WebRTCPeer, error) {
 					t.Fatal("peer opened before authorized upgrade")
 					return nil, nil
 				},
@@ -363,7 +452,7 @@ func TestWebRTCWSProtocolBounds(t *testing.T) {
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			p := webRTCTestSignalPeer{make(chan struct{}), make(chan webrtcsignal.Message, webRTCWSMaxSignals+1)}
-			source := webRTCTestSource{open: func(context.Context, int64) (WebRTCPeer, error) { return p, nil }}
+			source := webRTCTestSource{open: func(context.Context, int64, func()) (WebRTCPeer, error) { return p, nil }}
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				u := websocket.Upgrader{}
 				conn, err := u.Upgrade(w, r, nil)
@@ -376,7 +465,7 @@ func TestWebRTCWSProtocolBounds(t *testing.T) {
 				if budget == 0 {
 					budget = webRTCWSAnswerTimeout
 				}
-				runWebRTCWS(r.Context(), conn, source, 42, budget)
+				runWebRTCWS(r.Context(), conn, source, 42, budget, nil)
 			}))
 			defer h.Close()
 			dialer := websocket.Dialer{WriteBufferSize: 1024}

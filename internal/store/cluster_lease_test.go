@@ -247,6 +247,170 @@ func TestClusterLeaseMySQL(t *testing.T) {
 			}
 		}
 	})
+	t.Run("transactional camera handoff", func(t *testing.T) {
+		testCameraHandoffMySQL(t, ctx, db)
+	})
+}
+
+func TestCameraHandoffValidation(t *testing.T) {
+	ctx := context.Background()
+	s := ClusterLeaseDBClock{}
+	for _, function := range []string{"healthcheck", "Motion"} {
+		if _, err := s.ReserveCameraHandoff(ctx, function, []int64{1}, "receiver", 30, 10, 5); !errors.Is(err, ErrInvalidCameraHandoff) {
+			t.Errorf("reserve with function %q: %v", function, err)
+		}
+	}
+	if _, err := s.ReserveCameraHandoff(ctx, "ingest", []int64{1}, "receiver", 30, math.MaxInt64, 5); !errors.Is(err, ErrInvalidCameraHandoff) {
+		t.Errorf("reserve with overflowing renew interval: %v", err)
+	}
+	if _, err := s.ReserveCameraHandoff(ctx, "ingest", []int64{1}, "receiver", 30, 10, 5); !errors.Is(err, ErrNoDB) {
+		t.Errorf("reserve without DB: %v", err)
+	}
+	if _, err := s.ValidateCameraHandoff(ctx, CameraHandoff{}); !errors.Is(err, ErrInvalidCameraHandoff) {
+		t.Errorf("validate empty handoff: %v", err)
+	}
+}
+
+func testCameraHandoffMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	s := ClusterLeaseDBClock{Store{DB: db}}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE camera_assignment_locks (`function` VARCHAR(32) PRIMARY KEY, sequence BIGINT NOT NULL) ENGINE=InnoDB")
+	exec("INSERT INTO camera_assignment_locks VALUES ('ingest', 0), ('motion', 0)")
+	exec(`CREATE TABLE nodes (node_id VARCHAR(64) PRIMARY KEY, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, capabilities JSON) ENGINE=InnoDB`)
+	exec(`CREATE TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT, PRIMARY KEY (node_id, capability)) ENGINE=InnoDB`)
+	for _, node := range []string{"donor", "receiver-a", "receiver-b"} {
+		exec(`INSERT INTO nodes VALUES (?, UNIX_TIMESTAMP()-60, UNIX_TIMESTAMP(), JSON_OBJECT('ingest', TRUE))`, node)
+	}
+	exec(`INSERT INTO node_capabilities VALUES ('receiver-a', 'ingest', 0), ('receiver-b', 'ingest', NULL)`)
+	wanted := []int64{1001, 1002, 1003}
+	seed := func(id int64) {
+		exec("INSERT INTO assignments (`function`, resource_id, owner_node_id, generation, expires_at, updated_at, holder, motion_active) VALUES"+
+			` ('ingest', ?, 'donor', 7, UNIX_TIMESTAMP()+300, 123, 'donor-process', TRUE)`, id)
+	}
+	seed(wanted[0])
+	seed(wanted[1])
+	assertNoReservation := func(receiver string) {
+		t.Helper()
+		if got, err := s.ReserveCameraHandoff(ctx, "ingest", wanted, receiver, 30, 20, 15); err != nil || got != nil {
+			t.Fatalf("reserve for %s = %+v, %v; want no reservation", receiver, got, err)
+		}
+	}
+	assertNoReservation("receiver-b") // Free desired work cannot be treated as claimed.
+	seed(wanted[2])
+	assertNoReservation("receiver-a") // No receiver capacity despite advertisement.
+	exec(`UPDATE node_capabilities SET capacity = 1 WHERE node_id = 'receiver-a'`)
+	exec(`UPDATE nodes SET started_at = heartbeat_at WHERE node_id = 'receiver-b'`)
+	assertNoReservation("receiver-b") // Not yet stable.
+	exec(`UPDATE nodes SET started_at = heartbeat_at - 60 WHERE node_id = 'receiver-b'`)
+
+	before := readClusterLeaseTestState(t, ctx, db, wanted[2])
+	var startTime int64
+	if err := db.QueryRowContext(ctx, "SELECT UNIX_TIMESTAMP()").Scan(&startTime); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		handoff *CameraHandoff
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for _, receiver := range []string{"receiver-a", "receiver-b"} {
+		go func(receiver string) {
+			<-start
+			handoff, err := s.ReserveCameraHandoff(ctx, "ingest", wanted, receiver, 30, 20, 15)
+			results <- result{handoff, err}
+		}(receiver)
+	}
+	close(start)
+	var handoff *CameraHandoff
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.handoff != nil {
+			if handoff != nil {
+				t.Fatal("competing receivers both reserved work")
+			}
+			handoff = r.handoff
+		}
+	}
+	if handoff == nil || handoff.Source != (ClusterLease{Function: "ingest", ResourceID: wanted[2], OwnerNodeID: "donor", Holder: "donor-process", Generation: 7, ExpiresAt: before.expiry}) {
+		t.Fatalf("expected a reservation for the highest-ID donor task, got %+v", handoff)
+	}
+	var endTime int64
+	if err := db.QueryRowContext(ctx, "SELECT UNIX_TIMESTAMP()").Scan(&endTime); err != nil {
+		t.Fatal(err)
+	}
+	if handoff.ExpiresAt < startTime+60 || handoff.ExpiresAt > endTime+60 {
+		t.Fatalf("reservation expiry %d is not DB time plus 3 * renew interval", handoff.ExpiresAt)
+	}
+	after := readClusterLeaseTestState(t, ctx, db, wanted[2])
+	before.recipient, before.transferExpiry = sql.NullString{String: handoff.ReceiverNodeID, Valid: true}, sql.NullInt64{Int64: handoff.ExpiresAt, Valid: true}
+	if after != before {
+		t.Fatalf("reservation changed more than transfer fields: got %+v, want %+v", after, before)
+	}
+
+	validate := func(token CameraHandoff, want bool) {
+		t.Helper()
+		if got, err := s.ValidateCameraHandoff(ctx, token); got != want || err != nil {
+			t.Fatalf("validate %+v = %t, %v; want %t", token, got, err, want)
+		}
+	}
+	validate(*handoff, true)
+	for _, mutate := range []func(*CameraHandoff){
+		func(h *CameraHandoff) { h.Source.OwnerNodeID = "Donor" },
+		func(h *CameraHandoff) { h.Source.Holder = "Donor-process" },
+		func(h *CameraHandoff) { h.Source.Generation-- },
+		func(h *CameraHandoff) { h.ReceiverNodeID = strings.ToUpper(h.ReceiverNodeID) },
+		func(h *CameraHandoff) { h.ExpiresAt++ },
+	} {
+		bad := *handoff
+		mutate(&bad)
+		validate(bad, false)
+	}
+	if renewed, err := s.RenewClusterLease(ctx, handoff.Source, 600, nil); renewed == nil || err != nil {
+		t.Fatalf("renew while reserved: %+v, %v", renewed, err)
+	}
+	validate(*handoff, true) // Donor expiry is not part of the identity fence.
+	exec("UPDATE assignments SET expires_at = UNIX_TIMESTAMP() WHERE resource_id = ?", wanted[2])
+	validate(*handoff, false)
+	exec("UPDATE assignments SET expires_at = UNIX_TIMESTAMP()+300, transfer_expires_at = UNIX_TIMESTAMP() WHERE resource_id = ?", wanted[2])
+	expired := *handoff
+	expired.ExpiresAt = readClusterLeaseTestState(t, ctx, db, wanted[2]).transferExpiry.Int64
+	validate(expired, false)
+	// The expired request is replaceable; a valid request does not preempt
+	// the donor, and it survives the donor's normal fenced release.
+	next, err := s.ReserveCameraHandoff(ctx, "ingest", wanted, handoff.ReceiverNodeID, 300, 20, 15)
+	if next == nil || err != nil {
+		t.Fatalf("replace expired reservation: %+v, %v", next, err)
+	}
+	validate(*handoff, false)
+	validate(*next, true)
+	acquire := func(receiver string, want bool) *ClusterLease {
+		t.Helper()
+		got, err := s.TryAcquireClusterLease(ctx, "ingest", wanted[2], receiver, "new-process", 60)
+		if (got != nil) != want || err != nil {
+			t.Fatalf("acquire for %s: %+v, %v; want acquired=%t", receiver, got, err, want)
+		}
+		return got
+	}
+	acquire(next.ReceiverNodeID, false)
+	ok, err := s.ReleaseClusterLease(ctx, next.Source)
+	checkClusterLeaseMutation(t, true, clusterLeaseRenewResult(ok, err))
+	validate(*next, false)
+	acquire("other-node", false)
+	if got := acquire(next.ReceiverNodeID, true); got.Generation != next.Source.Generation+1 {
+		t.Fatalf("receiver took over without advancing generation: %+v", got)
+	}
+	if state := readClusterLeaseTestState(t, ctx, db, wanted[2]); state.recipient.Valid || state.transferExpiry.Valid || state.motion {
+		t.Fatalf("takeover did not clear transfer and motion fields: %+v", state)
+	}
 }
 
 type clusterLeaseTestState struct {

@@ -102,14 +102,14 @@ type audioDecodeFixtureSource struct {
 	tone []byte
 }
 
-func (s audioDecodeFixtureSource) Open(ctx context.Context, cameraID int64) (WebRTCPeer, error) {
+func (s audioDecodeFixtureSource) Open(ctx context.Context, cameraID int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if cameraID != s.cameraID {
 		return nil, errWebRTCFixtureUnavailable
 	}
-	peer, err := webrtcpeer.New(webrtcpeer.Options{EnableAudio: true})
+	peer, err := webrtcpeer.New(webrtcpeer.Options{EnableAudio: true, OnFirstVideoFrame: onFirstVideoFrame})
 	if err != nil {
 		return nil, err
 	}

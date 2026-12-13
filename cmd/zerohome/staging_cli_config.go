@@ -31,8 +31,10 @@ type stagingCLIRuntime interface {
 }
 
 func loadStagingCLIConfig(host, port, dsn string) (*stagingCLIConfig, error) {
-	enable, cameraID, scratch := os.Getenv(stagingCLIEnableEnv), os.Getenv(stagingCLICameraEnv), os.Getenv(stagingCLIScratchEnv)
-	if enable == "" && cameraID == "" && scratch == "" {
+	enable, hasEnable := os.LookupEnv(stagingCLIEnableEnv)
+	cameraID, hasCamera := os.LookupEnv(stagingCLICameraEnv)
+	scratch, hasScratch := os.LookupEnv(stagingCLIScratchEnv)
+	if !hasEnable && !hasCamera && !hasScratch {
 		return nil, nil
 	}
 	if enable != "1" || cameraID == "" || scratch == "" {

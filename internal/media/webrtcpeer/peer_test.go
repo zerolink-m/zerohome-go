@@ -74,7 +74,11 @@ func testLoopbackMedia(t *testing.T, trickle, enableAudio bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	p := newTestPeer(t, Options{EnableAudio: enableAudio})
+	firstFrames := 0
+	p := newTestPeer(t, Options{EnableAudio: enableAudio, OnFirstVideoFrame: func() { firstFrames++ }})
+	if err := p.WriteVideoFrame([]byte{1}, 40*time.Millisecond); !errors.Is(err, ErrNotConnected) || firstFrames != 0 {
+		t.Fatalf("pre-connect video write: error=%v, first-frame calls=%d", err, firstFrames)
+	}
 	receiver := newLoopbackReceiver(t, enableAudio)
 	tracks := make(chan *webrtc.TrackRemote, 2)
 	receiver.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
@@ -173,17 +177,23 @@ func testLoopbackMedia(t *testing.T, trickle, enableAudio bool) {
 	// Opaque oversized frame data tests multi-packet transport, not decoding.
 	fragmented := bytes.Repeat([]byte{0x12, 0x34, 0x56}, 850)
 	const duration = 40 * time.Millisecond
-	for _, frame := range [][]byte{keyframe, fragmented} {
-		if err := p.WriteVideoFrame(frame, duration); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if enableAudio {
 		// A synthetic 20 ms mono Opus silence packet (no encoder or input device).
 		for range 2 {
 			if err := p.WriteAudioFrame(opusSilence); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	if err := p.WriteVideoFrame(nil, duration); !errors.Is(err, ErrInvalidFrame) || firstFrames != 0 {
+		t.Fatalf("after negotiation, audio (if enabled) and invalid video: error=%v, first-frame calls=%d", err, firstFrames)
+	}
+	for _, frame := range [][]byte{keyframe, fragmented} {
+		if err := p.WriteVideoFrame(frame, duration); err != nil {
+			t.Fatal(err)
+		}
+		if firstFrames != 1 {
+			t.Fatalf("after successful video write, first-frame calls=%d, want 1", firstFrames)
 		}
 	}
 	remote := make(map[webrtc.RTPCodecType]*webrtc.TrackRemote)

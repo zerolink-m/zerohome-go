@@ -127,17 +127,13 @@ func auditStagingClusterFDs() error {
 		}
 	}
 
-	var in, out, diag unix.Stat_t
+	var in unix.Stat_t
 	inFlags, err := unix.FcntlInt(0, unix.F_GETFL, 0)
 	if err != nil || inFlags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY || unix.Fstat(0, &in) != nil ||
 		in.Mode&unix.S_IFMT != unix.S_IFCHR || uint64(in.Rdev) != unix.Mkdev(1, 3) {
 		return errors.New("CLI cluster staging requires read-only /dev/null on stdin")
 	}
-	outFlags, err := unix.FcntlInt(1, unix.F_GETFL, 0)
-	link, linkErr := unix.Readlink("/proc/self/fd/1", buf[:])
-	if err != nil || outFlags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_WRONLY || unix.Fstat(1, &out) != nil ||
-		out.Mode&unix.S_IFMT != unix.S_IFIFO || linkErr != nil || !strings.HasPrefix(string(buf[:link]), "pipe:[") ||
-		unix.Fstat(2, &diag) != nil || (out.Dev == diag.Dev && out.Ino == diag.Ino) || unix.SetNonblock(1, true) != nil {
+	if !prepareStagingReadinessPipe() {
 		return errors.New("CLI cluster staging requires a separate anonymous write-only readiness pipe on stdout")
 	}
 	return nil

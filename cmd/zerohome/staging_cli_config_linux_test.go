@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -11,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestStagingCLIStaticGuards(t *testing.T) {
@@ -129,19 +134,86 @@ func TestStagingCLIAdoptsOnlyExpectedDescriptorsBeforeDB(t *testing.T) {
 		{"read end", adopted, []*os.File{read}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStagingCLIHelper$")
+			cmd := stagingCLIRunCommand(t)
 			cmd.ExtraFiles = tc.fds
-			cmd.Env = []string{
-				"ZEROHOME_TEST_STAGING_CLI_HELPER=run",
-				stagingCLIEnableEnv + "=1", stagingCLICameraEnv + "=42", stagingCLIScratchEnv + "=/nonexistent-scratch",
-				"HOST=127.0.0.1", "PORT=0",
-				"ZEROHOME_MYSQL_DSN=staging_cli_media:dummy-test-password@unix(/nonexistent-scratch/mysql.sock)/staging_cli_media",
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.Output() // Keep readiness and diagnostics on separate pipes.
+			if err == nil || !strings.Contains(stderr.String(), tc.reason) || len(stdout) != 0 {
+				t.Fatalf("expected %q before DB or listener, got %v: stdout=%q stderr=%q", tc.reason, err, stdout, stderr.String())
 			}
-			output, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(output), tc.reason) || strings.Contains(string(output), "READY ") {
-				t.Fatalf("expected %q before DB or listener, got %v: %s", tc.reason, err, output)
+		})
+	}
+}
+
+func stagingCLIRunCommand(t *testing.T) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStagingCLIHelper$")
+	cmd.Env = []string{
+		"ZEROHOME_TEST_STAGING_CLI_HELPER=run",
+		stagingCLIEnableEnv + "=1", stagingCLICameraEnv + "=42", stagingCLIScratchEnv + "=/nonexistent-scratch",
+		"HOST=127.0.0.1", "PORT=0",
+		"ZEROHOME_MYSQL_DSN=staging_cli_media:dummy-test-password@unix(/nonexistent-scratch/mysql.sock)/staging_cli_media",
+	}
+	return cmd
+}
+
+func TestStagingCLIRejectsInvalidReadinessDescriptorsBeforeStartup(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	readWrite, err := os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", read.Fd()), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readWrite.Close()
+	scratch := t.TempDir()
+	regular, err := os.Create(filepath.Join(scratch, "stdout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regular.Close()
+	fifo := filepath.Join(scratch, "fifo")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.OpenFile(fifo, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	writer, err := os.OpenFile(fifo, os.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+
+	var diagnostics bytes.Buffer
+	for _, tc := range []struct {
+		name   string
+		stdout io.Writer
+	}{
+		{"regular file", regular},
+		{"named FIFO", writer},
+		{"read-only pipe", read},
+		{"read-write pipe", readWrite},
+		{"stderr alias", &diagnostics},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnostics.Reset()
+			cmd := stagingCLIRunCommand(t)
+			// No media fd or fixture service: readiness must fail even before
+			// attempting to adopt the input pipe, and emit no readiness record.
+			cmd.Stdout, cmd.Stderr = tc.stdout, &diagnostics
+			err := cmd.Run()
+			const reason = "requires a separate anonymous write-only readiness pipe on stdout"
+			if err == nil || !strings.Contains(diagnostics.String(), reason) || strings.Contains(diagnostics.String(), "READY ") {
+				t.Fatalf("expected %q before startup, got %v: %q", reason, err, diagnostics.String())
 			}
 		})
 	}
@@ -163,6 +235,9 @@ func TestStagingCLIHelper(t *testing.T) {
 		main()
 		os.Exit(0)
 	case "ready":
+		if err := auditStagingCLIReadiness(); err != nil {
+			t.Fatal(err)
+		}
 		if err := reportStagingCLIReady("127.0.0.1:12345"); err != nil {
 			t.Fatal(err)
 		}

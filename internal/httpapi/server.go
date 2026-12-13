@@ -241,18 +241,29 @@ func (s *server) withMetadata(handler cursedapi.Handler) cursedapi.Handler {
 }
 
 func serviceOptions(c *cursedapi.Context) (any, error) {
-	methods := []string{http.MethodGet, http.MethodOptions}
+	return simpleOptions(c.Request, []string{http.MethodGet, http.MethodOptions}, "off", true), nil
+}
+
+func simpleOptions(r *http.Request, methods []string, auth string, showSchema bool, functions ...string) cursedapi.Result {
 	h := http.Header{}
 	h.Set("Allow", strings.Join(methods, ", "))
 	h.Set("Cache-Control", "private, no-store")
-	h.Set("Cursed-Supported-Functions", "none")
-	h.Set("Cursed-Schema-Url", schemaURL(c.Request))
-	for _, name := range []string{"Auth", "Bulk", "Cache", "Max-Bulk", "Paging", "Search", "Streaming"} {
+	if len(functions) == 0 {
+		functions = []string{}
+		h.Set("Cursed-Supported-Functions", "none")
+	} else {
+		h.Set("Cursed-Supported-Functions", strings.Join(functions, ","))
+	}
+	h.Set("Cursed-Auth", auth)
+	if showSchema {
+		h.Set("Cursed-Schema-Url", schemaURL(r))
+	}
+	for _, name := range []string{"Bulk", "Cache", "Max-Bulk", "Paging", "Search", "Streaming"} {
 		h.Set("Cursed-"+name, "off")
 	}
 	return cursedapi.Result{Headers: h, Data: cursedapi.Record{"endpoint": cursedapi.Record{
-		"path": c.Request.URL.Path, "methods": methods, "supported_functions": []string{},
-	}}}, nil
+		"path": r.URL.Path, "methods": methods, "supported_functions": functions,
+	}}}
 }
 
 func schemaURL(r *http.Request) string {

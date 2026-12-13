@@ -85,7 +85,7 @@ var uaDigits = regexp.MustCompile(`\p{Nd}+`)
 // header. It does not enforce User-Agent binding or refresh live activity. Use
 // AuthenticateRequest for HTTP requests that require User-Agent binding.
 func (s Store) Authenticate(ctx context.Context, token string, now time.Time) (Principal, error) {
-	return s.authenticate(ctx, token, nil, now)
+	return s.authenticate(ctx, token, nil, now, false)
 }
 
 // AuthenticateRequest authenticates an already extracted bearer token and binds
@@ -95,10 +95,16 @@ func (s Store) Authenticate(ctx context.Context, token string, now time.Time) (P
 // least a minute old. Unlike Python's background writer, Go attempts this
 // best-effort write inline with the request context, without changing updated_at.
 func (s Store) AuthenticateRequest(ctx context.Context, token, ua string, now time.Time) (Principal, error) {
-	return s.authenticate(ctx, token, &ua, now)
+	return s.authenticate(ctx, token, &ua, now, false)
 }
 
-func (s Store) authenticate(ctx context.Context, token string, ua *string, now time.Time) (Principal, error) {
+// AuthenticateDiscovery checks bearer validity and User-Agent binding without
+// extending, rebinding, or deleting a session based on a metadata request.
+func (s Store) AuthenticateDiscovery(ctx context.Context, token, ua string, now time.Time) (Principal, error) {
+	return s.authenticate(ctx, token, &ua, now, true)
+}
+
+func (s Store) authenticate(ctx context.Context, token string, ua *string, now time.Time, readOnly bool) (Principal, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return Principal{}, ErrTokenMissing
@@ -132,6 +138,9 @@ func (s Store) authenticate(ctx context.Context, token string, ua *string, now t
 		if subtle.ConstantTimeCompare([]byte(storedDigest), []byte(digest)) != 1 {
 			return Principal{}, ErrTokenInvalid
 		}
+		if readOnly && seen <= cutoff {
+			return Principal{}, ErrTokenExpired
+		}
 		if seen > cutoff {
 			if p.Role != "admin" && p.Role != "user" {
 				return Principal{}, ErrTokenInvalid
@@ -140,7 +149,7 @@ func (s Store) authenticate(ctx context.Context, token string, ua *string, now t
 				return p, nil
 			}
 			if storedUA == *ua {
-				if ts := now.Unix(); seen <= ts-activityIntervalSeconds {
+				if ts := now.Unix(); !readOnly && seen <= ts-activityIntervalSeconds {
 					// A missed refresh (including a concurrent revoke or
 					// refresh) does not change the lookup's auth result.
 					if _, err := s.DB.ExecContext(ctx, updateBearerActivity, ts, p.SessionID, digest, cutoff, ts); err != nil {
@@ -150,10 +159,15 @@ func (s Store) authenticate(ctx context.Context, token string, ua *string, now t
 				return p, nil
 			}
 			if uaDigits.ReplaceAllString(storedUA, "") != uaDigits.ReplaceAllString(*ua, "") {
-				if _, err := s.DB.ExecContext(ctx, deleteMismatchedBearer, p.SessionID, digest); err != nil {
-					return Principal{}, fmt.Errorf("revoke mismatched bearer session: %w", err)
+				if !readOnly {
+					if _, err := s.DB.ExecContext(ctx, deleteMismatchedBearer, p.SessionID, digest); err != nil {
+						return Principal{}, fmt.Errorf("revoke mismatched bearer session: %w", err)
+					}
 				}
 				return Principal{}, ErrUserAgentMismatch
+			}
+			if readOnly {
+				return p, nil
 			}
 			result, err := s.DB.ExecContext(ctx, updateBearerUA, *ua, now.Unix(), now.Unix(), p.SessionID, digest, cutoff, storedUA)
 			if err != nil {

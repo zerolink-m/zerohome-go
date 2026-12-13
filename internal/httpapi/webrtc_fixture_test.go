@@ -142,15 +142,15 @@ func TestWebRTCFixtureAuthorizationAndLifetime(t *testing.T) {
 	if err := source.Authorize(ctx, webRTCFixtureTestCamera, WebRTCAccess{}); !errors.Is(err, context.Canceled) || calls != 2 {
 		t.Fatalf("canceled authorization: calls=%d err=%v", calls, err)
 	}
-	if peer, err := source.Open(ctx, webRTCFixtureTestCamera); peer != nil || !errors.Is(err, context.Canceled) {
+	if peer, err := source.Open(ctx, webRTCFixtureTestCamera, nil); peer != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled startup: peer=%v err=%v", peer, err)
 	}
-	if peer, err := source.Open(t.Context(), 43); peer != nil || !errors.Is(err, errWebRTCFixtureUnavailable) {
+	if peer, err := source.Open(t.Context(), 43, nil); peer != nil || !errors.Is(err, errWebRTCFixtureUnavailable) {
 		t.Fatalf("unknown camera opened: peer=%v err=%v", peer, err)
 	}
 
 	// An authorized internal Open that never negotiates must still reap itself.
-	peer, err := source.Open(t.Context(), webRTCFixtureTestCamera)
+	peer, err := source.Open(t.Context(), webRTCFixtureTestCamera, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,8 +167,8 @@ type observedWebRTCFixtureSource struct {
 	opened chan *webRTCFixturePeer
 }
 
-func (s observedWebRTCFixtureSource) Open(ctx context.Context, id int64) (WebRTCPeer, error) {
-	p, err := s.webRTCFixtureSource.Open(ctx, id)
+func (s observedWebRTCFixtureSource) Open(ctx context.Context, id int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
+	p, err := s.webRTCFixtureSource.Open(ctx, id, onFirstVideoFrame)
 	if err == nil {
 		s.opened <- p.(*webRTCFixturePeer)
 	}
