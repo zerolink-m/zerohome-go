@@ -159,6 +159,9 @@ func (w *Worker) DeliverBatch(ctx context.Context) (int, error) {
 }
 
 func (w *Worker) deliver(ctx context.Context, claim store.NotificationClaim) (bool, error) {
+	if claim.NodeID != w.nodeID {
+		return false, ErrClaimLost
+	}
 	// Confirm ownership before even loading the job. Continue renewing while
 	// the source or sink is in flight, as in the pinned leased delivery path.
 	started, expires, err := w.renew(ctx, claim)

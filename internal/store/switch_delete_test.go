@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,36 @@ func TestDeleteSwitchTransaction(t *testing.T) {
 		}
 	})
 	run("commit failure", owner, failure, []step{lock(owner, quiet)}, checks, writes, []step{{kind: "commit", err: failure}})
+	second := lock(owner, nil)
+	second.args = []any{int64(12), owner.UserID, owner.UserID}
+	for _, tc := range []struct {
+		name           string
+		partial        bool
+		queryErr, want error
+		end            step
+	}{
+		{"atomic stops and rolls back prior cleanup", false, nil, ErrSwitchNotFound, rollback},
+		{"partial commits prior cleanup", true, nil, nil, commit},
+		{"unexpected failure aborts partial", true, failure, failure, rollback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := append([]step{{kind: "begin"}, lock(owner, quiet)}, checks...)
+			steps = append(steps, writes...)
+			second.err = tc.queryErr
+			s := testStore(t, append(steps, second, tc.end)...)
+			results, err := s.DeleteSwitches(context.Background(), owner, []int64{id, 12, 0}, tc.partial)
+			if !errors.Is(err, tc.want) || err != nil && results != nil || err == nil && !slices.Equal(results, []error{nil, ErrSwitchNotFound, ErrSwitchNotFound}) {
+				t.Fatalf("results %v, error %v", results, err)
+			}
+		})
+	}
+	t.Run("all rejected rolls back", func(t *testing.T) {
+		s := testStore(t, step{kind: "begin"}, with(owner, 1, "auto"), rollback)
+		results, err := s.DeleteSwitches(context.Background(), owner, []int64{id, math.MaxInt32 + 1}, true)
+		if err != nil || !slices.Equal(results, []error{ErrSwitchSynced, ErrSwitchNotFound}) {
+			t.Fatalf("results %v, error %v", results, err)
+		}
+	})
 }
 
 func TestDeleteSwitchRejectsInvalidScopeWithoutSQL(t *testing.T) {
@@ -238,7 +269,17 @@ func TestDeleteSwitchMySQL(t *testing.T) {
 	count(`SELECT COUNT(*) FROM invitations WHERE device_type = 'switches' AND device_id = 11`, 1)
 	count(`SELECT COUNT(*) FROM user_tile_layout WHERE area = 'switches' AND CAST(tile_key AS BINARY) = 'switch:11'`, 2)
 	exec(`DROP TRIGGER reject_switch_delete`)
-	check(owner, 11, nil)
+	if results, err := s.DeleteSwitches(ctx, owner, []int64{11, 14, 12}, false); !errors.Is(err, ErrSwitchDeleteLocked) || results != nil {
+		t.Fatalf("atomic delete: %v, %v", results, err)
+	}
+	count(`SELECT COUNT(*) FROM switches WHERE id IN (11,12,14,15)`, 4)
+	count(`SELECT COUNT(*) FROM invitations WHERE device_type = 'switches' AND device_id = 11`, 1)
+	count(`SELECT COUNT(*) FROM favorites WHERE device_type = 'switches' AND device_id = 11`, 2)
+	results, err := s.DeleteSwitches(ctx, owner, []int64{16, 11, 14, 25, 99}, true)
+	if err != nil || !slices.Equal(results, []error{ErrSwitchSynced, nil, ErrSwitchDeleteLocked, ErrSwitchDeleteLocked, ErrSwitchNotFound}) {
+		t.Fatalf("partial delete: %v, %v", results, err)
+	}
+	count(`SELECT COUNT(*) FROM switches WHERE id IN (14,15,16,25)`, 4)
 	check(owner, 11, ErrSwitchNotFound)
 	for query, want := range map[string]int{
 		`SELECT COUNT(*) FROM switches`:          16,

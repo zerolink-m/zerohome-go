@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"reflect"
 	"regexp"
 	"strconv"
 	"time"
@@ -29,7 +30,35 @@ type TelegramResolver interface {
 	ResolveNotificationTelegram(context.Context, store.NotificationClaim, int64) (store.NotificationTelegramTarget, error)
 }
 
-var _ TelegramResolver = store.Store{}
+// TelegramRepository keeps claims, job snapshots and live authorization on
+// the same backing store.
+type TelegramRepository interface {
+	Queue
+	JobLoader
+	TelegramResolver
+}
+
+// NewTelegramWorker composes an inert batch worker. The caller owns the
+// bounded photo reader and trusted, non-logging transport. Invoke DeliverBatch
+// only while authorized and cancel its context on loss of external ownership.
+func NewTelegramWorker(repo TelegramRepository, photos ScopedPhotoReader, transport http.RoundTripper, nodeID string, concurrency int) (*Worker, error) {
+	for _, dep := range []any{repo, photos, transport} {
+		// An interface containing a nil pointer or function is not itself nil.
+		v := reflect.ValueOf(dep)
+		switch v.Kind() {
+		case reflect.Invalid:
+			return nil, ErrInvalidWorker
+		case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+			if v.IsNil() {
+				return nil, ErrInvalidWorker
+			}
+		}
+	}
+	return NewWorker(repo, MySQLSource{Store: repo, Photos: photos},
+		TelegramSink{Resolver: repo, Transport: transport}, nodeID, concurrency)
+}
+
+var _ TelegramRepository = store.Store{}
 var _ Sink = TelegramSink{}
 
 // TelegramSink requires an explicitly supplied trusted transport. It sees

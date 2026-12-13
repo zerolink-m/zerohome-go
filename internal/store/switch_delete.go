@@ -28,20 +28,61 @@ const (
 // app/routers/switches.py. Run only on an isolated deployment without Python,
 // provider, or notification workers: SQL cannot stop in-flight external work.
 func (s Store) DeleteSwitch(ctx context.Context, p Principal, id int64) error {
+	_, err := s.DeleteSwitches(ctx, p, []int64{id}, false)
+	return err
+}
+
+// DeleteSwitches keeps request order for first-error semantics. In partial mode
+// only pre-mutation policy failures are recoverable; any SQL failure rolls back
+// the entire batch. Each result corresponds to one input position.
+func (s Store) DeleteSwitches(ctx context.Context, p Principal, ids []int64, partial bool) ([]error, error) {
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
-		return ErrForbidden
+		return nil, ErrForbidden
 	}
-	if id <= 0 || id > math.MaxInt32 {
-		return ErrSwitchNotFound
+	if len(ids) == 0 || len(ids) > MaxSwitchBulk {
+		return nil, ErrInvalidPage
+	}
+	if !partial && (ids[0] <= 0 || ids[0] > math.MaxInt32) {
+		return nil, ErrSwitchNotFound
 	}
 	if s.DB == nil {
-		return ErrNoDB
+		return nil, ErrNoDB
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	results := make([]error, len(ids))
+	succeeded := 0
+	for i, id := range ids {
+		err := deleteSwitchTx(ctx, tx, p, id)
+		if err == nil {
+			succeeded++
+			continue
+		}
+		if !partial {
+			return nil, err
+		}
+		switch err {
+		case ErrSwitchNotFound, ErrSwitchNotManageable, ErrSwitchSynced, ErrSwitchDeleteLocked:
+			results[i] = err
+		default:
+			return nil, err
+		}
+	}
+	if succeeded > 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+func deleteSwitchTx(ctx context.Context, tx *sql.Tx, p Principal, id int64) error {
+	if id <= 0 || id > math.MaxInt32 {
+		return ErrSwitchNotFound
+	}
 
 	query, args := lockSwitchForDelete, []any{id}
 	if p.Role != "admin" {
@@ -51,7 +92,7 @@ func (s Store) DeleteSwitch(ctx context.Context, p Principal, id int64) error {
 	var owner, enabled, notify, state int64
 	var addedBy string
 	var linked, local bool
-	err = tx.QueryRowContext(ctx, query+` FOR UPDATE`, args...).Scan(&owner, &addedBy, &enabled, &notify, &state, &linked, &local)
+	err := tx.QueryRowContext(ctx, query+` FOR UPDATE`, args...).Scan(&owner, &addedBy, &enabled, &notify, &state, &linked, &local)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrSwitchNotFound
 	}
@@ -109,5 +150,5 @@ func (s Store) DeleteSwitch(ctx context.Context, p Principal, id int64) error {
 	if n != 1 {
 		return errors.New("switch delete did not affect exactly one row")
 	}
-	return tx.Commit()
+	return nil
 }

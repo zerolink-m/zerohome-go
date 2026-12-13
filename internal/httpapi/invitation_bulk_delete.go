@@ -73,7 +73,7 @@ func (s *server) invitationBulkDelete(r *http.Request, repo invitationBulkDelete
 	if p.UserID <= 0 {
 		return result, s.sessionError("167", "Токен невалиден или отозван", nil)
 	}
-	ids, err := s.parseInvitationBulkDeleteIDs(raw)
+	ids, err := s.parseBulkDeleteIDs(raw, store.MaxInvitationBulk)
 	if err != nil {
 		return result, err
 	}
@@ -126,16 +126,16 @@ func (s *server) invitationBulkDelete(r *http.Request, repo invitationBulkDelete
 	return result, nil
 }
 
-type invitationBulkDeleteID struct {
+type bulkDeleteID struct {
 	value json.Number
 	sqlID int64
 }
 
 // Unlike bulk GET, partial DELETE must preserve even an out-of-range Python
 // integer in the failed array. Keep that value distinct from its SQL sentinel.
-func (s *server) parseInvitationBulkDeleteIDs(raw string) ([]invitationBulkDeleteID, error) {
+func (s *server) parseBulkDeleteIDs(raw string, maxIDs int) ([]bulkDeleteID, error) {
 	seen := make(map[string]bool)
-	var ids []invitationBulkDeleteID
+	var ids []bulkDeleteID
 	for token := range strings.SplitSeq(raw, ",") {
 		token = strings.TrimFunc(token, func(r rune) bool {
 			return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f
@@ -157,11 +157,11 @@ func (s *server) parseInvitationBulkDeleteIDs(raw string) ([]invitationBulkDelet
 		if err != nil {
 			id = -1 // negative IDs cannot come from the path; store treats this as missing
 		}
-		ids = append(ids, invitationBulkDeleteID{value: json.Number(token), sqlID: id})
+		ids = append(ids, bulkDeleteID{value: json.Number(token), sqlID: id})
 	}
-	if len(ids) > store.MaxInvitationBulk {
-		return nil, s.sessionError("132", fmt.Sprintf("At most %d ids per bulk request", store.MaxInvitationBulk), itemField("path", "ids", cursedapi.Record{
-			"error": "too many ids", "max_length": store.MaxInvitationBulk, "actual_length": len(ids),
+	if len(ids) > maxIDs {
+		return nil, s.sessionError("132", fmt.Sprintf("At most %d ids per bulk request", maxIDs), itemField("path", "ids", cursedapi.Record{
+			"error": "too many ids", "max_length": maxIDs, "actual_length": len(ids),
 		}))
 	}
 	return ids, nil
