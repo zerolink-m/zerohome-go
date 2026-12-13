@@ -312,7 +312,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
 			s.allowQuiescentCameraDelete && s.serveCameraDelete(w, r) || s.serveCameraRead(w, r) ||
 			s.allowQuiescentSwitchDelete && s.serveSwitchDelete(w, r) || s.serveSwitchWrite(w, r) || s.serveSwitchRead(w, r) ||
-			s.serveConnectionPatch(w, r, &s.connectionWriteLimit) || s.serveConnectionRead(w, r) ||
+			s.serveConnectionCreate(w, r) || s.serveConnectionPatch(w, r, &s.connectionWriteLimit) || s.serveConnectionRead(w, r) ||
 			s.servePushSettings(w, r) || s.servePersonalization(w, r) ||
 			s.serveInvitationBulkCreate(w, r) || s.serveInvitationBulkDelete(w, r) || s.serveInvitationWrite(w, r) ||
 			s.serveInvitationRead(w, r) || s.serveShares(w, r) || s.serveClusterRead(w, r) || s.serveStats(w, r) ||
