@@ -57,7 +57,7 @@ func RunNode(parent context.Context, db *sql.DB, cfg NodeConfig, factories map[s
 		if !schedule.Supported(name) || !ad.Capabilities[name] || factory == nil {
 			return fmt.Errorf("invalid cluster factory for %q", name)
 		}
-		builders[name] = func() worker.Hooks { return taskHooks(factory, stop) }
+		builders[name] = func() worker.Hooks { return TaskHooks(factory, stop) }
 	}
 	for name, enabled := range ad.Capabilities {
 		if !schedule.Supported(name) || enabled && builders[name] == nil {
@@ -160,7 +160,10 @@ func canceledBy(ctx context.Context, err error) bool {
 	return false
 }
 
-func taskHooks(factory Factory, stop context.CancelCauseFunc) worker.Hooks {
+// TaskHooks adapts a Factory for one worker run, as used by RunNode. Pass
+// the supervisor's cancel function to fence the run on unexpected task exit.
+// Construct fresh hooks per acquisition; factory and stop must be non-nil.
+func TaskHooks(factory Factory, stop context.CancelCauseFunc) worker.Hooks {
 	var done chan error // Stop runs only after Start returns.
 	return worker.Hooks{
 		Start: func(ctx context.Context, l store.ClusterLease) error {
