@@ -121,6 +121,27 @@ func TestFFmpegRecording(t *testing.T) {
 				}
 				run(t, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream", "-protocol_whitelist", "file", "-f", "mov", "-i", path, "-f", "null", "-")
 			}
+			workerRoot, workerDir := scratch(t)
+			gen = hub.Reset(nil)
+			job, err := testWorker(t, workerRoot, hub).Start(ctx, testLease(), gen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := hub.Feed(gen, media); err != nil {
+				t.Fatal(err)
+			}
+			completed, err := job.Result()
+			if err != nil || len(completed) != 2 || completed[0] == completed[1] {
+				t.Fatalf("worker rotation = %v, %v", completed, err)
+			}
+			if err := job.Stop(ctx); err != nil || hub.Viewers() != 0 {
+				t.Fatalf("worker stop: %v", err)
+			}
+			for _, name := range completed {
+				if _, err := recording.Read(ctx, workerRoot, workerDir, name); err != nil {
+					t.Fatal(err)
+				}
+			}
 			id, err := Record(ctx, root, 42, clip)
 			if err != nil {
 				t.Fatal(err)
