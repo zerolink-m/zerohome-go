@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -84,6 +85,9 @@ func (s TelegramSink) Deliver(ctx context.Context, claim store.NotificationClaim
 		target, err := s.Resolver.ResolveNotificationTelegram(ctx, claim, id)
 		if ctx.Err() != nil {
 			return false, ctx.Err()
+		}
+		if errors.Is(err, store.ErrNotificationClaimUnavailable) {
+			return false, ErrClaimLost
 		}
 		if err != nil {
 			return false, ErrDelivery

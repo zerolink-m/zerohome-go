@@ -213,6 +213,10 @@ func (w *Worker) deliver(ctx context.Context, claim store.NotificationClaim) (bo
 	var deliveryErr error
 	if check() {
 		sent, deliveryErr = w.send(work, claim, check)
+		// A live read can detect loss before the next scheduled renewal.
+		if deliveryErr == ErrClaimLost {
+			cancel(ErrClaimLost)
+		}
 	}
 	close(stop)
 	<-done // Don't race a still-running renewal with settlement.
@@ -273,6 +277,9 @@ func (w *Worker) renew(ctx context.Context, claim store.NotificationClaim) (time
 
 func (w *Worker) send(ctx context.Context, claim store.NotificationClaim, check func() bool) ([]int64, error) {
 	job, err := w.source.Load(ctx, claim)
+	if errors.Is(err, store.ErrNotificationClaimUnavailable) || errors.Is(err, ErrClaimLost) {
+		return nil, ErrClaimLost
+	}
 	if err != nil {
 		return nil, ErrLoad
 	}
@@ -294,6 +301,9 @@ func (w *Worker) send(ctx context.Context, claim store.NotificationClaim, check 
 			continue
 		}
 		delivered, err := w.sink.Deliver(ctx, claim, job.Message, id)
+		if errors.Is(err, ErrClaimLost) {
+			return sent, ErrClaimLost
+		}
 		if err != nil {
 			deliveryErr = ErrDelivery
 		} else if delivered {
