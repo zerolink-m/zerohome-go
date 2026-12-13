@@ -16,6 +16,9 @@ var _ switchWriteRepository = store.Store{}
 
 type stubSwitchWrite struct {
 	stubSessions
+	edits     []store.SwitchEdit
+	partial   bool
+	results   []store.SwitchPatchResult
 	patch     store.SwitchPatch
 	principal store.Principal
 	id        int64
@@ -29,6 +32,12 @@ func (s *stubSwitchWrite) PatchSwitch(_ context.Context, p store.Principal, id i
 	s.calls++
 	s.patch, s.principal, s.id = patch, p, id
 	return s.row, s.changed, s.err
+}
+
+func (s *stubSwitchWrite) PatchSwitches(_ context.Context, p store.Principal, edits []store.SwitchEdit, partial bool, _ time.Time) ([]store.SwitchPatchResult, error) {
+	s.calls++
+	s.principal, s.edits, s.partial = p, edits, partial
+	return s.results, s.err
 }
 
 func runSwitchWrite(s *server, method, path, body, token string) *httptest.ResponseRecorder {
@@ -138,7 +147,7 @@ func TestSwitchWriteDispatchAndRateLimit(t *testing.T) {
 	}
 	const body = `{"data":{"switch":{}}}`
 	for _, tc := range []struct{ method, path string }{
-		{http.MethodPost, "/v1/switches"}, {http.MethodPost, "/v1/switches/bulk"}, {http.MethodPatch, "/v1/switches/bulk/12"},
+		{http.MethodPost, "/v1/switches"}, {http.MethodPost, "/v1/switches/bulk"}, {http.MethodPatch, "/v1/switches/bulk/12/state"},
 		{http.MethodPost, "/v1/switches/12/open"}, {http.MethodPatch, "/v1/switches/12/state"},
 	} {
 		w := runSwitchWrite(s, tc.method, tc.path, body, "switch-token")
@@ -156,5 +165,103 @@ func TestSwitchWriteDispatchAndRateLimit(t *testing.T) {
 	checkSessionItemEnvelope(t, w, 429, "321")
 	if repo.calls != 20 || w.Header().Get("Retry-After") == "" {
 		t.Fatal("missing switch write rate limit")
+	}
+}
+
+func TestSwitchWriteBulkValidation(t *testing.T) {
+	repo := &stubSwitchWrite{stubSessions: stubSessions{p: store.Principal{UserID: 7, Role: "user"}}}
+	s, err := newServer("", time.Now, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ids, items, code string
+		status           int
+	}{
+		{"1", "", "073", 400},
+		{"1", strings.Repeat("{},", 100) + "{}", "132", 400},
+		{"1,x", "{},{}", "269", 422},
+		{"1,01", "{},{}", "269", 422},
+		{"1,2", "{}", "269", 422},
+		{"1,2", "{},null", "269", 422},
+		{"1,2", `{},{"notify":1,"enabled":1,"control_metadata":{"key":"SECRET"},"state":0}`, "269", 422},
+	} {
+		w := runSwitchWrite(s, http.MethodPatch, "/v1/switches/bulk/"+tc.ids, `{"data":{"switches":[`+tc.items+`]}}`, "token")
+		checkSessionItemEnvelope(t, w, tc.status, tc.code)
+		if strings.Contains(w.Body.String(), "SECRET") || repo.calls != 0 {
+			t.Fatal("invalid patch disclosed or dispatched")
+		}
+	}
+	const path = "/v1/switches/bulk/1?partial_allowed=true"
+	w := runSwitchWrite(s, http.MethodPatch, path, `{"data":{"switches":[{}]}}`, "")
+	checkSessionItemEnvelope(t, w, 401, "177")
+	w = runSwitchWrite(s, http.MethodPatch, path, `{"data":{"switches":[{"state":1}]},"options":{"partial_allowed":false}}`, "token")
+	env := checkSessionItemEnvelope(t, w, 422, "269")
+	assertSessionItemJSON(t, env["data"], `{}`)
+	w = runSwitchWrite(s, http.MethodPatch, path, `{"data":{"switches":[{"state":1}]}}`, "token")
+	env = checkSessionItemEnvelope(t, w, 422, "269")
+	assertSessionItemJSON(t, env["data"], `{"switches":{"succeeded":[],"failed":[{"id":1,"error":{"error":"Validation error","fields":{"state":{"error":"unknown field","unknown":true}}}}]}}`)
+	if repo.calls != 0 {
+		t.Fatal("unauthorized or invalid batch dispatched")
+	}
+
+}
+
+func TestSwitchWriteBulk(t *testing.T) {
+	p := store.Principal{UserID: 7, Role: "user"}
+	zero := int64(0)
+	ok := store.SwitchPatchResult{Switch: store.SwitchMetadata{ID: 5, Owner: 7, Notify: &zero, Name: "New"}}
+	guest := store.SwitchPatchResult{Err: store.ErrSwitchNotManageable}
+	missing := store.SwitchPatchResult{Err: store.ErrSwitchNotFound}
+	synced := store.SwitchPatchResult{Err: store.ErrSwitchSynced}
+	const body = `{"data":{"switches":[{"name":"New","enabled":0,"notify":0},{}]}}`
+	for _, tc := range []struct {
+		name, path, body, code string
+		status                 int
+		partial                bool
+		rows                   []store.SwitchPatchResult
+		err                    error
+		failed                 string
+	}{
+		{"full including no-op", "5,05,2", body, "002", 200, false, []store.SwitchPatchResult{ok, {Switch: store.SwitchMetadata{ID: 2, Owner: 7, Notify: &zero}}}, nil, ""},
+		{"atomic missing", "5,2", body, "215", 404, false, nil, store.ErrSwitchNotFound, ""},
+		{"atomic guest", "5,2", body, "189", 403, false, nil, store.ErrSwitchNotManageable, ""},
+		{"partial", "6,3,5,2?partial_allowed=true", `{"data":{"switches":[{},{"control_metadata":{"key":"SECRET"}},{"name":"New"},{}]}}`, "004", 200, true, []store.SwitchPatchResult{missing, ok, synced}, nil, `[{"id":6,"error":{"error":"Устройство не найдено"}},{"id":3,"error":{"error":"Validation error","fields":{"control_metadata":{"error":"not supported by metadata-only switch PATCH"}}}},{"id":2,"error":{"error":"Синхронизированный выключатель доступен только для чтения и управления"}}]`},
+		{"all forbidden", "5,2?partial_allowed=false", `{"options":{"partial_allowed":true},"data":{"switches":[{},{}]}}`, "189", 403, true, []store.SwitchPatchResult{guest, synced}, nil, `[{"id":5,"error":{"error":"Изменение устройства доступно только владельцу или admin"}},{"id":2,"error":{"error":"Синхронизированный выключатель доступен только для чтения и управления"}}]`},
+		{"mixed errors", "5,2?partial_allowed=true", body, "269", 422, true, []store.SwitchPatchResult{missing, guest}, nil, `[{"id":5,"error":{"error":"Устройство не найдено"}},{"id":2,"error":{"error":"Изменение устройства доступно только владельцу или admin"}}]`},
+		{"foreign projection", "5,2", body, "332", 500, false, []store.SwitchPatchResult{ok, {Switch: store.SwitchMetadata{ID: 2, Owner: 9, Notify: &zero}}}, nil, ""},
+		{"database failure", "5,2?partial_allowed=true", body, "332", 500, true, nil, errors.New("SECRET"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubSwitchWrite{stubSessions: stubSessions{p: p}, results: tc.rows, err: tc.err}
+			s, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := runSwitchWrite(s, http.MethodPatch, "/v1/switches/bulk/"+tc.path, tc.body, "token")
+			env := checkSessionItemEnvelope(t, w, tc.status, tc.code)
+			if repo.calls != 1 || repo.principal != p || repo.partial != tc.partial || strings.Contains(w.Body.String(), "SECRET") {
+				t.Fatal("unsafe batch dispatch or response")
+			}
+			data := env["data"].(map[string]any)
+			if tc.failed != "" {
+				bulk := data["switches"].(map[string]any)
+				assertSessionItemJSON(t, bulk["failed"], tc.failed)
+				if tc.code == "004" {
+					if len(repo.edits) != 3 || repo.edits[1].ID != 5 || len(bulk["succeeded"].([]any)) != 1 {
+						t.Fatal("wrong partial mapping")
+					}
+				} else {
+					assertSessionItemJSON(t, bulk["succeeded"], `[]`)
+				}
+			} else if tc.code == "002" {
+				rows := data["switches"].([]any)
+				if len(rows) != 2 || len(repo.edits) != 2 || repo.edits[0].ID != 5 || repo.edits[1].ID != 2 || *repo.edits[0].Patch.Name != "New" || !repo.edits[0].Patch.Disable || !repo.edits[0].Patch.DisableNotification {
+					t.Fatal("wrong edits")
+				}
+			} else {
+				assertSessionItemJSON(t, data, `{}`)
+			}
+		})
 	}
 }

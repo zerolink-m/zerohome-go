@@ -113,3 +113,51 @@ func switchWriteLockFixture(p Principal, id int64, row []driver.Value) step {
 	}
 	return lock
 }
+
+func TestPatchSwitchesTransaction(t *testing.T) {
+	p := Principal{UserID: 7, Role: "user"}
+	now := time.Unix(60, 0)
+	name := "New"
+	edits := []SwitchEdit{{ID: 8, Patch: SwitchPatch{Name: &name}}, {ID: 3}, {ID: 9}, {ID: 1}}
+	begin, rollback := step{kind: "begin"}, step{kind: "rollback"}
+	lock := switchWriteLockFixture(p, 8, []driver.Value{p.UserID, "user", "Old", int64(1), int64(0)})
+	update := step{kind: "exec", query: `UPDATE switches SET name = ?, updated_at = ? WHERE id = ?`, args: []any{name, now.Unix(), int64(8)}, affected: 1}
+	missing := switchWriteLockFixture(p, 3, nil)
+	guest := switchWriteLockFixture(p, 9, []driver.Value{int64(22), "user", "Guest", int64(1), int64(0)})
+	synced := switchWriteLockFixture(p, 1, []driver.Value{p.UserID, "auto", "Synced", int64(1), int64(0)})
+	projection, args := switchProjection(p)
+	row := switchFixtureRow(8, p.UserID, 0, nil, int64(0), nil)
+	row[2] = name
+	read := step{kind: "query", query: projection + `sw.id = ?`, args: append(args, int64(8)), data: [][]driver.Value{row}}
+	t.Run("atomic rollback", func(t *testing.T) {
+		s := testStore(t, begin, lock, update, missing, rollback)
+		rows, err := s.PatchSwitches(context.Background(), p, edits, false, now)
+		if rows != nil || !errors.Is(err, ErrSwitchNotFound) {
+			t.Fatalf("unexpected result %v %v", rows, err)
+		}
+	})
+	t.Run("partial commit", func(t *testing.T) {
+		s := testStore(t, begin, lock, update, missing, guest, synced, read, step{kind: "commit"})
+		rows, err := s.PatchSwitches(context.Background(), p, edits, true, now)
+		if err != nil || len(rows) != 4 || !rows[0].Changed || rows[0].Switch.Name != name || rows[1].Err != ErrSwitchNotFound || rows[2].Err != ErrSwitchNotManageable || rows[3].Err != ErrSwitchSynced {
+			t.Fatalf("unexpected result %v %v", rows, err)
+		}
+	})
+	t.Run("all failed rollback", func(t *testing.T) {
+		s := testStore(t, begin, missing, guest, synced, rollback)
+		rows, err := s.PatchSwitches(context.Background(), p, edits[1:], true, now)
+		if err != nil || len(rows) != 3 || rows[0].Err != ErrSwitchNotFound || rows[1].Err != ErrSwitchNotManageable || rows[2].Err != ErrSwitchSynced {
+			t.Fatalf("unexpected result %v %v", rows, err)
+		}
+	})
+	t.Run("partial database error rolls back", func(t *testing.T) {
+		failure := errors.New("read failed")
+		badRead := read
+		badRead.err = failure
+		s := testStore(t, begin, lock, update, missing, guest, synced, badRead, rollback)
+		rows, err := s.PatchSwitches(context.Background(), p, edits, true, now)
+		if rows != nil || !errors.Is(err, failure) {
+			t.Fatalf("unexpected result %v %v", rows, err)
+		}
+	})
+}

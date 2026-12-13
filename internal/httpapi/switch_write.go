@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 )
 
 type switchWriteRepository interface {
+	PatchSwitches(context.Context, store.Principal, []store.SwitchEdit, bool, time.Time) ([]store.SwitchPatchResult, error)
 	PatchSwitch(context.Context, store.Principal, int64, store.SwitchPatch, time.Time) (store.SwitchMetadata, bool, error)
 }
 
@@ -22,6 +24,7 @@ func (s *server) serveSwitchWrite(w http.ResponseWriter, r *http.Request) bool {
 	}
 	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
 	rawID, ok := strings.CutPrefix(path, "/v1/switches/")
+	rawID, bulk := strings.CutPrefix(rawID, "bulk/")
 	if !ok || rawID == "" || strings.ContainsRune(rawID, '/') {
 		return false
 	}
@@ -43,18 +46,29 @@ func (s *server) serveSwitchWrite(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		return true
 	}
-	result, err := s.patchSwitch(r, repo, rawID)
+	result, err := s.patchSwitch(r, repo, rawID, bulk)
 	s.writeSessionItems(w, r, result, err)
 	return true
 }
 
-func (s *server) patchSwitch(r *http.Request, repo switchWriteRepository, rawID string) (cursedapi.Result, error) {
+func (s *server) patchSwitch(r *http.Request, repo switchWriteRepository, rawID string, bulk bool) (cursedapi.Result, error) {
 	var result cursedapi.Result
 	now := s.now()
 	if err := s.limitSwitchWrite(r, now); err != nil {
 		return result, err
 	}
-	patch, err := s.readSwitchPatch(r)
+	data, partial, err := s.userWriteEnvelope(r)
+	if err != nil {
+		return result, err
+	}
+	var patch store.SwitchPatch
+	var patches []store.SwitchPatch
+	var invalid []object
+	if bulk {
+		patches, invalid, err = s.readSwitchEdits(data, partial)
+	} else {
+		patch, err = s.readSwitchPatch(data)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -67,6 +81,16 @@ func (s *server) patchSwitch(r *http.Request, repo switchWriteRepository, rawID 
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
 		return result, s.sessionError("167", "Токен невалиден или отозван", nil)
 	}
+	if bulk {
+		ids, err := s.parseBulkSessionIDs(rawID)
+		if err != nil {
+			return result, err
+		}
+		if len(ids) != len(patches) {
+			return result, s.authFieldError(invalidFields, "switches", object{"error": "length must match the number of ids in the path", "type": "array", "actual_length": len(patches), "value": len(ids)})
+		}
+		return s.patchSwitchBatch(ctx, repo, p, ids, patches, invalid, partial, now)
+	}
 	path := object{}
 	id := parseItemPathInt(path, "switch_id", rawID)
 	if len(path) != 0 {
@@ -74,15 +98,8 @@ func (s *server) patchSwitch(r *http.Request, repo switchWriteRepository, rawID 
 	}
 
 	row, changed, err := repo.PatchSwitch(ctx, p, id, patch, now)
-	switch {
-	case errors.Is(err, store.ErrSwitchNotManageable):
-		return result, s.sessionError("189", "Изменение устройства доступно только владельцу или admin", nil)
-	case errors.Is(err, store.ErrSwitchSynced):
-		return result, s.sessionError("189", "Синхронизированный выключатель доступен только для чтения и управления", nil)
-	case errors.Is(err, store.ErrInvalidSwitchPatch):
-		return result, s.sessionError("269", invalidFields, nil)
-	case err != nil:
-		return result, s.switchReadError(err)
+	if err != nil {
+		return result, s.switchPatchError(err)
 	}
 	if row.ID != id || row.Owner <= 0 || p.Role != "admin" && row.Owner != p.UserID || row.Notify == nil {
 		return result, s.sessionFailure("patch switch: invalid owner projection")
@@ -105,14 +122,31 @@ func (s *server) limitSwitchWrite(r *http.Request, now time.Time) error {
 	return nil
 }
 
-func (s *server) readSwitchPatch(r *http.Request) (store.SwitchPatch, error) {
-	var patch store.SwitchPatch
-	// Single PATCH is atomic; the validated partial_allowed option does not
-	// select bulk execution, matching the reference's single-body route.
-	data, _, err := s.userWriteEnvelope(r)
-	if err != nil {
-		return patch, err
+func switchPatchFailure(err error) (code, detail string) {
+	switch {
+	case errors.Is(err, store.ErrSwitchNotFound):
+		return "215", "Устройство не найдено"
+	case errors.Is(err, store.ErrSwitchNotManageable):
+		return "189", "Изменение устройства доступно только владельцу или admin"
+	case errors.Is(err, store.ErrSwitchSynced):
+		return "189", "Синхронизированный выключатель доступен только для чтения и управления"
+	default:
+		return "", ""
 	}
+}
+
+func (s *server) switchPatchError(err error) error {
+	if code, detail := switchPatchFailure(err); code != "" {
+		return s.sessionError(code, detail, nil)
+	}
+	if errors.Is(err, store.ErrInvalidSwitchPatch) {
+		return s.sessionError("269", invalidFields, nil)
+	}
+	return s.switchReadError(err)
+}
+
+func (s *server) readSwitchPatch(data object) (store.SwitchPatch, error) {
+	var patch store.SwitchPatch
 	raw, present := data["switch"]
 	if !present {
 		return patch, s.authFieldError(invalidFields, "switch", missingObject())
@@ -121,6 +155,15 @@ func (s *server) readSwitchPatch(r *http.Request) (store.SwitchPatch, error) {
 	if !ok {
 		return patch, s.authFieldError(invalidFields, "switch", typeError("object", raw))
 	}
+	patch, fields := validateSwitchPatch(props)
+	if len(fields) != 0 {
+		return store.SwitchPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
+	}
+	return patch, nil
+}
+
+func validateSwitchPatch(props object) (store.SwitchPatch, object) {
+	var patch store.SwitchPatch
 	fields := object{}
 	for key, value := range props {
 		if value == nil && (key == "name" || key == "enabled" || key == "notify") {
@@ -156,8 +199,108 @@ func (s *server) readSwitchPatch(r *http.Request) (store.SwitchPatch, error) {
 			fields[key] = object{"error": "unknown field", "unknown": true}
 		}
 	}
-	if len(fields) != 0 {
-		return store.SwitchPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
+	return patch, fields
+}
+
+func (s *server) readSwitchEdits(data object, partial bool) ([]store.SwitchPatch, []object, error) {
+	const key = "switches"
+	raw, present := data[key]
+	if !present {
+		return nil, nil, s.authFieldError(invalidFields, key, object{"error": "is required", "required": true, "type": "array"})
 	}
-	return patch, nil
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, nil, s.authFieldError(invalidFields, key, typeError("array", raw))
+	}
+	if len(items) == 0 {
+		return nil, nil, s.sessionError("073", "The request body is empty", nil)
+	}
+	if len(items) > store.MaxSwitchBulk {
+		return nil, nil, s.sessionError("132", fmt.Sprintf("At most %d items per bulk request", store.MaxSwitchBulk), itemField("fields", key, object{
+			"error": "too many items", "type": "array", "max_length": store.MaxSwitchBulk, "actual_length": len(items),
+		}))
+	}
+	patches := make([]store.SwitchPatch, len(items))
+	invalid := make([]object, len(items))
+	for i, raw := range items {
+		var fields, detail object
+		if props, ok := raw.(object); ok {
+			patches[i], fields = validateSwitchPatch(props)
+			if len(fields) == 0 {
+				continue
+			}
+			detail = object{"error": "nested validation failed", "nested": fields}
+		} else {
+			detail = typeError("object", raw)
+			addAuthSafeValue(detail, raw)
+			fields = object{"data": detail}
+		}
+		if !partial {
+			return nil, nil, s.authFieldError(invalidFields, key, object{
+				"error": fmt.Sprintf("invalid item at index %d", i), "type": "array",
+				"items": object{"index": i, "fields": detail},
+			})
+		}
+		invalid[i] = object{"error": "Validation error", "fields": fields}
+	}
+	return patches, invalid, nil
+}
+
+func (s *server) patchSwitchBatch(ctx context.Context, repo switchWriteRepository, p store.Principal, ids []int64, patches []store.SwitchPatch, invalid []object, partial bool, now time.Time) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	valid := make([]store.SwitchEdit, 0, len(ids))
+	for i, id := range ids {
+		if invalid[i] == nil {
+			valid = append(valid, store.SwitchEdit{ID: id, Patch: patches[i]})
+		}
+	}
+	var rows []store.SwitchPatchResult
+	if len(valid) > 0 {
+		var err error
+		rows, err = repo.PatchSwitches(ctx, p, valid, partial, now)
+		if err != nil {
+			return result, s.switchPatchError(err)
+		}
+		if len(rows) != len(valid) {
+			return result, s.sessionFailure("incomplete switch patch results")
+		}
+	}
+	succeeded := make([]store.SwitchMetadata, 0, len(valid))
+	failed := make([]object, 0)
+	common := ""
+	for i, id := range ids {
+		failure, cause := invalid[i], "269"
+		if failure == nil {
+			item := rows[0]
+			rows = rows[1:]
+			if item.Err == nil {
+				row := item.Switch
+				if row.ID != id || row.Owner <= 0 || p.Role != "admin" && row.Owner != p.UserID || row.Notify == nil {
+					return result, s.sessionFailure("invalid switch patch projection")
+				}
+				succeeded = append(succeeded, row)
+				continue
+			}
+			code, detail := switchPatchFailure(item.Err)
+			if !partial || code == "" {
+				return result, s.switchPatchError(item.Err)
+			}
+			cause = code
+			failure = object{"error": detail}
+		}
+		if common == "" {
+			common = cause
+		} else if common != cause {
+			common = "269"
+		}
+		failed = append(failed, object{"id": id, "error": failure})
+	}
+	if len(failed) == 0 {
+		return cursedapi.Result{Code: "EDITED", Data: object{"switches": succeeded}}, nil
+	}
+	result = cursedapi.Result{Code: "PARTIALLY_EDITED", Data: object{"switches": object{"succeeded": succeeded, "failed": failed}}}
+	if len(succeeded) == 0 {
+		return result, s.sessionError(common, failed[0]["error"].(object)["error"].(string), nil)
+	}
+	return result, nil
 }

@@ -30,29 +30,95 @@ type SwitchPatch struct {
 	DisableNotification bool
 }
 
-// PatchSwitch locks the visible row through authorization, update, and response
-// projection. It only changes local metadata; it never queues or initiates
-// device operations. Read visibility (including a grant) is not write access.
+type SwitchEdit struct {
+	ID    int64
+	Patch SwitchPatch
+}
+
+type SwitchPatchResult struct {
+	Switch  SwitchMetadata
+	Changed bool
+	Err     error
+}
+
 func (s Store) PatchSwitch(ctx context.Context, p Principal, id int64, patch SwitchPatch, now time.Time) (SwitchMetadata, bool, error) {
-	var row SwitchMetadata
+	rows, err := s.PatchSwitches(ctx, p, []SwitchEdit{{ID: id, Patch: patch}}, false, now)
+	if err != nil {
+		return SwitchMetadata{}, false, err
+	}
+	return rows[0].Switch, rows[0].Changed, nil
+}
+
+// PatchSwitches holds each visible row lock through commit. Partial execution
+// skips only visibility and permission failures detected before mutation.
+func (s Store) PatchSwitches(ctx context.Context, p Principal, edits []SwitchEdit, partial bool, now time.Time) ([]SwitchPatchResult, error) {
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
-		return row, false, ErrForbidden
+		return nil, ErrForbidden
 	}
-	if id <= 0 {
-		return row, false, ErrSwitchNotFound
+	if len(edits) == 0 || len(edits) > MaxSwitchBulk {
+		return nil, ErrInvalidSwitchPatch
 	}
-	if patch.Name != nil && (!utf8.ValidString(*patch.Name) || utf8.RuneCountInString(*patch.Name) > 255) {
-		return row, false, ErrInvalidSwitchPatch
+	seen := make(map[int64]bool, len(edits))
+	if edits[0].ID <= 0 && !partial {
+		return nil, ErrSwitchNotFound
+	}
+	for _, edit := range edits {
+		name := edit.Patch.Name
+		if seen[edit.ID] || name != nil && (!utf8.ValidString(*name) || utf8.RuneCountInString(*name) > 255) {
+			return nil, ErrInvalidSwitchPatch
+		}
+		seen[edit.ID] = true
 	}
 	if s.DB == nil {
-		return row, false, ErrNoDB
+		return nil, ErrNoDB
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return row, false, err
+		return nil, err
 	}
 	defer tx.Rollback()
+	results := make([]SwitchPatchResult, len(edits))
+	succeeded := 0
+	for i, edit := range edits {
+		changed, err := patchSwitchTx(ctx, tx, p, edit.ID, edit.Patch, now)
+		if err != nil {
+			if !partial || (err != ErrSwitchNotFound && err != ErrSwitchNotManageable && err != ErrSwitchSynced) {
+				return nil, err
+			}
+			results[i].Err = err
+			continue
+		}
+		results[i].Changed = changed
+		succeeded++
+	}
+	if succeeded == 0 {
+		return results, nil
+	}
+	// Establish the repeatable-read snapshot only after locking all edited rows.
+	projection, args := switchProjection(p)
+	for i, edit := range edits {
+		if results[i].Err != nil {
+			continue
+		}
+		rows, err := readSwitchRows(ctx, tx, projection+`sw.id = ?`, append(args, edit.ID))
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) != 1 || rows[0].ID != edit.ID || rows[0].Owner <= 0 || p.Role != "admin" && rows[0].Owner != p.UserID || rows[0].Notify == nil {
+			return nil, errors.New("invalid switch patch projection")
+		}
+		results[i].Switch = rows[0]
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
 
+func patchSwitchTx(ctx context.Context, tx *sql.Tx, p Principal, id int64, patch SwitchPatch, now time.Time) (bool, error) {
+	if id <= 0 {
+		return false, ErrSwitchNotFound
+	}
 	query := `SELECT sw.owner, sw.added_by, sw.name, sw.enabled, sw.notify FROM switches AS sw WHERE sw.id = ? AND ` + switchAvailability
 	args := []any{id}
 	if p.Role != "admin" {
@@ -61,18 +127,18 @@ func (s Store) PatchSwitch(ctx context.Context, p Principal, id int64, patch Swi
 	}
 	var owner, enabled, notify int64
 	var addedBy, name string
-	err = tx.QueryRowContext(ctx, query+` FOR UPDATE`, args...).Scan(&owner, &addedBy, &name, &enabled, &notify)
+	err := tx.QueryRowContext(ctx, query+` FOR UPDATE`, args...).Scan(&owner, &addedBy, &name, &enabled, &notify)
 	if errors.Is(err, sql.ErrNoRows) {
-		return row, false, ErrSwitchNotFound
+		return false, ErrSwitchNotFound
 	}
 	if err != nil {
-		return row, false, err
+		return false, err
 	}
 	if p.Role != "admin" && owner != p.UserID {
-		return row, false, ErrSwitchNotManageable
+		return false, ErrSwitchNotManageable
 	}
 	if addedBy != "user" {
-		return row, false, ErrSwitchSynced
+		return false, ErrSwitchSynced
 	}
 
 	var set []string
@@ -92,20 +158,9 @@ func (s Store) PatchSwitch(ctx context.Context, p Principal, id int64, patch Swi
 		set = append(set, "updated_at = ?")
 		values = append(values, now.Unix(), id)
 		if _, err := tx.ExecContext(ctx, `UPDATE switches SET `+strings.Join(set, ", ")+` WHERE id = ?`, values...); err != nil {
-			return row, false, err
+			return false, err
 		}
 	}
 
-	projection, args := switchProjection(p)
-	rows, err := readSwitchRows(ctx, tx, projection+`sw.id = ?`, append(args, id))
-	if err != nil {
-		return row, false, err
-	}
-	if len(rows) != 1 {
-		return row, false, ErrSwitchNotFound
-	}
-	if err := tx.Commit(); err != nil {
-		return row, false, err
-	}
-	return rows[0], changed, nil
+	return changed, nil
 }
