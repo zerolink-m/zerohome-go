@@ -15,6 +15,71 @@ import (
 )
 
 var _ cameraDeleteRepository = store.Store{}
+var _ cameraBulkDeleteRepository = store.Store{}
+
+type stubBulkCameraDeletes struct {
+	stubCameraDeletes
+	ids      []int64
+	partial  bool
+	outcomes map[int64]error
+}
+
+func (s *stubBulkCameraDeletes) DeleteCameras(_ context.Context, p store.Principal, ids []int64, partial bool) (map[int64]error, error) {
+	s.calls++
+	s.actor, s.ids, s.partial = p, ids, partial
+	return s.outcomes, s.err
+}
+
+func TestCameraDeleteBulkWire(t *testing.T) {
+	const missing = `{"id":8,"error":{"error":"Camera not found"}}`
+	const imported = `{"id":7,"error":{"error":"Импортированную камеру можно удалить только вместе с соединением"}}`
+	for _, tc := range []struct {
+		name, path, body                 string
+		disabled, media, noAuth, partial bool
+		ids                              []int64
+		outcomes                         map[int64]error
+		err                              error
+		status                           int
+		code, data                       string
+	}{
+		{name: "default off", path: "7,8", disabled: true, status: 404, code: "217"},
+		{name: "no auth", path: "7,8", noAuth: true, status: 401, code: "177"},
+		{name: "live media", path: "7,8?partial_allowed=true", media: true, status: 423, code: "307"},
+		{name: "invalid ids", path: "7,,8", status: 422, code: "269"},
+		{name: "invalid option", path: "7?partial_allowed=maybe", status: 400, code: "066"},
+		{name: "invalid envelope", path: "7", body: `{"options":{"partial_allowed":true}}`, status: 422, code: "269"},
+		{name: "deduplicated success", path: "9,7,9", ids: []int64{9, 7}, outcomes: map[int64]error{9: nil, 7: nil}, status: 200, code: "009", data: `{"cams":[{"id":9},{"id":7}]}`},
+		{name: "atomic override", path: "7,8?partial_allowed=yes", body: `{"data":{},"options":{"partial_allowed":false}}`, ids: []int64{7, 8}, err: store.ErrCameraNotManageable, status: 403, code: "189"},
+		{name: "partial override", path: "9,8,7,6?partial_allowed=bad", body: `{"data":{},"options":{"partial_allowed":true}}`, ids: []int64{9, 8, 7, 6}, partial: true, outcomes: map[int64]error{9: nil, 8: store.ErrCameraNotFound, 7: store.ErrImportedCameraDeleteViaConnection, 6: nil}, status: 200, code: "012", data: `{"cams":{"succeeded":[{"id":9},{"id":6}],"failed":[` + missing + `,` + imported + `]}}`},
+		{name: "all rejected imported first", path: "7,8?partial_allowed=on", ids: []int64{7, 8}, partial: true, outcomes: map[int64]error{7: store.ErrImportedCameraDeleteViaConnection, 8: store.ErrCameraNotFound}, status: 400, code: "400", data: `{"cams":{"succeeded":[],"failed":[` + imported + `,` + missing + `]}}`},
+		{name: "all rejected missing first", path: "8,7?partial_allowed=true", ids: []int64{8, 7}, partial: true, outcomes: map[int64]error{7: store.ErrImportedCameraDeleteViaConnection, 8: store.ErrCameraNotFound}, status: 404, code: "215", data: `{"cams":{"succeeded":[],"failed":[` + missing + `,` + imported + `]}}`},
+		{name: "database failure", path: "7?partial_allowed=1", ids: []int64{7}, partial: true, err: errors.New("private-driver"), status: 500, code: "332"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubBulkCameraDeletes{outcomes: tc.outcomes}
+			repo.p = store.Principal{UserID: 8, Role: "user"}
+			repo.err = tc.err
+			s, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.allowQuiescentCameraDelete = !tc.disabled
+			if tc.media {
+				s.streamManager = &ingest.Manager{}
+			}
+			auth := "Bearer example"
+			if tc.noAuth {
+				auth = ""
+			}
+			w := cameraPatchRequest(s, http.MethodDelete, "/v1/cams/bulk/"+tc.path, tc.body, auth)
+			env := checkSessionItemEnvelope(t, w, tc.status, tc.code)
+			assertSessionItemJSON(t, env["data"], tc.data)
+			if strings.Contains(w.Body.String(), "private-driver") || !reflect.DeepEqual(repo.ids, tc.ids) || repo.partial != tc.partial || tc.ids == nil && repo.calls != 0 || tc.ids != nil && (repo.actor != repo.p || repo.calls != 1) {
+				t.Fatalf("unexpected scope: %#v", repo)
+			}
+		})
+	}
+}
 
 type stubCameraDeletes struct {
 	stubCameraCreates

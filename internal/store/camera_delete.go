@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -31,15 +32,96 @@ func (s Store) DeleteCamera(ctx context.Context, p Principal, id int64) error {
 	if id <= 0 || id > math.MaxInt32 {
 		return ErrCameraNotFound
 	}
+	_, err := s.DeleteCameras(ctx, p, []int64{id}, false)
+	return err
+}
+
+// DeleteCameras returns per-ID rejections only in explicit partial mode.
+// SQL errors and cascade failures abort the whole transaction in either mode.
+func (s Store) DeleteCameras(ctx context.Context, p Principal, ids []int64, partial bool) (map[int64]error, error) {
+	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
+		return nil, ErrForbidden
+	}
+	if len(ids) == 0 || len(ids) > MaxCameraCreateBulk {
+		return nil, errors.New("invalid camera delete batch size")
+	}
+	order := slices.Clone(ids)
+	slices.Sort(order)
+	if len(slices.Compact(order)) != len(ids) {
+		return nil, errors.New("duplicate camera delete ID")
+	}
 	if s.DB == nil {
-		return ErrNoDB
+		return nil, ErrNoDB
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
+	// Acquire all camera locks before settings or dependency locks.
+	results := make(map[int64]error, len(ids))
+	owners := make(map[int64]int64, len(ids))
+	for _, id := range order {
+		owner, err := lockDeleteCandidate(ctx, tx, p, id)
+		switch err {
+		case nil:
+			owners[id] = owner
+		case ErrCameraNotFound, ErrCameraNotManageable, ErrImportedCameraDeleteViaConnection, ErrCameraDeleteLocked:
+		default:
+			return nil, err
+		}
+		results[id] = err
+	}
+	if len(owners) > 0 {
+		settingsErr := checkDeleteSettings(ctx, tx)
+		if settingsErr != nil && settingsErr != ErrCameraDeleteLocked {
+			return nil, settingsErr
+		}
+		for _, id := range order {
+			if results[id] != nil {
+				continue
+			}
+			err := settingsErr
+			if err == nil {
+				err = checkDeleteDependencies(ctx, tx, id)
+			}
+			if err != nil && err != ErrCameraDeleteLocked {
+				return nil, err
+			}
+			results[id] = err
+		}
+	}
+	// Atomic rejection follows request order, not lock order.
+	if !partial {
+		for _, id := range ids {
+			if results[id] != nil {
+				return nil, results[id]
+			}
+		}
+	}
+	written := false
+	for _, id := range order {
+		if results[id] != nil {
+			continue
+		}
+		if err := deleteCameraRows(ctx, tx, id, owners[id]); err != nil {
+			return nil, err
+		}
+		written = true
+	}
+	if written {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
+
+func lockDeleteCandidate(ctx context.Context, tx *sql.Tx, p Principal, id int64) (int64, error) {
+	if id <= 0 || id > math.MaxInt32 {
+		return 0, ErrCameraNotFound
+	}
 	query := lockCameraForDelete
 	var args []any
 	if p.Role != "admin" {
@@ -49,24 +131,28 @@ func (s Store) DeleteCamera(ctx context.Context, p Principal, id int64) error {
 	var owner, enabled, notify, record, onvif, snapshot, ptz int64
 	var resourceID sql.NullInt64
 	var recordingConfigured, unsupportedProtocols bool
-	err = tx.QueryRowContext(ctx, query+` AND cam.id = ? FOR UPDATE`, append(args, id)...).
+	err := tx.QueryRowContext(ctx, query+` AND cam.id = ? FOR UPDATE`, append(args, id)...).
 		Scan(&owner, &resourceID, &enabled, &notify, &record, &onvif, &snapshot, &ptz, &recordingConfigured, &unsupportedProtocols)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrCameraNotFound
+		return 0, ErrCameraNotFound
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if p.Role != "admin" && owner != p.UserID {
-		return ErrCameraNotManageable
+		return 0, ErrCameraNotManageable
 	}
 	if resourceID.Valid {
-		return ErrImportedCameraDeleteViaConnection
+		return 0, ErrImportedCameraDeleteViaConnection
 	}
 	if enabled != 0 || notify != 0 || record != 0 || onvif != 0 || snapshot != 0 || ptz != 0 || recordingConfigured || unsupportedProtocols {
-		return ErrCameraDeleteLocked
+		return 0, ErrCameraDeleteLocked
 	}
 
+	return owner, nil
+}
+
+func checkDeleteSettings(ctx context.Context, tx *sql.Tx) error {
 	for _, key := range []string{"CLUSTER_ENABLED", "HLS_ENABLED", "INGEST_ENABLED", "WEBRTC_ENABLED"} {
 		var storedKey string
 		var raw string
@@ -82,6 +168,10 @@ func (s Store) DeleteCamera(ctx context.Context, p Principal, id int64) error {
 		}
 	}
 
+	return nil
+}
+
+func checkDeleteDependencies(ctx context.Context, tx *sql.Tx, id int64) error {
 	// Use locking reads at repeatable read, not snapshot EXISTS reads, so
 	// inserts into an empty matching range cannot slip in before the DELETE.
 	// The pinned schema cascades motion_events via FK. Never let it discard
@@ -106,6 +196,10 @@ func (s Store) DeleteCamera(ctx context.Context, p Principal, id int64) error {
 		}
 	}
 
+	return nil
+}
+
+func deleteCameraRows(ctx context.Context, tx *sql.Tx, id, owner int64) error {
 	for _, stmt := range []string{
 		`DELETE FROM invitations WHERE device_type = 'cams' AND device_id = ?`,
 		`DELETE FROM sharings WHERE device_type = 'cams' AND device_id = ?`,
@@ -129,5 +223,5 @@ func (s Store) DeleteCamera(ctx context.Context, p Principal, id int64) error {
 	if n != 1 {
 		return errors.New("camera delete did not affect exactly one row")
 	}
-	return tx.Commit()
+	return nil
 }

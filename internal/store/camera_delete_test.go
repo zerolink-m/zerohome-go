@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,51 @@ func TestDeleteCameraTransaction(t *testing.T) {
 	badWrite.err = failure
 	run("child delete error rolls back earlier writes", owner, failure, []step{lock(owner, quiet...)}, settings, guards, writes[:3], []step{badWrite, rollback})
 	run("commit error", owner, failure, []step{lock(owner, quiet...)}, settings, guards, writes, []step{{kind: "commit", err: failure}})
+
+	// Reuse the exact single-camera query and cascade expectations for ID 12.
+	second := func(seq ...step) []step {
+		out := append([]step(nil), seq...)
+		for i, q := range out {
+			out[i].args = append([]any(nil), q.args...)
+			for j, v := range q.args {
+				switch v {
+				case id:
+					out[i].args[j] = int64(12)
+				case "cam:11":
+					out[i].args[j] = "cam:12"
+				}
+			}
+		}
+		return out
+	}
+	batch := func(name string, partial bool, want map[int64]error, wantErr error, seq ...[]step) {
+		t.Run("bulk/"+name, func(t *testing.T) {
+			steps := []step{begin}
+			for _, part := range seq {
+				steps = append(steps, part...)
+			}
+			ids := []int64{12, 11}
+			got, err := testStore(t, steps...).DeleteCameras(context.Background(), owner, ids, partial)
+			if !errors.Is(err, wantErr) || !reflect.DeepEqual(got, want) || ids[0] != 12 {
+				t.Fatalf("got %v, %v, ids %v", got, err, ids)
+			}
+		})
+	}
+	both := append([]step{lock(owner, quiet...)}, second(lock(owner, quiet...))...)
+	batch("ordered locks and cascades", false, map[int64]error{11: nil, 12: nil}, nil, both, settings, guards, second(guards...), writes, second(writes...), []step{commit})
+	denied := append([]step{lock(owner)}, second(with(owner, 1, int64(9)))...)
+	batch("first request error", false, nil, ErrImportedCameraDeleteViaConnection, denied, []step{rollback})
+	batch("nothing eligible", true, map[int64]error{11: ErrCameraNotFound, 12: ErrImportedCameraDeleteViaConnection}, nil, denied, []step{rollback})
+	blocked := second(guards[:2]...)
+	blocked[1].data = [][]driver.Value{{int64(1)}}
+	batch("motion blocks atomic", false, nil, ErrCameraDeleteLocked, both, settings, guards, blocked, []step{rollback})
+	batch("motion excluded partial", true, map[int64]error{11: nil, 12: ErrCameraDeleteLocked}, nil, both, settings, guards, blocked, writes, []step{commit})
+	batch("global lock", true, map[int64]error{11: ErrCameraDeleteLocked, 12: ErrCameraDeleteLocked}, nil, both, []step{setting("CLUSTER_ENABLED", "true"), rollback})
+	batch("guest excluded partial", true, map[int64]error{11: ErrCameraNotManageable, 12: nil}, nil, []step{with(owner, 0, guest.UserID), both[1]}, settings, second(guards...), second(writes...), []step{commit})
+	batch("guard failure", true, nil, failure, both, settings, guards, second(guards[0], badGuard), []step{rollback})
+	for _, partial := range []bool{false, true} {
+		batch("late cascade failure", partial, nil, failure, both, settings, guards, second(guards...), writes, second(writes[0], writes[1], writes[2], badWrite), []step{rollback})
+	}
 }
 
 func TestDeleteCameraRejectsInvalidScopeWithoutSQL(t *testing.T) {
@@ -117,6 +163,14 @@ func TestDeleteCameraRejectsInvalidScopeWithoutSQL(t *testing.T) {
 	ctx := context.Background()
 	if err := s.DeleteCamera(ctx, Principal{UserID: 7, Role: "guest"}, 11); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("invalid actor: %v", err)
+	}
+	if _, err := s.DeleteCameras(ctx, Principal{UserID: 7, Role: "guest"}, []int64{11, 12}, true); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("invalid bulk actor: %v", err)
+	}
+	for _, ids := range [][]int64{nil, {11, 11}, make([]int64, MaxCameraCreateBulk+1)} {
+		if _, err := s.DeleteCameras(ctx, Principal{UserID: 7, Role: "user"}, ids, true); err == nil {
+			t.Fatalf("accepted invalid batch %v", ids)
+		}
 	}
 	for _, id := range []int64{0, -1, math.MaxInt32 + 1} {
 		if err := s.DeleteCamera(ctx, Principal{UserID: 7, Role: "user"}, id); !errors.Is(err, ErrCameraNotFound) {
