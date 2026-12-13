@@ -35,12 +35,27 @@ type Rotation struct {
 // basenames are returned even on error. Reaching MaxClips stops this call;
 // subsequent calls replay the hub's current GOP, not a continuation cursor.
 func RecordGeneration(ctx context.Context, root string, cameraID int64, hub *ingest.Hub, generation uint64, limits Rotation) ([]string, error) {
+	sub, err := limits.subscribe(ctx, root, cameraID, hub, generation)
+	if err != nil {
+		return nil, err
+	}
+	defer sub.Close()
+	return limits.consume(ctx, sub, func(clip []byte) (string, error) {
+		return Record(ctx, root, cameraID, clip)
+	})
+}
+
+func (limits Rotation) valid() bool {
+	countMode := limits.TargetFragments > 0 && limits.TargetDuration == 0
+	durationMode := limits.TargetDuration > 0 && limits.TargetFragments == 0
+	return (countMode || durationMode) && limits.MaxBytes > 0 && limits.MaxBytes <= MaxInputBytes && limits.MaxClips > 0 && limits.MaxClips <= 1024
+}
+
+func (limits Rotation) subscribe(ctx context.Context, root string, cameraID int64, hub *ingest.Hub, generation uint64) (*ingest.Subscription, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	countMode := limits.TargetFragments > 0 && limits.TargetDuration == 0
-	durationMode := limits.TargetDuration > 0 && limits.TargetFragments == 0
-	if hub == nil || (!countMode && !durationMode) || limits.MaxBytes <= 0 || limits.MaxBytes > MaxInputBytes || limits.MaxClips <= 0 || limits.MaxClips > 1024 {
+	if hub == nil || !limits.valid() {
 		return nil, ErrInput
 	}
 	if err := checkDestination(root, cameraID); err != nil {
@@ -50,10 +65,7 @@ func RecordGeneration(ctx context.Context, root string, cameraID int64, hub *ing
 	if !ok {
 		return nil, ingest.ErrStaleProducer
 	}
-	defer sub.Close()
-	return limits.consume(ctx, sub, func(clip []byte) (string, error) {
-		return Record(ctx, root, cameraID, clip)
-	})
+	return sub, nil
 }
 
 func (r Rotation) consume(ctx context.Context, sub *ingest.Subscription, publish func([]byte) (string, error)) ([]string, error) {

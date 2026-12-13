@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func record(ctx context.Context, root string, cameraID int64, source []byte, ffmpeg string, timeout time.Duration) (string, error) {
+func recordGuarded(ctx context.Context, root string, cameraID int64, source []byte, ffmpeg string, timeout time.Duration, guard func() error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -60,10 +60,15 @@ func record(ctx context.Context, root string, cameraID int64, source []byte, ffm
 	// The generated ID is a basename accepted by recording.ValidID. Linkat
 	// is the commit point; it fails rather than overwriting any existing entry.
 	name := fmt.Sprintf("%s-%s.mp4", time.Now().UTC().Format("20060102T150405Z"), rand.Text())
+	procPath := fmt.Sprintf("/proc/self/fd/%d", fd)
+	if guard != nil {
+		if err := guard(); err != nil {
+			return "", err
+		}
+	}
 	if err := runCtx.Err(); err != nil {
 		return "", err
 	}
-	procPath := fmt.Sprintf("/proc/self/fd/%d", fd)
 	if err := unix.Linkat(unix.AT_FDCWD, procPath, dir, name, unix.AT_SYMLINK_FOLLOW); err != nil {
 		return "", fmt.Errorf("%w: publish: %w", ErrDestination, err)
 	}

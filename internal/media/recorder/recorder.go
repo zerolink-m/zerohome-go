@@ -43,3 +43,7 @@ var (
 func Record(ctx context.Context, scratchRoot string, cameraID int64, source []byte) (string, error) {
 	return record(ctx, scratchRoot, cameraID, source, "ffmpeg", runTimeout)
 }
+
+func record(ctx context.Context, root string, cameraID int64, source []byte, ffmpeg string, timeout time.Duration) (string, error) {
+	return recordGuarded(ctx, root, cameraID, source, ffmpeg, timeout, nil)
+}
