@@ -199,6 +199,9 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 	if err := s.registerInvitationWriteCodes(); err != nil {
 		return nil, err
 	}
+	if _, err := s.api.Profile.Register("TUYA_LOCAL_NOT_ALLOWED", "385", "Local Tuya control is not allowed for this device.", http.StatusForbidden); err != nil {
+		return nil, err
+	}
 	if err := s.registerCameraPatchCodes(); err != nil {
 		return nil, err
 	}
