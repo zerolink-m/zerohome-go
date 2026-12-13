@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
 	"github.com/zerolink-m/zerohome-go/internal/media/relay"
 	"github.com/zerolink-m/zerohome-go/internal/media/webrtcpeer"
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -32,13 +33,17 @@ type LiveWebRTC struct {
 type WebRTCEncoderInput struct{ source *liveWebRTCSource }
 
 type liveWebRTCSource struct {
-	camera    int64
-	lease     context.Context
-	ended     <-chan struct{}
-	authorize func(context.Context, int64, WebRTCAccess) error
-	audio     bool
-	mu        sync.Mutex
-	viewers   map[*liveWebRTCPeer]struct{}
+	hub        *ingest.Hub
+	generation uint64
+	encoding   bool
+	stop       context.CancelFunc
+	camera     int64
+	lease      context.Context
+	ended      <-chan struct{}
+	authorize  func(context.Context, int64, WebRTCAccess) error
+	audio      bool
+	mu         sync.Mutex
+	viewers    map[*liveWebRTCPeer]struct{}
 }
 
 // NewWithLiveWebRTC opts into the existing HTTP signaling route. It opens no
@@ -62,6 +67,8 @@ func NewWithLiveWebRTC(version string, repo SessionRepository, auth AuthConfig, 
 	if err != nil {
 		return nil, nil, err
 	}
+	s.hub, s.generation = p.Hub, gen.ID
+	s.lease, s.stop = context.WithCancel(s.lease)
 	h.(*server).webRTCSource = s
 	return h, &WebRTCEncoderInput{s}, nil
 }
@@ -97,6 +104,44 @@ func (s *liveWebRTCSource) Authorize(ctx context.Context, id int64, a WebRTCAcce
 		return errLiveUnavailable
 	}
 	return auth.Err()
+}
+
+// RunVP8 binds an isolated worker's encoder (vp8encoder.Run) to this
+// capability once. Only worker startup may call it, never signaling or HTTP
+// handlers. The encoder must honor ctx and join its pumps before returning.
+// Termination fences this source and all peers, not the shared ingest lease.
+func (in *WebRTCEncoderInput) RunVP8(ctx context.Context, encode func(context.Context, *ingest.Subscription, func([]byte, time.Duration) error) error) error {
+	s := in.source
+	s.mu.Lock()
+	if encode == nil || s.encoding || !s.valid() || ctx.Err() != nil {
+		s.mu.Unlock()
+		return errLiveUnavailable
+	}
+	s.encoding = true
+	s.mu.Unlock()
+	defer s.stop()
+	sub, ok := s.hub.SubscribeGeneration(s.generation)
+	if !ok {
+		return errLiveUnavailable
+	}
+	defer sub.Close()
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.lease, cancel)
+	defer stop()
+	go func() {
+		select {
+		case <-s.ended:
+			cancel()
+		case <-run.Done():
+		}
+	}()
+	return encode(run, sub, func(data []byte, duration time.Duration) error {
+		if err := run.Err(); err != nil {
+			return err
+		}
+		return in.WriteVP8(data, duration)
+	})
 }
 
 // WriteVP8 copies one complete frame. Each viewer starts at a keyframe;
