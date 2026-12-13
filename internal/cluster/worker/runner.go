@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -45,6 +46,32 @@ type Hooks struct {
 	// It is called after Start returns, even if Start failed. The token passed
 	// to both hooks describes the acquisition, not the current expiration.
 	Stop func(context.Context, store.ClusterLease) error
+}
+
+type leaseKey struct{}
+
+type leaseState struct {
+	work   context.Context
+	latest atomic.Pointer[confirmedLease]
+}
+
+type confirmedLease struct {
+	token  store.ClusterLease
+	window leaseWindow
+}
+
+// CurrentLease returns the last confirmed grant for a Start context or its
+// descendants. A snapshot is not a new lease: keep honoring cancellation.
+// Neither a pending renewal nor a detached context extends the watchdog.
+func CurrentLease(ctx context.Context) (store.ClusterLease, bool) {
+	s, ok := ctx.Value(leaseKey{}).(*leaseState)
+	if ok {
+		g := s.latest.Load()
+		if g.window.remaining() > 0 && ctx.Err() == nil && s.work.Err() == nil {
+			return g.token, true
+		}
+	}
+	return store.ClusterLease{}, false
 }
 
 type Config struct {
@@ -146,13 +173,15 @@ func (r *Runner) RunWithRelease(ctx context.Context, key Key, hooks Hooks, relea
 	}
 
 	work, fence := context.WithCancel(ctx)
-	started := launch(nil, work, func(ctx context.Context) (struct{}, error) {
+	state := &leaseState{work: work}
+	state.latest.Store(&confirmedLease{lease, window})
+	started := launch(nil, context.WithValue(work, leaseKey{}, state), func(ctx context.Context) (struct{}, error) {
 		if window.remaining() <= 0 {
 			return struct{}{}, ErrFenced
 		}
 		return struct{}{}, hooks.Start(ctx, lease)
 	})
-	cause, pendingStart := r.maintain(work, &db, lease, window, started)
+	cause, pendingStart := r.maintain(work, &db, state, started)
 	fence()
 
 	// Use a fresh deadline even if the caller canceled. Do not invoke Stop

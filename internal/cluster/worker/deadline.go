@@ -48,7 +48,9 @@ func (w leaseWindow) remaining() time.Duration {
 // maintain owns all renewal state. The fence timer never waits for a database
 // call or a start hook. A single renewal can be in flight; a late result
 // cannot revive a fenced local worker or pile up retries.
-func (r *Runner) maintain(ctx context.Context, db *operations, lease store.ClusterLease, window leaseWindow, started <-chan result[struct{}]) (error, <-chan result[struct{}]) {
+func (r *Runner) maintain(ctx context.Context, db *operations, state *leaseState, started <-chan result[struct{}]) (error, <-chan result[struct{}]) {
+	initial := state.latest.Load()
+	lease, window := initial.token, initial.window
 	var renewed <-chan result[grant]
 	var cancelRenew context.CancelFunc
 	var renewDeadline time.Time
@@ -114,6 +116,7 @@ func (r *Runner) maintain(ctx context.Context, db *operations, lease store.Clust
 					next = r.nextRenewal(window)
 				}
 				lease.ExpiresAt = expiresAt
+				state.latest.Store(&confirmedLease{lease, window})
 				lastRenewErr = nil
 			}
 		}

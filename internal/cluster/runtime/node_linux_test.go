@@ -191,7 +191,7 @@ func TestNodeTaskSupervision(t *testing.T) {
 		node, stop := context.WithCancelCause(ctx)
 		work, fence := context.WithCancel(node)
 		started := make(chan struct{})
-		h := taskHooks(func(context.Context, store.ClusterLease) (func(context.Context) error, error) {
+		h := TaskHooks(func(context.Context, store.ClusterLease) (func(context.Context) error, error) {
 			return func(ctx context.Context) error {
 				close(started)
 				if unexpected {
