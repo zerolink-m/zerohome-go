@@ -105,6 +105,9 @@ func TestPrivateMySQL(t *testing.T) {
 		{"switch_read", testSwitchReadsMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
 		{"tuya_events", testTuyaEventsMySQL},
+		{"connection_sync", testConnectionSyncMySQL},
+		{"switch_create", testSwitchCreateMySQL},
+		{"camera_delete_bulk", testCameraDeleteBulkMySQL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
