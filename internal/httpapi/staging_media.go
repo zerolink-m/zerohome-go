@@ -21,7 +21,7 @@ const stagingMediaURL = "rtsp://10.77.0.2:8554/synthetic"
 type StagingMedia struct {
 	stream  *fixtureCameraStream
 	hls     *scratchHLSService
-	process *hls.Process
+	process *hls.Supervisor
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
@@ -48,7 +48,7 @@ func startStagingMedia(ctx context.Context, cameraID int64, source string, run i
 	gen := hub.Reset(nil)
 	svc := newScratchHLSService(ctx, 3, 5, opts)
 	// Start HLS first so it is subscribed to this generation from the start.
-	process, err := svc.Start(cameraID, hub)
+	process, err := svc.start(cameraID, hub, false) // never follow a replacement or retry a failed child
 	if err != nil {
 		cancel()
 		svc.Close()

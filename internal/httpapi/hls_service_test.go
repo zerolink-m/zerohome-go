@@ -158,12 +158,73 @@ func TestScratchHLSServicePublishesAndRestarts(t *testing.T) {
 	assertScratchHLSClean(t, scratch, hub)
 }
 
+func TestScratchHLSFollowsLatestGeneration(t *testing.T) {
+	ctx := t.Context()
+	svc, scratch := scratchHLSFixture(t, ctx)
+	hub := ingest.New(0, 0)
+	gen := hub.Reset(nil)
+	if err := hub.FeedRemote(gen, []byte("publish\n"), nil); err != nil {
+		t.Fatal(err)
+	}
+	supervisor, err := svc.Start(42, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScratchHLSReady(t, supervisor)
+	old, err := svc.Playlist(ctx, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := scratchHLSSegmentName(t, old)
+
+	// Reset must fence reads synchronously, even before the feeder or child exits.
+	hub.Reset(errors.New("synthetic loss"))
+	if _, err := svc.Playlist(ctx, 42); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stale playlist: %v", err)
+	}
+	assertScratchHLSSegmentMissing(t, svc, 42, name)
+	if _, err := svc.Start(42, hub); !errors.Is(err, hls.ErrActive) {
+		t.Fatalf("lost supervisor ownership: %v", err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := supervisor.WaitReady(wait); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("readiness during loss: %v", err)
+	}
+	assertScratchHLSClean(t, scratch, hub)
+
+	// Skip an empty generation. A fresh subscription must replay the new init.
+	gen = hub.Reset(nil)
+	if err := hub.FeedRemote(gen, []byte("publish\n"), nil); err != nil {
+		t.Fatal(err)
+	}
+	waitScratchHLSReady(t, supervisor)
+	body, err := svc.Playlist(ctx, 42)
+	if err != nil || !strings.Contains(body, "#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-DISCONTINUITY\n") || strings.Contains(body, name) {
+		t.Fatalf("replacement playlist: %q, %v", body, err)
+	}
+	assertScratchHLSSegmentMissing(t, svc, 42, name)
+	segment, err := svc.OpenSegment(ctx, 42, scratchHLSSegmentName(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	segment.File.Close()
+	if hub.Viewers() != 1 {
+		t.Fatalf("unexpected subscriptions: %d", hub.Viewers())
+	}
+	hub.Reset(nil)
+	if err := svc.Stop(42); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop during loss: %v", err)
+	}
+	assertScratchHLSClean(t, scratch, hub)
+}
+
 func TestScratchHLSServiceParentCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	svc, scratch := scratchHLSFixture(t, ctx)
 	hubs := []*ingest.Hub{ingest.New(0, 0), ingest.New(0, 0)}
-	var processes []*hls.Process
+	var processes []*hls.Supervisor
 	for i, hub := range hubs {
 		if err := hub.FeedRemote(hub.Reset(nil), []byte("publish\n"), nil); err != nil {
 			t.Fatal(err)
@@ -234,6 +295,18 @@ func TestScratchHLSServiceFailedStartAndChildExit(t *testing.T) {
 	if _, err := svc.Playlist(t.Context(), 42); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("playlist after child exit: %v", err)
 	}
+	// Each failed child consumes one sequence: first start plus three retries.
+	if err := hub.FeedRemote(hub.Reset(nil), []byte("publish\n"), nil); err != nil {
+		t.Fatal(err)
+	}
+	process, err = svc.Start(42, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitScratchHLSReady(t, process)
+	if body, err := svc.Playlist(ctx, 42); err != nil || !strings.Contains(body, "#EXT-X-MEDIA-SEQUENCE:4\n") {
+		t.Fatalf("unexpected retry count: %q, %v", body, err)
+	}
 }
 
 func scratchHLSFixture(t *testing.T, parent context.Context) (*scratchHLSService, string) {
@@ -251,7 +324,7 @@ func scratchHLSFixture(t *testing.T, parent context.Context) (*scratchHLSService
 	return svc, scratch
 }
 
-func waitScratchHLSReady(t *testing.T, process *hls.Process) {
+func waitScratchHLSReady(t *testing.T, process *hls.Supervisor) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

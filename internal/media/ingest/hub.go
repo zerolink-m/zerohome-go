@@ -27,6 +27,7 @@ const (
 type Hub struct {
 	mu                        sync.Mutex
 	generation                uint64
+	initialized, ended        chan struct{}
 	producer                  uint8
 	splitter                  fmp4.Splitter
 	init                      []byte
@@ -43,7 +44,22 @@ func New(gopLimit, subscriberLimit int) *Hub {
 	if subscriberLimit <= 0 {
 		subscriberLimit = defaultBufferBytes
 	}
-	return &Hub{gopLimit: gopLimit, subscriberLimit: subscriberLimit, subs: make(map[*Subscription]struct{})}
+	return &Hub{gopLimit: gopLimit, subscriberLimit: subscriberLimit, subs: make(map[*Subscription]struct{}),
+		initialized: make(chan struct{}), ended: make(chan struct{})}
+}
+
+// Generation is a snapshot, not a subscription. Ended closes synchronously on
+// reset, even if a subscriber still has queued data or is blocked on output.
+// Initialized closes on first init; always recheck the ID when subscribing.
+type Generation struct {
+	ID                 uint64
+	Initialized, Ended <-chan struct{}
+}
+
+func (h *Hub) Generation() Generation {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return Generation{ID: h.generation, Initialized: h.initialized, Ended: h.ended}
 }
 
 // Reset ends subscriptions and obtains the generation ID for the new source.
@@ -56,6 +72,8 @@ func (h *Hub) Reset(reason error) uint64 {
 }
 
 func (h *Hub) reset(reason error) {
+	close(h.ended)
+	h.initialized, h.ended = make(chan struct{}), make(chan struct{})
 	h.generation++
 	h.producer = 0
 	h.splitter = fmp4.Splitter{}
@@ -107,6 +125,7 @@ func (h *Hub) feed(generation uint64, data []byte) (bool, error) {
 			h.reset(ErrMissingInit)
 			return false, ErrMissingInit
 		}
+		close(h.initialized)
 		h.init = init
 		for sub := range h.subs {
 			h.push(sub, init)
@@ -135,6 +154,9 @@ func (h *Hub) FeedRemote(generation uint64, init, fragment []byte) error {
 		return fmp4.ErrFragmentTooLarge
 	}
 	if len(init) != 0 && !bytes.Equal(init, h.init) {
+		if h.init == nil {
+			close(h.initialized)
+		}
 		h.init = bytes.Clone(init)
 		h.gop, h.gopBytes = nil, 0
 		for sub := range h.subs {
@@ -232,6 +254,13 @@ func (h *Hub) finish(s *Subscription, err error, discard bool) {
 	s.closed = err
 	delete(h.subs, s)
 	close(s.ready)
+}
+
+// Err reports the terminal reason without draining queued fragments.
+func (s *Subscription) Err() error {
+	s.hub.mu.Lock()
+	defer s.hub.mu.Unlock()
+	return s.closed
 }
 
 func (s *Subscription) Close() {

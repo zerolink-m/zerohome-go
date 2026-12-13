@@ -97,6 +97,31 @@ func TestProcessCancellationWhileChildDoesNotRead(t *testing.T) {
 	assertProcessClean(t, p, timeline, hub)
 }
 
+func TestProcessResetInterruptsBlockedFeeder(t *testing.T) {
+	p, timeline, hub := startProcessTestChild(t, "ignore-term", 15*time.Second)
+	waitProcessCondition(t, p, func() bool {
+		_, err := os.Stat(filepath.Join(p.dir, "child-ready"))
+		return err == nil
+	})
+	if err := hub.FeedRemote(0, make([]byte, 1<<20), nil); err != nil {
+		t.Fatal(err)
+	}
+	// The child never reads; queued input must not delay reset until the
+	// ten-second write deadline. Preserve the source's terminal reason.
+	time.Sleep(50 * time.Millisecond)
+	loss := errors.New("synthetic loss")
+	hub.Reset(loss)
+	select {
+	case <-p.Done():
+		if err := p.Wait(); !errors.Is(err, ErrProcessInput) || !errors.Is(err, loss) {
+			t.Fatalf("reset: %v", err)
+		}
+	case <-time.After(processGrace + 3*time.Second):
+		t.Fatal("reset did not interrupt blocked input")
+	}
+	assertProcessClean(t, p, timeline, hub)
+}
+
 func startProcessTestChild(t *testing.T, mode string, timeout time.Duration) (*Process, *Timeline, *ingest.Hub) {
 	t.Helper()
 	t.Setenv("ZEROHOME_TEST_HLS_CHILD", mode)
