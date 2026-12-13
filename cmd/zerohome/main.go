@@ -22,22 +22,46 @@ const supportedRevision = "49100_device_activity"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
 func configure(version, dsn string) (http.Handler, func(), error) {
-	h, db, err := configureService(context.Background(), version, dsn, nil, nil)
+	h, _, closeService, err := configureService(context.Background(), version, dsn, nil, nil)
+	return h, closeService, err
+}
+
+func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, func(), error) {
+	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return h, func() {
+	root := os.Getenv(motionRootEnv)
+	if root != "" {
+		if staging != nil || pipe != nil {
+			return nil, nil, nil, errors.New("CLI media staging disallows configuration " + motionRootEnv)
+		}
+		if dsn == "" {
+			return nil, nil, nil, errors.New("motion photo delivery requires ZEROHOME_MYSQL_DSN")
+		}
+		local, err := openMotionRoot(root)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		media.MotionPhotoStore, media.MotionPhotoLegacyStore = local, local
+	}
+	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media)
+	closeService := func() {
+		if media.MotionPhotoLegacyStore != nil {
+			_ = media.MotionPhotoLegacyStore.Close()
+		}
 		if db != nil {
 			_ = db.Close()
 		}
-	}, nil
+	}
+	if err != nil {
+		closeService()
+		return nil, nil, nil, err
+	}
+	return h, db, closeService, nil
 }
 
-func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, error) {
-	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
-	if err != nil {
-		return nil, nil, err
-	}
+func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig) (http.Handler, *sql.DB, error) {
 	media.AllowQuiescentCameraDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE") == "1"
 	media.AllowQuiescentUserDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE") == "1"
 	media.AllowQuiescentSwitchDelete = os.Getenv(switchDeleteEnv) == "1"
@@ -239,13 +263,11 @@ func run() error {
 			return errors.New("CLI media staging did not become ready")
 		}
 	}
-	handler, db, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
+	handler, db, closeService, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
 	if err != nil {
 		return err
 	}
-	if db != nil {
-		defer db.Close()
-	}
+	defer closeService()
 	if host == "" {
 		host = "127.0.0.1"
 	}

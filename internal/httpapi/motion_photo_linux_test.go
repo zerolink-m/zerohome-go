@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 )
 
 type stubMotionPhoto struct {
+	accountRepository
 	stubMotionReads
 	ref store.MotionPhotoReference
 	err error
@@ -37,11 +39,12 @@ func TestMotionPhotoRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.motionPhotoStore, err = motionstore.Open(t.TempDir(), 32)
+	local, err := motionstore.Open(t.TempDir(), 32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.motionPhotoStore.Close()
+	defer local.Close()
+	s.motionPhotoStore = local
 	get := func(path string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.Header.Set("Authorization", "Bearer example")
@@ -159,17 +162,18 @@ func TestMotionPhotoRoute(t *testing.T) {
 			if filename == "" {
 				filename = "fixture.jpg"
 			}
-			repo := &stubMotionPhoto{stubMotionReads: stubMotionReads{stubSessions: stubSessions{p: p}},
+			repo := &stubMotionPhoto{accountRepository: &stubAccounts{}, stubMotionReads: stubMotionReads{stubSessions: stubSessions{p: p}},
 				ref: store.MotionPhotoReference{CameraID: camID, Filename: filename, Key: tc.key}, err: tc.repoErr}
-			s, err := newServer("", time.Now, repo)
-			if err != nil {
-				t.Fatal(err)
-			}
+			media := MediaConfig{}
 			if !tc.noLocal {
-				s.motionPhotoStore = local
+				media.MotionPhotoStore = local
 			}
 			if !tc.noLegacy {
-				s.motionPhotoLegacyStore = local
+				media.MotionPhotoLegacyStore = local
+			}
+			s, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, media)
+			if err != nil {
+				t.Fatal(err)
 			}
 			target := tc.path
 			if target == "" {
@@ -216,4 +220,54 @@ func TestMotionPhotoRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+type motionPhotoTransport func(*http.Request) (*http.Response, error)
+
+func (f motionPhotoTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestMotionPhotoScopedS3(t *testing.T) {
+	const data = "\xff\xd8fixture"
+	requests := 0
+	transport := motionPhotoTransport(func(r *http.Request) (*http.Response, error) {
+		requests++
+		if r.Method != "GET" || r.URL.String() != "https://storage.invalid/photos/motion/3/object.jpg" || r.Header.Get("Authorization") == "" {
+			t.Fatal("unexpected storage request")
+		}
+		return &http.Response{StatusCode: 200, ContentLength: int64(len(data)), Body: io.NopCloser(strings.NewReader(data))}, nil
+	})
+	remote, err := motionstore.OpenS3("https://storage.invalid", "photos", "fixture", "secret", "", 32, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &stubMotionPhoto{
+		accountRepository: &stubAccounts{},
+		stubMotionReads:   stubMotionReads{stubSessions: stubSessions{p: store.Principal{UserID: 2}}},
+		ref:               store.MotionPhotoReference{CameraID: 3, Filename: "safe.jpg", Key: "motion/3/object.jpg"},
+	}
+	handler, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, MediaConfig{MotionPhotoStore: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(status, calls int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/v1/motion_events/10/photo?provider=local&root=/tmp&key=motion/4/other.jpg&filename=other.jpg", nil)
+		r.Header.Set("Authorization", "Bearer example")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != status || requests != calls {
+			t.Fatalf("status %d requests %d", w.Code, requests)
+		}
+		if status == 200 && (w.Body.String() != data || w.Header().Get("Content-Disposition") != `attachment; filename="safe.jpg"`) {
+			t.Fatal("unexpected object response")
+		}
+	}
+	repo.err = store.ErrForbidden
+	get(403, 0)
+	repo.err = nil
+	get(200, 1)
+	repo.ref.Key = "motion/4/object.jpg"
+	get(404, 1)
+	repo.ref.Key = ""
+	get(404, 1)
 }

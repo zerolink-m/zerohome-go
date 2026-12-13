@@ -41,7 +41,7 @@ func validateStagingCLIConfig(host, port, dsn, cameraID, scratch string) (*stagi
 			return nil, errors.New("CLI media staging disallows opt-in " + key)
 		}
 	}
-	for _, key := range []string{recordingRootEnv, "ZEROHOME_LEGACY_SESSION_SECRET", "ZEROHOME_LEGACY_SESSION_ALGORITHM"} {
+	for _, key := range []string{recordingRootEnv, motionRootEnv, "ZEROHOME_LEGACY_SESSION_SECRET", "ZEROHOME_LEGACY_SESSION_ALGORITHM"} {
 		if os.Getenv(key) != "" {
 			return nil, errors.New("CLI media staging disallows configuration " + key)
 		}

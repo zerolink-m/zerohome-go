@@ -109,7 +109,7 @@ func (s *server) readMotionPhoto(r *http.Request, repo motionPhotoRepository, ra
 		photo, err = s.motionPhotoLegacyStore.GetLegacy(ref.CameraID, ref.Filename)
 	}
 	if err != nil && !errors.Is(err, motionstore.ErrInvalidKey) && !errors.Is(err, motionstore.ErrTooLarge) {
-		return motionstore.LegacyPhoto{}, "", s.sessionFailure("read local motion photo")
+		return motionstore.LegacyPhoto{}, "", s.sessionFailure("read motion photo")
 	}
 	// Check the JPEG start-of-image marker without decoding untrusted pixels.
 	// The pinned API returns original bytes, including marker-only fixtures.

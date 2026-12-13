@@ -21,7 +21,7 @@ import (
 func TestStagingCLIStaticGuards(t *testing.T) {
 	const scratch = "/tmp/private-cli-test"
 	const dsn = "staging_cli_media:dummy-test-password@unix(" + scratch + "/mysql.sock)/staging_cli_media"
-	for _, key := range []string{recordingRootEnv, switchDeleteEnv, "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", "ZEROHOME_TRUST_PROXY_REAL_IP", "ZEROHOME_ENABLE_ICE_CONFIG", "ZEROHOME_LEGACY_SESSION_SECRET", "ZEROHOME_LEGACY_SESSION_ALGORITHM"} {
+	for _, key := range []string{recordingRootEnv, motionRootEnv, switchDeleteEnv, "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", "ZEROHOME_TRUST_PROXY_REAL_IP", "ZEROHOME_ENABLE_ICE_CONFIG", "ZEROHOME_LEGACY_SESSION_SECRET", "ZEROHOME_LEGACY_SESSION_ALGORITHM"} {
 		t.Setenv(key, "")
 	}
 	const host, port, id = "127.0.0.1", "0", "42"
@@ -54,7 +54,7 @@ func TestStagingCLIStaticGuards(t *testing.T) {
 			}
 		})
 	}
-	for _, key := range []string{recordingRootEnv, switchDeleteEnv, "ZEROHOME_ENABLE_ICE_CONFIG", "ZEROHOME_LEGACY_SESSION_SECRET"} {
+	for _, key := range []string{recordingRootEnv, motionRootEnv, switchDeleteEnv, "ZEROHOME_ENABLE_ICE_CONFIG", "ZEROHOME_LEGACY_SESSION_SECRET"} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, "1")
 			if cfg, err := validateStagingCLIConfig(host, port, dsn, id, scratch); cfg != nil || err == nil {
