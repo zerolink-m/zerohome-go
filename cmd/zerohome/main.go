@@ -31,25 +31,13 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	root := os.Getenv(motionRootEnv)
-	if root != "" {
-		if staging != nil || pipe != nil {
-			return nil, nil, nil, errors.New("CLI media staging disallows configuration " + motionRootEnv)
-		}
-		if dsn == "" {
-			return nil, nil, nil, errors.New("motion photo delivery requires ZEROHOME_MYSQL_DSN")
-		}
-		local, err := openMotionRoot(root)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		media.MotionPhotoStore, media.MotionPhotoLegacyStore = local, local
+	closeMotion, err := configureMotion(&media, dsn, staging != nil || pipe != nil)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media)
 	closeService := func() {
-		if media.MotionPhotoLegacyStore != nil {
-			_ = media.MotionPhotoLegacyStore.Close()
-		}
+		closeMotion()
 		if db != nil {
 			_ = db.Close()
 		}
@@ -226,6 +214,11 @@ func main() {
 
 func run() error {
 	env := os.Environ()
+	if stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1" {
+		if motionS3Configured(env) {
+			return errors.New("staging disallows motion S3 configuration")
+		}
+	}
 	if stagingClusterRequested(env) {
 		return runStagingCluster(env)
 	}
