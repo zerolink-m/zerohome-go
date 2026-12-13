@@ -73,7 +73,7 @@ func TestInvalidRecordsAreNotReplacedOrEchoed(t *testing.T) {
 func TestPathAndFileSafety(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "node-id")
-	if validPath("node-id") {
+	if ValidPath("node-id") {
 		t.Fatal("relative path unexpectedly accepted")
 	}
 	for _, bad := range []string{"", root + "/store/../node-id", path + "/", root + "//node-id", path + "\x00"} {
@@ -267,5 +267,28 @@ func assertEntries(t *testing.T, path string, count int) {
 	entries, err := os.ReadDir(path)
 	if err != nil || len(entries) != count {
 		t.Fatalf("expected %d directory entries, got %d: %v", count, len(entries), err)
+	}
+}
+
+func TestMarkRegistered(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id")
+	id, err := Provision(path, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkRegistered(path, Identity{NodeID: "other", Pending: true}); !errors.Is(err, ErrRecord) {
+		t.Fatal(err)
+	}
+	if err := MarkRegistered(path, id); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Read(path); err != nil || got.Pending || got.NodeID != id.NodeID {
+		t.Fatalf("registered: %+v %v", got, err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("stat: %v %v", st, err)
+	}
+	if err := MarkRegistered(path, id); !errors.Is(err, ErrRecord) {
+		t.Fatal("stale marker accepted")
 	}
 }

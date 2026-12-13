@@ -367,3 +367,28 @@ func TestNoStartWithoutTimelyAcquisition(t *testing.T) {
 		})
 	}
 }
+
+type wrongTokenRepo struct{ testRepo }
+
+func (r wrongTokenRepo) RenewClusterLease(_ context.Context, l store.ClusterLease, ttl int64, _ *bool) (*store.ClusterLease, error) {
+	l.Generation++
+	l.ExpiresAt = time.Now().Unix() + ttl
+	return &l, nil
+}
+
+func TestMismatchedRenewalAndRefusedRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var releases atomic.Int32
+		repo := testRepo{release: func(context.Context, store.ClusterLease, *int64) (bool, error) { releases.Add(1); return false, nil }}
+		hooks := Hooks{Start: func(context.Context, store.ClusterLease) error { return nil }, Stop: func(context.Context, store.ClusterLease) error { return nil }}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		if err := testRunner(t, wrongTokenRepo{repo}).Run(ctx, testKey, hooks); !errors.Is(err, ErrLeaseLost) || releases.Load() != 0 {
+			t.Fatalf("renewal: %v, releases %d", err, releases.Load())
+		}
+		hooks.Start = func(context.Context, store.ClusterLease) error { return errors.New("start failed") }
+		if err := testRunner(t, repo).Run(ctx, testKey, hooks); !errors.Is(err, ErrLeaseLost) || releases.Load() != 1 {
+			t.Fatalf("release: %v, releases %d", err, releases.Load())
+		}
+	})
+}

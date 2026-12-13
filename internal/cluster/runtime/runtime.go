@@ -55,8 +55,11 @@ type Runtime struct {
 	handoffs *handoffRepo
 	cfg      Config
 	snapshot SnapshotFunc
-	hooks    map[string]worker.Hooks
+	hooks    map[string]func() worker.Hooks
 	running  atomic.Bool
+	// A supervised node cannot wait for the next snapshot to notice a fatal
+	// job error. The serial report (including cleanup errors) still runs at join.
+	fail context.CancelCauseFunc
 }
 
 // New binds hooks by function; the lease passed to the hooks identifies the
@@ -64,13 +67,19 @@ type Runtime struct {
 // For MySQL pass a store.ClusterLeaseDBClock, not the pinned caller-timed API.
 // A desired function with no hooks is reported and skipped. New starts no work.
 func New(repo worker.Repository, cfg Config, snapshot SnapshotFunc, hooks map[string]worker.Hooks) (*Runtime, error) {
-	if snapshot == nil || cfg.Interval <= 0 || cfg.SnapshotTimeout <= 0 {
-		return nil, errors.New("invalid cluster runtime configuration")
-	}
+	builders := make(map[string]func() worker.Hooks, len(hooks))
 	for function, h := range hooks {
 		if function == "" || h.Start == nil || h.Stop == nil {
 			return nil, fmt.Errorf("invalid cluster runtime hooks for %q", function)
 		}
+		builders[function] = func() worker.Hooks { return h }
+	}
+	return newWithHooks(repo, cfg, snapshot, builders)
+}
+
+func newWithHooks(repo worker.Repository, cfg Config, snapshot SnapshotFunc, hooks map[string]func() worker.Hooks) (*Runtime, error) {
+	if snapshot == nil || cfg.Interval <= 0 || cfg.SnapshotTimeout <= 0 {
+		return nil, errors.New("invalid cluster runtime configuration")
 	}
 	var handoffs *handoffRepo
 	if heartbeat := cfg.HandoffHeartbeatInterval; heartbeat != 0 {
@@ -85,7 +94,7 @@ func New(repo worker.Repository, cfg Config, snapshot SnapshotFunc, hooks map[st
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{runner: runner, handoffs: handoffs, cfg: cfg, snapshot: snapshot, hooks: maps.Clone(hooks)}, nil
+	return &Runtime{runner: runner, handoffs: handoffs, cfg: cfg, snapshot: snapshot, hooks: hooks}, nil
 }
 
 type job struct {
@@ -188,7 +197,7 @@ func (r *Runtime) reconcile(ctx context.Context, jobs map[worker.Key]*job) {
 	// Select orders functions by scheduler policy and IDs numerically. That
 	// is the dispatch order, not a guarantee of hook/repository call order.
 	for _, sel := range selections {
-		hooks, ok := r.hooks[sel.Function]
+		build, ok := r.hooks[sel.Function]
 		if !ok && len(sel.Missing) > 0 {
 			r.report(fmt.Errorf("cluster runtime has no hooks for %q", sel.Function))
 			continue
@@ -205,6 +214,7 @@ func (r *Runtime) reconcile(ctx context.Context, jobs map[worker.Key]*job) {
 				return
 			}
 			key := worker.Key{Function: sel.Function, ResourceID: id}
+			hooks := build()
 			jobCtx, stop := context.WithCancel(ctx)
 			j := &job{cancel: stop, done: make(chan struct{})}
 			jobs[key] = j
@@ -214,6 +224,9 @@ func (r *Runtime) reconcile(ctx context.Context, jobs map[worker.Key]*job) {
 					j.err = r.runCamera(jobCtx, key, hooks, j)
 				} else {
 					j.err = r.runner.Run(jobCtx, key, hooks)
+				}
+				if r.fail != nil && jobFailed(j.err) && !canceledBy(ctx, j.err) {
+					r.fail(j.err)
 				}
 			}()
 		}
@@ -229,9 +242,13 @@ func orderedKeys(jobs map[worker.Key]*job) []worker.Key {
 	})
 }
 
-func (r *Runtime) reportJob(key worker.Key, err error) {
+func jobFailed(err error) bool {
 	// Do not suppress a cleanup error joined with a cancellation.
-	if err != nil && err != context.Canceled && err != worker.ErrUnavailable {
+	return err != nil && err != context.Canceled && err != worker.ErrUnavailable
+}
+
+func (r *Runtime) reportJob(key worker.Key, err error) {
+	if jobFailed(err) {
 		r.report(fmt.Errorf("cluster worker %s/%d: %w", key.Function, key.ResourceID, err))
 	}
 }

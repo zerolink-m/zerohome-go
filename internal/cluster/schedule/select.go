@@ -13,6 +13,9 @@ const GlobalResourceID int64 = 0
 
 var functions = [...]string{"ingest", "motion", "healthcheck", "switch_sync", "connection_sync", "tuya_events"}
 
+// Supported reports whether Select schedules this function.
+func Supported(function string) bool { return slices.Contains(functions[:], function) }
+
 // Selection is the known desired work and the subset not locally held, both
 // ordered by resource ID. No selection is emitted for a disabled function or
 // a camera selector that failed, rather than treating failure as empty work.

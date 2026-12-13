@@ -8,3 +8,5 @@ var errUnsupported = errors.New("secure node identity storage is only supported 
 
 func read(string) (Identity, error)              { return Identity{}, errUnsupported }
 func provision(string, string) (Identity, error) { return Identity{}, errUnsupported }
+
+func markRegistered(string, Identity) error { return errUnsupported }
