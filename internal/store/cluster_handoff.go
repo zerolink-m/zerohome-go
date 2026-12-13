@@ -181,6 +181,27 @@ func readCameraHandoffPeers(ctx context.Context, tx *sql.Tx, function string) (m
 // This is a point-in-time fence, not authority to start work on the receiver
 // or a fresh validation of the receiver's placement policy.
 func (s ClusterLeaseDBClock) ValidateCameraHandoff(ctx context.Context, handoff CameraHandoff) (bool, error) {
+	return s.checkCameraHandoff(ctx, handoff, 0, false)
+}
+
+// CheckCameraDrain additionally requires a fresh, enabled receiver with room.
+func (s ClusterLeaseDBClock) CheckCameraDrain(ctx context.Context, handoff CameraHandoff, heartbeat int64) (bool, error) {
+	if heartbeat <= 0 || heartbeat > math.MaxInt64/2 {
+		return false, ErrInvalidCameraHandoff
+	}
+	return s.checkCameraHandoff(ctx, handoff, heartbeat, false)
+}
+
+// ReleaseCameraHandoff repeats the drain fence under the same lock as release.
+// Call only after local stop confirmation. Never fall back to ordinary release.
+func (s ClusterLeaseDBClock) ReleaseCameraHandoff(ctx context.Context, handoff CameraHandoff, heartbeat int64) (bool, error) {
+	if heartbeat <= 0 || heartbeat > math.MaxInt64/2 {
+		return false, ErrInvalidCameraHandoff
+	}
+	return s.checkCameraHandoff(ctx, handoff, heartbeat, true)
+}
+
+func (s ClusterLeaseDBClock) checkCameraHandoff(ctx context.Context, handoff CameraHandoff, heartbeat int64, release bool) (bool, error) {
 	source := handoff.Source
 	if !cameraHandoffFunction(source.Function) || source.ResourceID <= 0 || !validClusterLeaseToken(source) ||
 		!validClusterLeaseString(handoff.ReceiverNodeID, 64) || source.OwnerNodeID == handoff.ReceiverNodeID || handoff.ExpiresAt <= 0 {
@@ -191,7 +212,88 @@ func (s ClusterLeaseDBClock) ValidateCameraHandoff(ctx context.Context, handoff 
 			!row.transferExpiresAt.Valid || row.transferExpiresAt.Int64 != handoff.ExpiresAt {
 			return false, nil
 		}
-		now, err := readClusterLeaseDBTime(ctx, tx)
-		return err == nil && row.expiresAt > now && handoff.ExpiresAt > now, err
+		now, ready, err := cameraReceiverTime(ctx, tx, source.Function, handoff.ReceiverNodeID, heartbeat)
+		if err != nil || !ready || row.expiresAt <= now || handoff.ExpiresAt <= now {
+			return false, err
+		}
+		if release {
+			_, err = tx.ExecContext(ctx, clearClusterLease+`, updated_at = ? WHERE id = ?`, now, row.id)
+		}
+		return true, err
 	})
+}
+
+// OutgoingCameraHandoffs returns hints only. The runtime must match the local
+// worker token and CheckCameraDrain before acting on a candidate.
+func (s ClusterLeaseDBClock) OutgoingCameraHandoffs(ctx context.Context, function, donor string) ([]CameraHandoff, error) {
+	if !cameraHandoffFunction(function) || !validClusterLeaseString(donor, 64) {
+		return nil, ErrInvalidCameraHandoff
+	}
+	if s.Store.DB == nil {
+		return nil, ErrNoDB
+	}
+	rows, err := s.Store.DB.QueryContext(ctx, "SELECT `function`, resource_id, owner_node_id, holder, generation, expires_at, transfer_node_id, transfer_expires_at FROM assignments WHERE `function` = ? AND owner_node_id = ?"+
+		` AND holder IS NOT NULL AND transfer_node_id IS NOT NULL AND transfer_expires_at > UNIX_TIMESTAMP() AND expires_at > UNIX_TIMESTAMP() ORDER BY resource_id`, function, donor)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []CameraHandoff
+	for rows.Next() {
+		var h CameraHandoff
+		l := &h.Source
+		if err := rows.Scan(&l.Function, &l.ResourceID, &l.OwnerNodeID, &l.Holder, &l.Generation, &l.ExpiresAt, &h.ReceiverNodeID, &h.ExpiresAt); err != nil {
+			return nil, err
+		}
+		if l.Function == function && l.OwnerNodeID == donor {
+			result = append(result, h)
+		}
+	}
+	return result, rows.Err()
+}
+
+// TryAcquireCameraLease keeps ordinary lease arbitration, but checks the
+// receiver again when consuming a reservation, even after donor release.
+func (s ClusterLeaseDBClock) TryAcquireCameraLease(ctx context.Context, function string, id int64, node, holder string, ttl, heartbeat int64) (*ClusterLease, error) {
+	if !cameraHandoffFunction(function) || id <= 0 || heartbeat <= 0 || heartbeat > math.MaxInt64/2 {
+		return nil, ErrInvalidCameraHandoff
+	}
+	return s.Store.tryAcquireClusterLease(ctx, function, id, node, holder, ttl, readClusterLeaseDBTime, heartbeat)
+}
+
+// Sample the assignment and receiver fences at one DB time, after lock waits.
+// A zero heartbeat is only used for the original token-only validation.
+func cameraReceiverTime(ctx context.Context, tx *sql.Tx, function, receiver string, heartbeat int64) (int64, bool, error) {
+	if heartbeat == 0 {
+		now, err := readClusterLeaseDBTime(ctx, tx)
+		return now, err == nil, err
+	}
+	var node string
+	var started, seen int64
+	var raw []byte
+	var capNode, capability sql.NullString
+	var capacity sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT n.node_id, n.started_at, n.heartbeat_at, n.capabilities, c.node_id, c.capability, c.capacity
+		FROM nodes AS n LEFT JOIN node_capabilities AS c ON c.node_id = n.node_id AND c.capability = ?
+		WHERE n.node_id = ? FOR UPDATE`, function, receiver).Scan(&node, &started, &seen, &raw, &capNode, &capability, &capacity)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	caps, err := clusterCapabilities(raw)
+	if err != nil || node != receiver || !caps[function] || seen <= started ||
+		(capNode.Valid && (capNode.String != receiver || capability.String != function)) {
+		return 0, false, err
+	}
+	if capacity.Valid {
+		var used int64
+		err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM assignments WHERE `function` = ? AND owner_node_id = ? AND expires_at > UNIX_TIMESTAMP()", function, receiver).Scan(&used)
+		if err != nil || used >= capacity.Int64 {
+			return 0, false, err
+		}
+	}
+	now, err := readClusterLeaseDBTime(ctx, tx)
+	return now, err == nil && seen >= now-2*heartbeat && started <= now-heartbeat, err
 }

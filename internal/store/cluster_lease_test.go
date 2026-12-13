@@ -392,19 +392,47 @@ func testCameraHandoffMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	validate(*handoff, false)
 	validate(*next, true)
+	outgoing, err := s.OutgoingCameraHandoffs(ctx, "ingest", "donor")
+	if err != nil || len(outgoing) != 1 || outgoing[0] != *next {
+		t.Fatalf("outgoing reservations: %+v, %v", outgoing, err)
+	}
+	if ok, err := s.CheckCameraDrain(ctx, *next, 15); !ok || err != nil {
+		t.Fatalf("expected eligible drain: %t, %v", ok, err)
+	}
+	if ok, err := s.ReleaseCameraHandoff(ctx, *handoff, 15); ok || err != nil {
+		t.Fatalf("released replaced reservation: %t, %v", ok, err)
+	}
+	stale := func() {
+		exec(`UPDATE nodes SET heartbeat_at = UNIX_TIMESTAMP()-31 WHERE node_id = ?`, next.ReceiverNodeID)
+	}
+	fresh := func() {
+		exec(`UPDATE nodes SET heartbeat_at = UNIX_TIMESTAMP() WHERE node_id = ?`, next.ReceiverNodeID)
+	}
+	stale()
+	if ok, err := s.CheckCameraDrain(ctx, *next, 15); ok || err != nil {
+		t.Fatalf("stale receiver accepted: %t, %v", ok, err)
+	}
+	if ok, err := s.ReleaseCameraHandoff(ctx, *next, 15); ok || err != nil {
+		t.Fatalf("released to stale receiver: %t, %v", ok, err)
+	}
+	validate(*next, true)
+	fresh()
 	acquire := func(receiver string, want bool) *ClusterLease {
 		t.Helper()
-		got, err := s.TryAcquireClusterLease(ctx, "ingest", wanted[2], receiver, "new-process", 60)
+		got, err := s.TryAcquireCameraLease(ctx, "ingest", wanted[2], receiver, "new-process", 60, 15)
 		if (got != nil) != want || err != nil {
 			t.Fatalf("acquire for %s: %+v, %v; want acquired=%t", receiver, got, err, want)
 		}
 		return got
 	}
 	acquire(next.ReceiverNodeID, false)
-	ok, err := s.ReleaseClusterLease(ctx, next.Source)
+	ok, err := s.ReleaseCameraHandoff(ctx, *next, 15)
 	checkClusterLeaseMutation(t, true, clusterLeaseRenewResult(ok, err))
 	validate(*next, false)
 	acquire("other-node", false)
+	stale()
+	acquire(next.ReceiverNodeID, false)
+	fresh()
 	if got := acquire(next.ReceiverNodeID, true); got.Generation != next.Source.Generation+1 {
 		t.Fatalf("receiver took over without advancing generation: %+v", got)
 	}
