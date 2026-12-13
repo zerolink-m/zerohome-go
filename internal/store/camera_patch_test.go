@@ -54,6 +54,62 @@ func TestPatchCameraTransaction(t *testing.T) {
 	failedRead := read(owner, name, now.Unix())
 	failedRead.err = failure
 	begin, commit, rollback := step{kind: "begin"}, step{kind: "commit"}, step{kind: "rollback"}
+	t.Run("bulk", func(t *testing.T) {
+		second := int64(12)
+		lockSecond := func(resource any) step {
+			q := lock(owner, resource, "old", false)
+			q.args[len(q.args)-1] = second
+			return q
+		}
+		invisible := lockSecond(nil)
+		invisible.data = nil
+		invited := lockSecond(nil)
+		invited.data[0][0] = int64(9)
+		badRead := read(owner, name, now.Unix())
+		badRead.args[len(badRead.args)-2] = second // returns the first ID instead
+		first := []step{begin, lock(owner, nil, "old", false), recording(owner, int64(1)), update, read(owner, name, now.Unix())}
+		for _, tc := range []struct {
+			name             string
+			partial          bool
+			rest             []step
+			wantErr, itemErr error
+		}{
+			{"atomic missing", false, []step{invisible, rollback}, ErrCameraNotFound, nil},
+			{"atomic invitee", false, []step{invited, rollback}, ErrCameraNotManageable, nil},
+			{"atomic imported", false, []step{lockSecond(int64(3)), rollback}, ErrImportedCameraReadOnly, nil},
+			{"atomic recording", false, []step{lockSecond(nil), recording(owner, nil), rollback}, ErrCameraRecordingNotAllowed, nil},
+			{"partial missing", true, []step{invisible, commit}, nil, ErrCameraNotFound},
+			{"partial invitee", true, []step{invited, commit}, nil, ErrCameraNotManageable},
+			{"partial imported", true, []step{lockSecond(int64(3)), commit}, nil, ErrImportedCameraReadOnly},
+			{"partial recording", true, []step{lockSecond(nil), recording(owner, nil), commit}, nil, ErrCameraRecordingNotAllowed},
+			{"partial commit fails", true, []step{invisible, {kind: "commit", err: failure}}, failure, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				items := []CameraPatchItem{{id, allOff}, {second, CameraPatch{DisableRecording: true}}}
+				rows, err := testStore(t, append(first, tc.rest...)...).PatchCameras(context.Background(), owner, items, tc.partial, now)
+				if !errors.Is(err, tc.wantErr) || err != nil && rows != nil {
+					t.Fatalf("unexpected batch result: %v, %d rows", err, len(rows))
+				}
+				if err == nil && (len(rows) != 2 || rows[0].ID != id || rows[0].Camera.ID != id || !rows[0].Changed || rows[0].Err != nil || rows[1].ID != second || rows[1].Camera.CameraOwnerMetadata != nil || !errors.Is(rows[1].Err, tc.itemErr)) {
+					t.Fatal("wrong partial results")
+				}
+			})
+		}
+		items := []CameraPatchItem{{id, allOff}, {second, CameraPatch{}}}
+		for _, fail := range []bool{false, true} {
+			projection := read(owner, "old", 100)
+			projection.args[len(projection.args)-2] = second
+			projection.data[0][0] = second
+			end := commit
+			if fail {
+				projection, end = badRead, rollback
+			}
+			rows, err := testStore(t, append(first, lockSecond(nil), projection, end)...).PatchCameras(context.Background(), owner, items, fail, now)
+			if fail && (err == nil || rows != nil) || !fail && (err != nil || len(rows) != 2 || rows[1].Camera.ID != second || rows[1].Changed) {
+				t.Fatalf("unexpected projection outcome: %v", err)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		label   string
 		p       Principal
@@ -96,6 +152,11 @@ func TestPatchCameraRejectsInvalidInputBeforeSQL(t *testing.T) {
 	s := testStore(t)
 	p := Principal{UserID: 7, Role: "user"}
 	now := time.Unix(200, 0)
+	for _, batch := range [][]CameraPatchItem{nil, {{ID: 1}, {ID: 1}}, make([]CameraPatchItem, MaxCameraCreateBulk+1)} {
+		if rows, err := s.PatchCameras(context.Background(), p, batch, true, now); rows != nil || !errors.Is(err, ErrInvalidCameraPatch) {
+			t.Fatalf("invalid batch: %v", err)
+		}
+	}
 	for _, name := range []string{strings.Repeat("é", 256), "\xff"} {
 		if _, _, err := s.PatchCamera(context.Background(), p, 11, CameraPatch{Name: &name}, now); !errors.Is(err, ErrInvalidCameraPatch) {
 			t.Fatalf("invalid name: %v", err)

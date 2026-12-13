@@ -35,24 +35,81 @@ const cameraPatchGrant = ` AND (cam.owner = ? OR (cam.enabled = 1 AND EXISTS (
 // PatchCamera locks the camera through authorization, update and projection.
 // This is a database-only operation: no notification, media, or worker hooks run.
 func (s Store) PatchCamera(ctx context.Context, p Principal, id int64, patch CameraPatch, now time.Time) (CameraMetadata, bool, error) {
-	var row CameraMetadata
+	results, err := s.PatchCameras(ctx, p, []CameraPatchItem{{ID: id, Patch: patch}}, false, now)
+	if err != nil {
+		return CameraMetadata{}, false, err
+	}
+	return results[0].Camera, results[0].Changed, nil
+}
+
+type CameraPatchItem struct {
+	ID    int64
+	Patch CameraPatch
+}
+
+type CameraPatchResult struct {
+	ID      int64
+	Camera  CameraMetadata
+	Changed bool
+	Err     error
+}
+
+// PatchCameras keeps all writes in one transaction. Only expected rejections
+// before an UPDATE may be skipped; a SQL or projection failure aborts the batch.
+func (s Store) PatchCameras(ctx context.Context, p Principal, items []CameraPatchItem, partial bool, now time.Time) ([]CameraPatchResult, error) {
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
-		return row, false, ErrForbidden
+		return nil, ErrForbidden
 	}
-	if id <= 0 {
-		return row, false, ErrCameraNotFound
+	if len(items) == 0 || len(items) > MaxCameraCreateBulk {
+		return nil, ErrInvalidCameraPatch
 	}
-	if patch.Name != nil && (!utf8.ValidString(*patch.Name) || utf8.RuneCountInString(*patch.Name) > 255) {
-		return row, false, ErrInvalidCameraPatch
+	seen := make(map[int64]bool, len(items))
+	for _, item := range items {
+		if seen[item.ID] {
+			return nil, ErrInvalidCameraPatch
+		}
+		seen[item.ID] = true
+		if !partial && len(items) == 1 && item.ID <= 0 {
+			return nil, ErrCameraNotFound
+		}
+		if name := item.Patch.Name; name != nil && (!utf8.ValidString(*name) || utf8.RuneCountInString(*name) > 255) {
+			return nil, ErrInvalidCameraPatch
+		}
 	}
 	if s.DB == nil {
-		return row, false, ErrNoDB
+		return nil, ErrNoDB
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return row, false, err
+		return nil, err
 	}
 	defer tx.Rollback()
+	results := make([]CameraPatchResult, 0, len(items))
+	for _, item := range items {
+		row, changed, err := patchCameraTx(ctx, tx, p, item.ID, item.Patch, now)
+		if err != nil {
+			switch err {
+			case ErrCameraNotFound, ErrCameraNotManageable, ErrImportedCameraReadOnly, ErrCameraRecordingNotAllowed:
+				if !partial {
+					return nil, err
+				}
+			default:
+				return nil, err
+			}
+		}
+		results = append(results, CameraPatchResult{ID: item.ID, Camera: row, Changed: changed, Err: err})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func patchCameraTx(ctx context.Context, tx *sql.Tx, p Principal, id int64, patch CameraPatch, now time.Time) (CameraMetadata, bool, error) {
+	var row CameraMetadata
+	if id <= 0 {
+		return row, false, ErrCameraNotFound
+	}
 
 	query := `SELECT cam.owner, cam.connection_resource_id, cam.name, cam.enabled, cam.notify, cam.record,
  cam.onvif_enabled, cam.onvif_snapshot_enabled, cam.onvif_ptz_enabled, cam.updated_at` + cameraAvailable
@@ -64,7 +121,7 @@ func (s Store) PatchCamera(ctx context.Context, p Principal, id int64, patch Cam
 	var owner, enabled, notify, record, onvif, snapshot, ptz, updatedAt int64
 	var resourceID sql.NullInt64
 	var name string
-	err = tx.QueryRowContext(ctx, query+` AND cam.id = ? FOR UPDATE`, append(args, id)...).
+	err := tx.QueryRowContext(ctx, query+` AND cam.id = ? FOR UPDATE`, append(args, id)...).
 		Scan(&owner, &resourceID, &name, &enabled, &notify, &record, &onvif, &snapshot, &ptz, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, false, ErrCameraNotFound
@@ -142,11 +199,8 @@ func (s Store) PatchCamera(ctx context.Context, p Principal, id int64, patch Cam
 	if err != nil {
 		return row, false, err
 	}
-	if patched.ID != id || patched.Owner != owner || patched.CameraOwnerMetadata == nil {
+	if owner <= 0 || patched.ID != id || patched.Owner != owner || patched.CameraOwnerMetadata == nil {
 		return row, false, errors.New("invalid patched camera projection")
-	}
-	if err := tx.Commit(); err != nil {
-		return row, false, err
 	}
 	return patched, changed, nil
 }
