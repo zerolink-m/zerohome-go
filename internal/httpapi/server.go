@@ -86,6 +86,7 @@ type server struct {
 	cameraStreamLimit          pointLimiter
 	streamManager              *ingest.Manager
 	fixtureCameraStream        *fixtureCameraStream
+	cameraSnapshot             *cameraSnapshotService
 	clientSupportedStreams     bool
 	fixturePTZ                 *ptzFixture
 	fixtureTuya                *tuyaFixture
@@ -317,7 +318,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.serveClientConfig(w, r) || s.serveAuth(w, r) ||
 			s.serveSessionItems(w, r) || s.serveSessions(w, r) ||
 			s.serveRuntimePatch(w, r) || s.serveRuntimeRead(w, r) || s.serveNodePatch(w, r) || s.serveNodeRead(w, r) ||
-			s.serveMotionPhoto(w, r) || s.serveMotionRead(w, r) || s.serveRecordingSnapshot(w, r) || s.serveRecordingFile(w, r) || s.serveRecordingRead(w, r) || s.serveCameraStream(w, r) || s.serveUfanetHLSFixture(w, r, s.fixtureUfanetHLS) || s.serveLocalHLS(w, r) || s.serveWebRTCWS(w, r, s.webRTCSource) ||
+			s.serveMotionPhoto(w, r) || s.serveMotionRead(w, r) || s.serveRecordingSnapshot(w, r) || s.serveRecordingFile(w, r) || s.serveRecordingRead(w, r) || s.serveCameraSnapshot(w, r) || s.serveCameraStream(w, r) || s.serveUfanetHLSFixture(w, r, s.fixtureUfanetHLS) || s.serveLocalHLS(w, r) || s.serveWebRTCWS(w, r, s.webRTCSource) ||
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
 			s.allowQuiescentCameraDelete && s.serveCameraDelete(w, r) || s.serveCameraRead(w, r) ||
 			s.allowQuiescentSwitchDelete && s.serveSwitchDelete(w, r) || s.serveSwitchWrite(w, r) || s.serveSwitchRead(w, r) ||
