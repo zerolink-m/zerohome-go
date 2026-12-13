@@ -30,7 +30,7 @@ func (p *Peer) Play(ctx context.Context, video <-chan EncodedFrame, audio <-chan
 	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
-	return play(ctx, p, p.closed, p.failed, p.audio != nil, video, audio)
+	return play(ctx, p, p.closed, p.failed, p.audio != nil, p.options.Replay, video, audio)
 }
 
 type frameWriter interface {
@@ -93,7 +93,7 @@ func (q *backlog) pop() EncodedFrame {
 
 var silentOpus = []byte{0xf8, 0xff, 0xfe}
 
-func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, enableAudio bool, video <-chan EncodedFrame, audio <-chan []byte) error {
+func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, enableAudio, replay bool, video <-chan EncodedFrame, audio <-chan []byte) error {
 	var v, a backlog
 	var origin time.Time
 	var nextVideo, nextAudio time.Duration
@@ -121,10 +121,15 @@ func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, en
 			f := v.pop()
 			// RTP already advanced by the previous frame's nominal duration.
 			// Include any additional wall time, e.g. after a source stall.
-			if err := w.writeVideo(f.Data, f.Duration, elapsed-nextVideo); err != nil {
+			gap := elapsed - nextVideo
+			if replay {
+				// Recorded timestamps are authoritative, even under timer jitter.
+				gap = 0
+			}
+			if err := w.writeVideo(f.Data, f.Duration, gap); err != nil {
 				return err
 			}
-			nextVideo = elapsed + f.Duration
+			nextVideo += gap + f.Duration
 			continue
 		}
 		if enableAudio && !origin.IsZero() && elapsed >= nextAudio {
@@ -166,6 +171,17 @@ func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, en
 			timer.Reset(due - elapsed)
 			wake = timer.C
 		}
+		// Reading an entire recording eagerly would trigger the live drop policy.
+		// Keep one pending frame per track and let each producer block independently.
+		videoIn, audioIn := video, audio
+		if replay {
+			if len(v.frames) > 0 {
+				videoIn = nil
+			}
+			if len(a.frames) > 0 {
+				audioIn = nil
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -174,7 +190,7 @@ func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, en
 		case <-failed:
 			return ErrNotConnected
 		case <-wake:
-		case f, ok := <-video:
+		case f, ok := <-videoIn:
 			if !ok {
 				video = nil
 				continue
@@ -183,7 +199,7 @@ func play(ctx context.Context, w frameWriter, closed, failed <-chan struct{}, en
 				return ErrInvalidFrame
 			}
 			v.push(f, time.Now(), true)
-		case data, ok := <-audio:
+		case data, ok := <-audioIn:
 			if !ok {
 				audio = nil
 				continue

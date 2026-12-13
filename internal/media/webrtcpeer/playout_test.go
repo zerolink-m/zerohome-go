@@ -40,7 +40,7 @@ func TestPlaySharedOriginSilenceAndRecovery(t *testing.T) {
 		video := make(chan EncodedFrame)
 		audio := make(chan []byte)
 		done := make(chan error, 1)
-		go func() { done <- play(t.Context(), &c, nil, nil, true, video, audio) }()
+		go func() { done <- play(t.Context(), &c, nil, nil, true, false, video, audio) }()
 		audio <- []byte{1}
 		time.Sleep(time.Second)
 		if len(c.audio) != 0 {
@@ -81,7 +81,7 @@ func TestPlayResyncAfterStall(t *testing.T) {
 			video <- EncodedFrame{[]byte{0}, 40 * time.Millisecond}
 		}
 		close(video)
-		if err := play(t.Context(), &c, nil, nil, true, video, nil); err != nil {
+		if err := play(t.Context(), &c, nil, nil, true, false, video, nil); err != nil {
 			t.Fatal(err)
 		}
 		if len(c.video) != 2 || c.video[1] != c.stall || len(c.audio) != 3 || c.audio[1] != c.stall || c.audio[2] != c.stall+AudioFrameDuration {
@@ -94,12 +94,12 @@ func TestPlayShutdownBeforeVideo(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	video := make(chan EncodedFrame)
-	if err := play(ctx, &capture{}, nil, nil, true, video, nil); !errors.Is(err, context.Canceled) {
+	if err := play(ctx, &capture{}, nil, nil, true, false, video, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
 	close(closed)
-	if err := play(t.Context(), &capture{}, closed, nil, true, video, nil); !errors.Is(err, ErrClosed) {
+	if err := play(t.Context(), &capture{}, closed, nil, true, false, video, nil); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 }
@@ -131,4 +131,32 @@ func TestBacklogDropsWholePacketsAndRecoversAtKeyframe(t *testing.T) {
 	if len(v.frames) != 1 || v.needKey {
 		t.Fatal("did not resume at keyframe")
 	}
+}
+
+func TestReplayBackpressuresBeyondLiveBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c capture
+		video := make(chan EncodedFrame, 40)
+		audio := make(chan []byte, 200)
+		for i := range cap(video) {
+			video <- EncodedFrame{[]byte{byte(i % 2)}, 100 * time.Millisecond}
+		}
+		for i := range cap(audio) {
+			audio <- []byte{byte(i)}
+		}
+		close(video)
+		close(audio)
+		start := time.Now()
+		if err := play(t.Context(), &c, nil, nil, true, true, video, audio); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) != 4*time.Second || len(c.video) != cap(video) || len(c.packets) != cap(audio) {
+			t.Fatalf("elapsed %v, video %d, audio %d", time.Since(start), len(c.video), len(c.packets))
+		}
+		for i, packet := range c.packets {
+			if !bytes.Equal(packet, []byte{byte(i)}) {
+				t.Fatalf("audio %d: %x", i, packet)
+			}
+		}
+	})
 }

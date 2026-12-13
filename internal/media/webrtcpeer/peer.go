@@ -45,13 +45,16 @@ var (
 	ErrInvalidAudioFrame = errors.New("invalid WebRTC audio frame")
 )
 
-// Options controls the outgoing offer. By default the SDP advertises the
+// Options controls the outgoing offer and playout. By default the SDP advertises the
 // loopback candidate. HidePrivateAddresses strips that candidate, so do not
 // enable it when the remote harness needs the offer's candidates to connect.
 type Options struct {
 	HidePrivateAddresses bool
 	// EnableAudio offers mono Opus after VP8. The answer must accept both tracks.
 	EnableAudio bool
+	// Replay backpressures finite encoded sources and preserves their video
+	// RTP intervals. The default live mode drops backlog to bound latency.
+	Replay bool
 	// OnFirstVideoFrame runs once after a successful video sample write, not
 	// on negotiation or audio. It runs on the writer's goroutine; return promptly.
 	OnFirstVideoFrame func()

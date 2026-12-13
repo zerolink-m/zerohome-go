@@ -92,12 +92,12 @@ func TestWebRTCFixtureValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(data)
-	if source.frames[0].data[0] != 1 {
+	if source.frames[0].Data[0] != 1 {
 		t.Fatal("source did not take ownership of fixture data")
 	}
 	// 24000/1001 fps yields 3753 and 3754 successive ticks, not two 3753s.
 	a, b, c := source.frames[0], source.frames[1], source.frames[2]
-	if a.offset != 0 || a.duration != webRTCFixtureTickDuration(3753) || b.duration != webRTCFixtureTickDuration(3754) || c.offset != webRTCFixtureTickDuration(7507) {
+	if a.Duration != webRTCFixtureTickDuration(3753) || b.Duration != webRTCFixtureTickDuration(3754) || c.Duration != b.Duration {
 		t.Fatalf("unexpected timeline: %+v", source.frames)
 	}
 }
@@ -164,15 +164,34 @@ func TestWebRTCFixtureAuthorizationAndLifetime(t *testing.T) {
 // signaling or writing any media from the test harness itself.
 type observedWebRTCFixtureSource struct {
 	*webRTCFixtureSource
-	opened chan *webRTCFixturePeer
+	opened      chan *webRTCFixturePeer
+	firstFrames int
 }
 
-func (s observedWebRTCFixtureSource) Open(ctx context.Context, id int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
-	p, err := s.webRTCFixtureSource.Open(ctx, id, onFirstVideoFrame)
+func (s *observedWebRTCFixtureSource) Open(ctx context.Context, id int64, onFirstVideoFrame func()) (WebRTCPeer, error) {
+	p, err := s.webRTCFixtureSource.Open(ctx, id, func() {
+		s.firstFrames++
+		if onFirstVideoFrame != nil {
+			onFirstVideoFrame()
+		}
+	})
 	if err == nil {
 		s.opened <- p.(*webRTCFixturePeer)
 	}
 	return p, err
+}
+
+func webRTCFixtureTone(t *testing.T) []byte {
+	t.Helper()
+	// One raw 20 ms mono, 48 kHz Opus packet from a synthetic 1 kHz sine,
+	// repeated at 50 packets/sec. Generated offline using FFmpeg lavfi sine
+	// and libopus (-application lowdelay -frame_duration 20 -b:a 24k -vbr off).
+	// No encoder, microphone, or other media input is used at test runtime.
+	tone, err := hex.DecodeString("f8a91478b0450b643d27e0bb907a0c22b41ad5ab6aabc773b875a88b2cf8ecf26f4a2bce3a5e09fdd5e9fdfd9d418b6e959882b36a5df9112ae2edf1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tone
 }
 
 func TestWebRTCFixtureLoopback(t *testing.T) {
@@ -190,25 +209,32 @@ func TestWebRTCFixtureLoopback(t *testing.T) {
 		name       string
 		timestamps []uint64
 		disconnect bool
+		audio      bool
 	}{
-		{"play to EOF", []uint64{5, 23, 59}, false},
-		{"disconnect during playback", []uint64{5, 10_005}, true},
+		{"play to EOF", []uint64{5, 23, 59}, false, false},
+		{"audio to EOF", []uint64{5, 23, 59}, false, true},
+		{"disconnect during playback", []uint64{5, 10_005, 10_006, 10_007, 10_008, 10_009}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			fixture := makeWebRTCFixtureIVF(1000, 1, tc.timestamps, key, delta, delta)
+			var packets [][]byte
+			if tc.audio {
+				packets = make([][]byte, 30)
+				packets[0] = webRTCFixtureTone(t) // Remaining slots exercise silence fallback.
+			}
 			source, err := newWebRTCFixtureSource(webRTCFixtureTestCamera, fixture, func(_ context.Context, _ int64, access WebRTCAccess) error {
 				if access.Principal != webRTCTestPrincipal || access.Share != (ShareToken{}) {
 					return errors.New("fixture policy denied")
 				}
 				return nil
-			}, 15*time.Second)
+			}, 15*time.Second, packets...)
 			if err != nil {
 				t.Fatal(err)
 			}
-			observed := observedWebRTCFixtureSource{source, make(chan *webRTCFixturePeer, 2)}
+			observed := &observedWebRTCFixtureSource{webRTCFixtureSource: source, opened: make(chan *webRTCFixturePeer, 2)}
 			srv := &server{now: time.Now, sessions: iceSessionRepo{checkSession: func(_ context.Context, raw, _ string, _ time.Time) (store.Principal, error) {
 				switch raw {
 				case webRTCTestToken:
@@ -251,7 +277,28 @@ func TestWebRTCFixtureLoopback(t *testing.T) {
 			}
 			// The offer is written after Open, so this receive cannot block.
 			peer := <-observed.opened
-			track := answerWebRTCFixture(t, ctx, conn, offer.SDP)
+			if strings.Contains(offer.SDP, "m=audio ") != tc.audio {
+				t.Fatal("unexpected audio negotiation")
+			}
+			tracks := answerWebRTCFixture(t, ctx, conn, offer.SDP, tc.audio)
+			if tc.audio {
+				audio := tracks[webrtc.RTPCodecTypeAudio]
+				_ = audio.SetReadDeadline(deadline)
+				var first uint32
+				for i, want := range [][]byte{packets[0], {0xf8, 0xff, 0xfe}} {
+					pkt, _, err := audio.ReadRTP()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if i == 0 {
+						first = pkt.Timestamp
+					}
+					if pkt.Timestamp-first != uint32(i*960) || !bytes.Equal(pkt.Payload, want) {
+						t.Fatalf("unexpected Opus packet %v", pkt)
+					}
+				}
+			}
+			track := tracks[webrtc.RTPCodecTypeVideo]
 			_ = track.SetReadDeadline(deadline)
 			var ts uint32
 			for i, want := range [][]byte{key, delta, delta} {
@@ -276,11 +323,14 @@ func TestWebRTCFixtureLoopback(t *testing.T) {
 				}
 			}
 			waitWebRTCFixtureDone(t, ctx, peer)
+			if observed.firstFrames != 1 {
+				t.Fatalf("first frame calls: %d", observed.firstFrames)
+			}
 		})
 	}
 }
 
-func answerWebRTCFixture(t *testing.T, ctx context.Context, conn *websocket.Conn, offer string) *webrtc.TrackRemote {
+func answerWebRTCFixture(t *testing.T, ctx context.Context, conn *websocket.Conn, offer string, audio bool) map[webrtc.RTPCodecType]*webrtc.TrackRemote {
 	t.Helper()
 	var settings webrtc.SettingEngine
 	loopback := func(ip net.IP) bool { return ip.To4() != nil && ip.IsLoopback() }
@@ -295,12 +345,21 @@ func answerWebRTCFixture(t *testing.T, ctx context.Context, conn *websocket.Conn
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		t.Fatal(err)
 	}
+	count := 1
+	if audio {
+		count++
+		if err := media.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "stereo=0;sprop-stereo=0"}, PayloadType: 111,
+		}, webrtc.RTPCodecTypeAudio); err != nil {
+			t.Fatal(err)
+		}
+	}
 	receiver, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(&media)).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = receiver.GracefulClose() })
-	tracks := make(chan *webrtc.TrackRemote, 1)
+	tracks := make(chan *webrtc.TrackRemote, count)
 	receiver.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { tracks <- track })
 	if err := receiver.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
 		t.Fatal(err)
@@ -319,13 +378,16 @@ func answerWebRTCFixture(t *testing.T, ctx context.Context, conn *websocket.Conn
 		t.Fatal(ctx.Err())
 	}
 	writeWebRTCTestSignal(t, conn, webrtcsignal.Message{Type: webrtcsignal.Answer, SDP: receiver.LocalDescription().SDP})
-	select {
-	case track := <-tracks:
-		return track
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-		return nil
+	remote := make(map[webrtc.RTPCodecType]*webrtc.TrackRemote)
+	for len(remote) < count {
+		select {
+		case track := <-tracks:
+			remote[track.Kind()] = track
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
+	return remote
 }
 
 func waitWebRTCFixtureDone(t *testing.T, ctx context.Context, peer *webRTCFixturePeer) {
