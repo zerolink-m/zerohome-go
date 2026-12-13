@@ -216,6 +216,10 @@ func main() {
 
 func run() error {
 	env := os.Environ()
+	workerID, err := mediaWorkerCamera(env)
+	if err != nil {
+		return err
+	}
 	if stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1" {
 		if motionS3Configured(env) {
 			return errors.New("staging disallows motion S3 configuration")
@@ -234,16 +238,22 @@ func run() error {
 	var ctx context.Context
 	var pipe stagingCLIRuntime
 	var pipeDone <-chan struct{}
-	if staging != nil {
+	errCLIPipeStopped := errStagingCLIPipeStopped
+	if workerID != 0 {
+		errCLIPipeStopped = errors.New("media worker pipe stopped unexpectedly")
+		pipe, err = startMediaWorker(workerID)
+	} else if staging != nil {
 		// Audit readiness output and adopt the media input before Go initializes
 		// its network poller and before any DB or HTTP activity.
 		if err := auditStagingCLIReadiness(); err != nil {
 			return err
 		}
 		pipe, err = startStagingCLI(staging)
-		if err != nil {
-			return err
-		}
+	}
+	if err != nil {
+		return err
+	}
+	if pipe != nil {
 		defer pipe.Close()
 		pipeDone = pipe.Done()
 		var stop, cancel context.CancelFunc
@@ -251,11 +261,13 @@ func run() error {
 		defer stop()
 		startupCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		if err := checkStagingCLIScratch(staging); err != nil {
-			return err
+		if staging != nil {
+			if err := checkStagingCLIScratch(staging); err != nil {
+				return err
+			}
 		}
 		if err := pipe.WaitReady(startupCtx); err != nil {
-			return errors.New("CLI media staging did not become ready")
+			return errors.New("CLI media did not become ready")
 		}
 	}
 	handler, db, closeService, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
@@ -274,14 +286,14 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	network := "tcp"
-	if staging != nil {
+	if pipe != nil {
 		select {
 		case <-pipeDone:
-			return errStagingCLIPipeStopped
+			return errCLIPipeStopped
 		default:
 		}
 		if startupCtx.Err() != nil {
-			return errors.New("CLI media staging startup was interrupted or timed out")
+			return errors.New("CLI media startup was interrupted or timed out")
 		}
 		network = "tcp4"
 	}
@@ -300,7 +312,7 @@ func run() error {
 		// separate from both diagnostic logs and the worker's media pipe.
 		select {
 		case <-pipeDone:
-			return errStagingCLIPipeStopped
+			return errCLIPipeStopped
 		default:
 		}
 		if err := reportStagingCLIReady(ln.Addr().String()); err != nil {
@@ -322,7 +334,7 @@ func run() error {
 		}
 		return nil
 	case <-pipeDone:
-		mediaErr = errStagingCLIPipeStopped
+		mediaErr = errCLIPipeStopped
 	case <-ctx.Done():
 	}
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -332,7 +344,7 @@ func run() error {
 		// read end so a blocked producer is released as well.
 		pipe.Close()
 		if pipe.Err() != nil {
-			mediaErr = errStagingCLIPipeStopped
+			mediaErr = errCLIPipeStopped
 		}
 	}
 	if err := srv.Shutdown(shutdownCtx); err != nil {

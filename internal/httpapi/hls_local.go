@@ -81,15 +81,22 @@ func (s *server) serveLocalHLS(w http.ResponseWriter, r *http.Request) bool {
 		s.writeError(w, r, s.api.Profile.ByNumber("219"), "Segment not found")
 		return true
 	}
+	fixture := s.fixtureCameraStream
+	if fixture != nil && fixture.verifySource != nil && principal.UserID <= 0 {
+		s.writeLocalHLSError(w, r, playlist, store.ErrCameraNotFound)
+		return true
+	}
 	if principal.UserID > 0 {
 		repo, ok := s.sessions.(cameraStreamRepository)
 		if !ok {
 			s.writeLocalHLSError(w, r, false, store.ErrNoDB)
 			return true
 		}
-		// Check current visibility and local-camera eligibility. The returned
-		// RTSP configuration is deliberately not used or passed to the service.
-		if _, err := repo.ReadCameraStreamSource(r.Context(), principal, id); err != nil {
+		fields, err := repo.ReadCameraStreamSource(r.Context(), principal, id)
+		if err == nil && fixture != nil && fixture.verifySource != nil && !fixture.verifySource(fields) {
+			err = store.ErrCameraNotFound
+		}
+		if err != nil {
 			s.writeLocalHLSError(w, r, playlist, err)
 			return true
 		}
