@@ -237,6 +237,43 @@ func TestSwitchReadItem(t *testing.T) {
 	}
 }
 
+func TestSwitchReadStoredStateOnly(t *testing.T) {
+	protocol := "tuya_local"
+	repo := &stubSwitchItem{}
+	repo.p = store.Principal{UserID: 7, Role: "user"}
+	repo.rows = []store.SwitchMetadata{{ID: 42, Owner: 7, Enabled: 1, ControlProtocol: &protocol, State: 1, StateUpdatedAt: 123}}
+	s, err := newServer("test", func() time.Time { return localHLSTestNow }, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/v1/switches/42"
+	request := func(method, suffix, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path+suffix, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+localHLSTestSession)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	w := request(http.MethodGet, "", "")
+	checkSessionItemEnvelope(t, w, 200, "000")
+	if !strings.Contains(w.Body.String(), `"state":1,"state_updated_at":123`) {
+		t.Fatalf("expected stored observation: %s", w.Body)
+	}
+	for _, tc := range []struct{ method, suffix, body string }{
+		{http.MethodGet, "/state", ""},
+		{http.MethodPost, "/state", ""},
+		{http.MethodPost, "/state", `{"data":{"state":{"state":0}}}`},
+		{http.MethodPost, "/state", `{"data":{"state":{"state":1}}}`},
+		{http.MethodPost, "/open", ""},
+	} {
+		checkSessionItemEnvelope(t, request(tc.method, tc.suffix, tc.body), 404, "217")
+	}
+	if repo.bulkCalls != 1 || repo.shared != 0 {
+		t.Fatal("an action was dispatched as a read")
+	}
+}
+
 func TestSwitchReadItemBudget(t *testing.T) {
 	s, err := newServer("test", func() time.Time { return localHLSTestNow }, &stubSwitchItem{})
 	if err != nil {
