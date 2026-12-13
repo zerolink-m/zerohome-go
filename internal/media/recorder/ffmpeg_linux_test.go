@@ -84,6 +84,38 @@ func TestFFmpegRecording(t *testing.T) {
 			if !slices.Equal(clip, media) {
 				t.Fatal("ingest did not deliver the complete fixture")
 			}
+			// Run the same fixture through the live subscription path. Each
+			// GOP must become an independently decodable, distinct MP4.
+			gen := hub.Reset(nil)
+			feed := make(chan error, 1)
+			go func() {
+				for hub.Viewers() == 0 {
+					select {
+					case <-ctx.Done():
+						feed <- ctx.Err()
+						return
+					case <-time.After(time.Millisecond):
+					}
+				}
+				err := hub.Feed(gen, media)
+				hub.Reset(err)
+				feed <- err
+			}()
+			ids, err := RecordGeneration(ctx, root, 42, hub, gen, Rotation{TargetFragments: 1, MaxBytes: MaxInputBytes, MaxClips: 3})
+			if err != nil || len(ids) != 2 || ids[0] == ids[1] {
+				t.Fatalf("rotation = %v, %v", ids, err)
+			}
+			if err := <-feed; err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range ids {
+				path := filepath.Join(dir, id)
+				frames := run(t, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", path)
+				if string(frames) != "10\n" {
+					t.Fatalf("%s: frames = %q", id, frames)
+				}
+				run(t, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream", "-protocol_whitelist", "file", "-f", "mov", "-i", path, "-f", "null", "-")
+			}
 			id, err := Record(ctx, root, 42, clip)
 			if err != nil {
 				t.Fatal(err)
@@ -132,7 +164,7 @@ func TestFFmpegRecording(t *testing.T) {
 		t.Fatalf("Record malformed media = %q, %v", id, err)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("destination entries = %v, %v; want two completed recordings", entries, err)
+	if err != nil || len(entries) != 6 {
+		t.Fatalf("destination entries = %v, %v; want six completed recordings", entries, err)
 	}
 }

@@ -1,4 +1,4 @@
-// Package recorder remuxes a finite, synthetic fMP4 clip to one local MP4.
+// Package recorder remuxes finite fMP4 clips from bytes or one ingest generation.
 // It does not open a media source or manage a camera/ingest lifecycle.
 package recorder
 
