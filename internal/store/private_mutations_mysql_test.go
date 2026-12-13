@@ -1,0 +1,214 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func privateMutationSchema(t *testing.T, db *sql.DB) Principal {
+	t.Helper()
+	ddl, err := os.ReadFile("testdata/private_mutations.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stmt := range strings.SplitSeq(string(ddl), ";") {
+		if strings.TrimSpace(stmt) != "" {
+			mysqlExec(t, db, stmt)
+		}
+	}
+	mysqlExec(t, db, `INSERT INTO users (id,name,surname,email,password,role,updated_at,added_at) VALUES
+		(7,'A','B','owner@example.test','','user',1,1),(8,'C','D','guest@example.test','','user',1,1),
+		(9,'E','F','admin@example.test','','admin',1,1)`)
+	return Principal{UserID: 7, Role: "user"}
+}
+
+func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	owner := privateMutationSchema(t, db)
+	t.Setenv(connectionKeyEnv, strings.Repeat("ab", 32))
+	input, err := NewDisabledConnection("tuya_cloud", "Home", map[string]any{
+		"access_id": "project", "endpoint": "eu", "access_secret": "hidden-value", "tuya_uid": "linked",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := Store{DB: db}
+	created, err := s.CreateDisabledConnection(ctx, owner, input, time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM connection_credentials WHERE JSON_LENGTH(credentials)=1
+		AND credentials->>'$.aes256gcm_v1' IS NOT NULL AND credentials NOT LIKE '%hidden-value%'`, "1")
+	mysqlExec(t, db, `INSERT INTO invitations (email,invited_by,status,device_type,device_id,invited_at,recipient_id)
+		VALUES ('guest@example.test',7,'accepted','connections',?,1,8)`, created.ID)
+	calls := 0
+	status := `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
+	transport := syncTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Host != "openapi.tuyaeu.com" || r.Method != "GET" || r.Header.Get("client_id") != "project" || r.Header.Get("sign") == "" {
+			t.Fatal("unexpected provider request")
+		}
+		var body string
+		switch r.URL.Path {
+		case "/v1.0/token":
+			body = `{"access_token":"synthetic"}`
+		case "/v1.0/users/linked/devices":
+			body = `[{"id":"lamp","uid":"linked","category":"kg","name":"Lamp"}]`
+		case "/v1.0/devices/lamp/specifications":
+			body = `{"functions":[{"code":"switch_1","type":"Boolean"},{"code":"switch_2","type":"Boolean"}]}`
+		case "/v1.0/devices/lamp/status":
+			body = status
+		default:
+			t.Fatal("unexpected provider path")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"success":true,"result":` + body + `}`))}, nil
+	})
+	repo := ConnectionSync{Store: s, Transport: transport}
+	check := func(p Principal, at int64, want error) {
+		t.Helper()
+		row, err := repo.syncConnection(ctx, p, created.ID, func() time.Time { return time.Unix(at, 0) })
+		if err != want || err != nil && row.ID != 0 {
+			t.Fatalf("sync at %d: got %v, want %v", at, err, want)
+		}
+		if err == nil && (row.ID != created.ID || row.Status != "online" || row.LastSyncedAt == nil || *row.LastSyncedAt != at || row.Meta["access_secret"] != nil) {
+			t.Fatal("invalid sync projection")
+		}
+	}
+	check(owner, 101, ErrConnectionDisabled)
+	mysqlExec(t, db, `UPDATE connections SET enabled=1, last_sync_error='old' WHERE id=?`, created.ID)
+	check(Principal{UserID: 8, Role: "user"}, 102, ErrConnectionNotFound)
+	check(Principal{UserID: 9, Role: "admin"}, 103, ErrConnectionNotFound)
+	t.Setenv(connectionKeyEnv, strings.Repeat("cd", 32))
+	check(owner, 104, ErrConnectionSync)
+	t.Setenv(connectionKeyEnv, strings.Repeat("ab", 32))
+	if calls != 0 {
+		t.Fatal("provider called before authorization and decryption")
+	}
+	check(owner, 110, nil)
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches m JOIN switches c ON c.parent=m.id JOIN connections a ON a.id=m.connection_id
+		WHERE m.owner=7 AND c.owner=7 AND c.connection_id=a.id AND m.external_id='lamp' AND c.external_id='lamp'
+		AND m.is_main=1 AND m.control_metadata=JSON_OBJECT('device_id','lamp','dp_codes',JSON_ARRAY('switch_1','switch_2'))
+		AND c.control_metadata=JSON_OBJECT('device_id','lamp','dp_code',c.external_switch_channel)
+		AND a.last_sync_error IS NULL AND a.meta NOT LIKE '%hidden-value%'`, "2")
+	mysqlExec(t, db, `UPDATE switches SET name='Mine',enabled=0,notify=1 WHERE external_switch_channel='switch_1'`)
+	check(owner, 120, nil)
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches`, "3")
+	const channels = `SELECT GROUP_CONCAT(CONCAT(external_switch_channel,':',state,':',state_updated_at) ORDER BY external_switch_channel) FROM switches`
+	const revision = `SELECT CONCAT(sync_revision,':',last_synced_at) FROM connections`
+	mysqlWant(t, db, channels, "switch_1:1:110,switch_2:0:110")
+	mysqlWant(t, db, revision, "2:120")
+	status = `[{"code":"switch_1","value":false},{"code":"switch_2","value":true}]`
+	mysqlExec(t, db, `CREATE TRIGGER reject_finish BEFORE UPDATE ON connections FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'`)
+	check(owner, 130, ErrConnectionSync)
+	mysqlWant(t, db, channels, "switch_1:1:110,switch_2:0:110")
+	mysqlWant(t, db, revision, "2:120")
+	mysqlExec(t, db, `DROP TRIGGER reject_finish`)
+	check(owner, 140, nil)
+	mysqlWant(t, db, channels, "switch_1:0:140,switch_2:1:140")
+	mysqlWant(t, db, revision, "3:140")
+	// The second channel's newer report must fence the entire older discovery,
+	// including the first channel update already attempted in this transaction.
+	mysqlExec(t, db, `UPDATE switches SET state_updated_at=151 WHERE external_switch_channel='switch_2'`)
+	status = `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
+	check(owner, 150, ErrConnectionChanged)
+	mysqlWant(t, db, channels, "switch_1:0:140,switch_2:1:151")
+	mysqlWant(t, db, revision, "3:140")
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches WHERE external_switch_channel='switch_1' AND name='Mine' AND enabled=0 AND notify=1`, "1")
+}
+
+func testSwitchCreateMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	owner := privateMutationSchema(t, db)
+	s := Store{DB: db}
+	now := time.Unix(123, 0)
+	cloud, err := NewManualSwitch("Cloud", 1, 0, "tuya_cloud", map[string]any{"endpoint": "eu", "access_id": "fixture", "access_secret": "test", "device_id": "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewManualSwitch("Local", 1, 1, "tuya_local", map[string]any{"device_id": "l", "ip": "192.0.2.1", "local_key": "k", "version": "3.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := map[string]any{"request": map[string]any{"method": "GET", "url": "http://127.0.0.1/"}}
+	custom, err := NewManualSwitch("Custom", 0, 0, "custom", map[string]any{"on": action, "off": action})
+	if err != nil {
+		t.Fatal(err)
+	}
+	single, err := s.CreateSwitches(ctx, owner, []ManualSwitch{cloud}, false, now)
+	if err != nil || len(single) != 1 || single[0].Err != nil || single[0].Switch.ID <= 0 || single[0].Switch.Owner != owner.UserID {
+		t.Fatalf("single: %v", err)
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches WHERE owner=7 AND name='Cloud' AND control_metadata->>'$.device_id'='d' AND enabled=1 AND notify=0`, "1")
+	batch := []ManualSwitch{cloud, local, custom}
+	if rows, err := s.CreateSwitches(ctx, owner, batch, false, now); err != ErrSwitchTuyaLocalDenied || rows != nil {
+		t.Fatalf("atomic denial: %v", err)
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches`, "1")
+	rows, err := s.CreateSwitches(ctx, owner, batch, true, now)
+	if err != nil || len(rows) != 3 || rows[0].Err != nil || rows[0].Switch.ID <= single[0].Switch.ID || rows[1].Err != ErrSwitchTuyaLocalDenied || rows[2].Err != ErrSwitchAddressDenied {
+		t.Fatalf("partial create: %v", err)
+	}
+	mysqlExec(t, db, `UPDATE users SET allow_tuya_local=1, local_connections_allowed=1 WHERE id=7`)
+	mysqlExec(t, db, `CREATE TRIGGER reject_local BEFORE INSERT ON switches FOR EACH ROW BEGIN IF NEW.name='Local' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'; END IF; END`)
+	if rows, err := s.CreateSwitches(ctx, owner, batch, true, now); err == nil || rows != nil {
+		t.Fatal("SQL failure did not abort partial create")
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches`, "2")
+	mysqlExec(t, db, `DROP TRIGGER reject_local`)
+	rows, err = s.CreateSwitches(ctx, owner, batch, false, now)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("bulk create: %v", err)
+	}
+	for i, r := range rows {
+		if r.Err != nil || r.Switch.Name != batch[i].name || r.Switch.Owner != owner.UserID || r.Switch.ID <= 0 {
+			t.Fatalf("unexpected result at %d", i)
+		}
+	}
+	// Manual creates are not idempotent: replay allocates new rows, never synchronized channels.
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(name ORDER BY id) FROM switches WHERE owner=7 AND added_by='user' AND state=0 AND state_updated_at=123 AND added_at=123 AND updated_at=123`, "Cloud,Cloud,Cloud,Local,Custom")
+}
+
+func testCameraDeleteBulkMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	owner := privateMutationSchema(t, db)
+	s := Store{DB: db}
+	mysqlExec(t, db, `INSERT INTO cams (id,owner,enabled,port,username,password,added_at,updated_at) VALUES
+		(11,7,0,554,'','',1,1),(12,7,0,554,'','',1,1),(13,8,1,554,'','',1,1),(14,8,0,554,'','',1,1),(15,7,0,554,'','',1,1)`)
+	mysqlExec(t, db, `INSERT INTO invitations (email,invited_by,status,device_type,device_id,invited_at) VALUES
+		('guest@example.test',7,'accepted','cams',11,1),('guest@example.test',7,'accepted','cams',12,1),('OWNER@example.test',8,'accepted','cams',13,1)`)
+	mysqlExec(t, db, `INSERT INTO sharings (uid,type,updated_at,added_at,device_type,device_id) VALUES (7,'stream',1,1,'cams',11),(7,'stream',1,1,'cams',12)`)
+	mysqlExec(t, db, `INSERT INTO favorites (user_id,device_type,device_id,position,added_at) VALUES (8,'cams',11,1,1),(7,'cams',12,1,1),(7,'switches',11,1,1)`)
+	mysqlExec(t, db, `INSERT INTO user_tile_layout VALUES (8,'cams','cam:11',1),(7,'cams','cam:12',1),(7,'home','cam:11',1)`)
+	mysqlExec(t, db, `INSERT INTO motion_events (cam_id,detected_at,object_type,confidence,object_size,photo_filename) VALUES (15,1,'cat',1,1,'fixture.jpg')`)
+	ids := []int64{12, 14, 13, 15, 11}
+	if rows, err := s.DeleteCameras(ctx, owner, ids, false); err != ErrCameraNotFound || rows != nil {
+		t.Fatalf("atomic request order: %v", err)
+	}
+	mysqlExec(t, db, `CREATE TRIGGER reject_second BEFORE DELETE ON cams FOR EACH ROW BEGIN IF OLD.id=12 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'; END IF; END`)
+	if rows, err := s.DeleteCameras(ctx, owner, ids, true); err == nil || rows != nil {
+		t.Fatal("SQL failure did not abort partial delete")
+	}
+	const cascade = `SELECT CONCAT_WS(':',(SELECT COUNT(*) FROM cams),(SELECT COUNT(*) FROM invitations WHERE device_id IN (11,12)),
+		(SELECT COUNT(*) FROM sharings),(SELECT COUNT(*) FROM favorites WHERE device_type='cams'),(SELECT COUNT(*) FROM user_tile_layout WHERE area='cams'))`
+	mysqlWant(t, db, cascade, "5:2:2:2:2")
+	mysqlExec(t, db, `DROP TRIGGER reject_second`)
+	for _, want := range []error{nil, ErrCameraNotFound} {
+		rows, err := s.DeleteCameras(ctx, owner, ids, true)
+		if err != nil || len(rows) != len(ids) || rows[11] != want || rows[12] != want || rows[13] != ErrCameraNotManageable || rows[14] != ErrCameraNotFound || rows[15] != ErrCameraDeleteLocked {
+			t.Fatalf("partial delete: %v, %v", rows, err)
+		}
+		mysqlWant(t, db, cascade, "3:0:0:0:0")
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM motion_events WHERE cam_id=15`, "1")
+	mysqlWant(t, db, `SELECT COUNT(*) FROM favorites WHERE device_type='switches' AND device_id=11`, "1")
+	mysqlWant(t, db, `SELECT COUNT(*) FROM user_tile_layout WHERE area='home' AND tile_key='cam:11'`, "1")
+	mysqlExec(t, db, `INSERT INTO cams (id,owner,port,username,password,added_at,updated_at) VALUES (16,7,554,'','',1,1)`)
+	rows, err := s.DeleteCameras(ctx, Principal{UserID: 9, Role: "admin"}, []int64{16, 14}, false)
+	if err != nil || len(rows) != 2 || rows[14] != nil || rows[16] != nil {
+		t.Fatalf("admin cross-owner atomic delete: %v, %v", rows, err)
+	}
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM cams`, "13,15")
+}
