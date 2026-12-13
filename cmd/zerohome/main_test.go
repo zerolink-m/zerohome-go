@@ -23,11 +23,22 @@ func TestConfigureWithoutDatabase(t *testing.T) {
 }
 
 func TestConfigureSwitchDeleteRequiresDatabase(t *testing.T) {
+	t.Setenv(connectionDeleteEnv, "")
+	checkDeleteRequiresDatabase(t, switchDeleteEnv)
+}
+
+func TestConfigureConnectionDeleteRequiresDatabase(t *testing.T) {
+	t.Setenv(switchDeleteEnv, "")
+	checkDeleteRequiresDatabase(t, connectionDeleteEnv)
+}
+
+func checkDeleteRequiresDatabase(t *testing.T, key string) {
+	t.Helper()
 	t.Setenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "")
 	t.Setenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", "")
 	t.Setenv(recordingRootEnv, "")
 	for _, flag := range []string{"", "true", "1"} {
-		t.Setenv(switchDeleteEnv, flag)
+		t.Setenv(key, flag)
 		_, closeDB, err := configure("", "")
 		if closeDB != nil {
 			closeDB()
@@ -37,7 +48,7 @@ func TestConfigureSwitchDeleteRequiresDatabase(t *testing.T) {
 				t.Fatalf("expected a DB requirement for explicit opt-in, got %v", err)
 			}
 		} else if err != nil {
-			t.Fatalf("flag %q should leave switch delete disabled: %v", flag, err)
+			t.Fatalf("%s=%q should leave delete disabled: %v", key, flag, err)
 		}
 	}
 }

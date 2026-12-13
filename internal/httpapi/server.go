@@ -125,6 +125,8 @@ type server struct {
 	sessions                   SessionRepository
 	authConfig                 AuthConfig
 	authRoutes                 map[string]struct{}
+
+	allowQuiescentConnectionDelete bool
 }
 
 // New constructs the Go service for the currently supported routes.
@@ -177,6 +179,7 @@ func newServerWithAccountsAndMedia(version string, repo SessionRepository, confi
 	s.allowQuiescentCameraDelete = media.AllowQuiescentCameraDelete
 	s.allowQuiescentUserDelete = media.AllowQuiescentUserDelete
 	s.allowQuiescentSwitchDelete = media.AllowQuiescentSwitchDelete
+	s.allowQuiescentConnectionDelete = media.AllowQuiescentConnectionDelete
 	if err := s.registerAuth(accounts); err != nil {
 		return nil, err
 	}
@@ -321,6 +324,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
 			s.allowQuiescentCameraDelete && s.serveCameraDelete(w, r) || s.serveCameraRead(w, r) ||
 			s.allowQuiescentSwitchDelete && s.serveSwitchDelete(w, r) || s.serveSwitchWrite(w, r) || s.serveSwitchRead(w, r) ||
+			s.allowQuiescentConnectionDelete && s.serveConnectionDelete(w, r) ||
 			s.serveConnectionSync(w, r) || s.serveConnectionCreate(w, r) || s.serveConnectionPatch(w, r, &s.connectionWriteLimit) || s.serveConnectionRead(w, r) ||
 			s.servePushSettings(w, r) || s.servePersonalization(w, r) ||
 			s.serveInvitationBulkCreate(w, r) || s.serveInvitationBulkDelete(w, r) || s.serveInvitationWrite(w, r) ||

@@ -240,6 +240,8 @@ func testSessionCleanupMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 }
 
 func testTuyaEventsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	// Legacy projects have no credential row, but the lookup still joins this table.
+	mysqlExec(t, db, `CREATE TABLE connection_credentials (connection_id INT PRIMARY KEY, credentials JSON NOT NULL, updated_at BIGINT NOT NULL)`)
 	mysqlExec(t, db, `CREATE TABLE connections (id INT PRIMARY KEY, uid INT NOT NULL, enabled SMALLINT, provider VARCHAR(32), meta JSON)`)
 	mysqlExec(t, db, `CREATE TABLE switches (id INT PRIMARY KEY, owner INT, connection_id INT, enabled SMALLINT DEFAULT 1,
 		added_by ENUM('user','auto') DEFAULT 'auto', control_protocol VARCHAR(32) DEFAULT 'tuya_cloud', external_id VARCHAR(64),

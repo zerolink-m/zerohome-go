@@ -42,35 +42,43 @@ func (s *syncSnapshot) scan(row *sql.Row) error {
 	return row.Scan(&s.enabled, &s.revision, &s.meta, &s.sealed)
 }
 
-func (s syncSnapshot) client(owner, id int64, transport http.RoundTripper) (*tuya.Client, string, error) {
+func (s syncSnapshot) tuyaCredentials(owner, id int64) (map[string]string, error) {
 	var envelope map[string]string
 	if !s.sealed.Valid || json.Unmarshal([]byte(s.sealed.String), &envelope) != nil || len(envelope) != 1 || envelope["aes256gcm_v1"] == "" {
-		return nil, "", ErrConnectionSync
+		return nil, ErrConnectionSync
 	}
 	box, err := connectionBox()
 	if err != nil {
-		return nil, "", ErrConnectionKeyUnavailable
+		return nil, ErrConnectionKeyUnavailable
 	}
 	ciphertext, err := base64.StdEncoding.Strict().DecodeString(envelope["aes256gcm_v1"])
 	if err != nil {
-		return nil, "", ErrConnectionSync
+		return nil, ErrConnectionSync
 	}
 	plain, err := box.Open(nil, nil, ciphertext, connectionAAD(owner, id, "tuya_cloud"))
 	if err != nil {
-		return nil, "", ErrConnectionSync
+		return nil, ErrConnectionSync
 	}
 	defer clear(plain)
 	var credentials, public map[string]string
 	if json.Unmarshal(plain, &credentials) != nil || len(credentials) != 4 || json.Unmarshal([]byte(s.meta), &public) != nil || len(public) != 3 {
-		return nil, "", ErrConnectionSync
+		return nil, ErrConnectionSync
 	}
 	for _, k := range []string{"access_id", "endpoint", "tuya_uid"} {
 		if public[k] == "" || public[k] != credentials[k] {
-			return nil, "", ErrConnectionSync
+			return nil, ErrConnectionSync
 		}
 	}
 	if strings.TrimSpace(credentials["access_secret"]) == "" {
-		return nil, "", ErrConnectionSync
+		return nil, ErrConnectionSync
+	}
+	return credentials, nil
+}
+
+func (s syncSnapshot) client(owner, id int64, transport http.RoundTripper) (*tuya.Client, string, error) {
+	credentials, err := s.tuyaCredentials(owner, id)
+	if err != nil {
+		return nil, "", err
 	}
 	client, err := tuya.NewClient(tuya.ClientConfig{Endpoint: credentials["endpoint"], AccessID: credentials["access_id"], AccessSecret: credentials["access_secret"]}, transport)
 	if err != nil {

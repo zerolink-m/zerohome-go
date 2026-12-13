@@ -28,6 +28,9 @@ type MediaConfig struct {
 	// AllowQuiescentSwitchDelete is only for an isolated deployment without
 	// Python, provider, or notification workers.
 	AllowQuiescentSwitchDelete bool
+	// AllowQuiescentConnectionDelete requires an isolated deployment without
+	// provider, synchronization, or other external workers.
+	AllowQuiescentConnectionDelete bool
 }
 
 // Resolve validates the configuration without accessing the filesystem.

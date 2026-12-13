@@ -19,6 +19,7 @@ import (
 )
 
 const supportedRevision = "49100_device_activity"
+const connectionDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_CONNECTION_DELETE"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
 func configure(version, dsn string) (http.Handler, func(), error) {
@@ -52,9 +53,10 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig) (http.Handler, *sql.DB, error) {
 	media.AllowQuiescentCameraDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE") == "1"
 	media.AllowQuiescentUserDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE") == "1"
+	media.AllowQuiescentConnectionDelete = os.Getenv(connectionDeleteEnv) == "1"
 	media.AllowQuiescentSwitchDelete = os.Getenv(switchDeleteEnv) == "1"
 	if dsn == "" {
-		if media.AllowQuiescentCameraDelete || media.AllowQuiescentUserDelete || media.AllowQuiescentSwitchDelete {
+		if media.AllowQuiescentCameraDelete || media.AllowQuiescentUserDelete || media.AllowQuiescentSwitchDelete || media.AllowQuiescentConnectionDelete {
 			return nil, nil, errors.New("quiescent deletion requires ZEROHOME_MYSQL_DSN")
 		}
 		if media.RecordingRoot != "" {

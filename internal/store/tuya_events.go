@@ -14,8 +14,10 @@ import (
 
 const ErrTuyaEventDB Error = "Tuya event database operation failed"
 
-const lockTuyaConnection = `SELECT meta FROM connections WHERE id = ? AND uid = ? AND enabled = 1
- AND CAST(provider AS BINARY) = 'tuya_cloud' FOR UPDATE`
+const lockTuyaConnection = `SELECT c.meta, k.credentials FROM connections AS c
+ LEFT JOIN connection_credentials AS k ON k.connection_id = c.id
+ WHERE c.id = ? AND c.uid = ? AND c.enabled = 1
+ AND CAST(c.provider AS BINARY) = 'tuya_cloud' FOR UPDATE`
 
 const lockTuyaDevice = `SELECT id, is_main, parent, external_switch_channel, state, state_updated_at, notify, name, control_metadata
  FROM switches WHERE connection_id = ? AND owner = ? AND enabled = 1
@@ -53,19 +55,30 @@ func (s Store) ApplyTuyaEvent(ctx context.Context, connectionID, ownerID int64, 
 		return 0, ErrTuyaEventDB
 	}
 	defer tx.Rollback()
-	var raw []byte
-	err = tx.QueryRowContext(ctx, lockTuyaConnection, connectionID, ownerID).Scan(&raw)
+	var connection syncSnapshot
+	err = tx.QueryRowContext(ctx, lockTuyaConnection, connectionID, ownerID).Scan(&connection.meta, &connection.sealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, ErrTuyaEventDB
 	}
-	var meta map[string]any
-	if json.Unmarshal(raw, &meta) != nil || !source.Matches(meta) {
-		return 0, nil
+	if connection.sealed.Valid {
+		// A sealed record is authoritative. Never fall back to plaintext on failure.
+		credentials, err := connection.tuyaCredentials(ownerID, connectionID)
+		if err != nil {
+			return 0, ErrTuyaEventDB
+		}
+		if !source.MatchesCredentials(credentials) {
+			return 0, nil
+		}
+	} else {
+		var meta map[string]any
+		if json.Unmarshal([]byte(connection.meta), &meta) != nil || !source.Matches(meta) {
+			return 0, nil
+		}
 	}
-	device, err := lockTuyaSwitches(ctx, tx, connectionID, ownerID, source, report.DeviceID)
+	device, err := lockTuyaSwitches(ctx, tx, connectionID, ownerID, source, report.DeviceID, connection.sealed.Valid)
 	if err != nil || len(device) == 0 {
 		return 0, err
 	}
@@ -113,7 +126,7 @@ func (s Store) ApplyTuyaEvent(ctx context.Context, connectionID, ownerID int64, 
 
 // Reject incomplete or stale inventory rather than deriving a master from a
 // subset of children, or using unrecognized report codes as a fallback.
-func lockTuyaSwitches(ctx context.Context, tx *sql.Tx, connectionID, ownerID int64, source tuya.EventSource, deviceID string) ([]tuyaSwitch, error) {
+func lockTuyaSwitches(ctx context.Context, tx *sql.Tx, connectionID, ownerID int64, source tuya.EventSource, deviceID string, sealed bool) ([]tuyaSwitch, error) {
 	rows, err := tx.QueryContext(ctx, lockTuyaDevice, connectionID, ownerID, deviceID)
 	if err != nil {
 		return nil, ErrTuyaEventDB
@@ -131,8 +144,16 @@ func lockTuyaSwitches(ctx context.Context, tx *sql.Tx, connectionID, ownerID int
 			return nil, ErrTuyaEventDB
 		}
 		var meta map[string]any
-		if sw.state < 0 || sw.state > 1 || json.Unmarshal(raw, &meta) != nil || !source.MatchesProject(meta) || meta["device_id"] != deviceID {
+		if sw.state < 0 || sw.state > 1 || json.Unmarshal(raw, &meta) != nil || meta["device_id"] != deviceID {
 			return nil, nil
+		}
+		// Only the exact device + channel shape written by inventory sync can
+		// inherit a verified connection's project. Reject partial legacy data.
+		if !sealed || len(meta) != 2 {
+			uid, present := meta["tuya_uid"]
+			if !source.MatchesProject(meta) || present && uid != source.TuyaUID {
+				return nil, nil
+			}
 		}
 		if len(switches) == 0 {
 			if main != 1 || parent.Valid || code.Valid {
@@ -144,7 +165,7 @@ func lockTuyaSwitches(ctx context.Context, tx *sql.Tx, connectionID, ownerID int
 			}
 			for _, item := range codes {
 				dp, _ := item.(string)
-				if dp == "" || pending[dp] {
+				if !tuya.ValidSwitchChannel(dp) || pending[dp] {
 					return nil, nil
 				}
 				pending[dp] = true

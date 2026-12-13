@@ -45,12 +45,26 @@ func (s EventSource) Matches(meta map[string]any) bool {
 	return s.TuyaUID != "" && meta["tuya_uid"] == s.TuyaUID && s.MatchesProject(meta)
 }
 
-// MatchesProject also checks copied credentials on synced switch rows.
+// MatchesCredentials checks the authenticated, decrypted connection record.
+func (s EventSource) MatchesCredentials(credentials map[string]string) bool {
+	return s.TuyaUID != "" && credentials["tuya_uid"] == s.TuyaUID &&
+		s.matchesProject(credentials["access_id"], credentials["access_secret"], credentials["endpoint"])
+}
+
+// MatchesProject checks the credentials copied onto legacy switch rows.
 func (s EventSource) MatchesProject(meta map[string]any) bool {
 	endpoint, _ := meta["endpoint"].(string)
+	return s.matchesProject(meta["access_id"], meta["access_secret"], endpoint)
+}
+
+func (s EventSource) matchesProject(id, secret any, endpoint string) bool {
 	return s.AccessID != "" && s.AccessSecret != "" && eventRegion(s.Endpoint) != "" &&
-		meta["access_id"] == s.AccessID && meta["access_secret"] == s.AccessSecret &&
-		eventRegion(endpoint) == eventRegion(s.Endpoint)
+		id == s.AccessID && secret == s.AccessSecret && eventRegion(endpoint) == eventRegion(s.Endpoint)
+}
+
+// ValidSwitchChannel applies the same channel constraints as catalog discovery.
+func ValidSwitchChannel(code string) bool {
+	return len(code) <= 128 && switchChannel.MatchString(code)
 }
 
 // DecodeEvent accepts only envelopes from an already authenticated subscription.
@@ -116,7 +130,7 @@ func parseReport(raw []byte, received time.Time) (Report, error) {
 	for _, item := range status {
 		var dp map[string]json.RawMessage
 		var code string
-		if json.Unmarshal(item, &dp) != nil || json.Unmarshal(dp["code"], &code) != nil || len(code) > 128 || !switchChannel.MatchString(code) {
+		if json.Unmarshal(item, &dp) != nil || json.Unmarshal(dp["code"], &code) != nil || !ValidSwitchChannel(code) {
 			continue
 		}
 		value := string(dp["value"])
