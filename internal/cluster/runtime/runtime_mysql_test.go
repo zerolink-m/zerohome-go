@@ -51,7 +51,7 @@ func TestRuntimeMySQLFailover(t *testing.T) {
 		}
 	}
 
-	probe := &runtimeMySQLProbe{events: make(chan runtimeMySQLEvent, 16), drain: make(chan struct{})}
+	probe := newRuntimeMySQLProbe(runtimeMySQLCamera, 2)
 	var unblock sync.Once
 	finishDrain := func() { unblock.Do(func() { close(probe.drain) }) }
 	ready := make(chan struct{}, 2)
@@ -361,10 +361,15 @@ type runtimeMySQLEvent struct {
 }
 
 type runtimeMySQLProbe struct {
-	mu           sync.Mutex
-	active, peak int
-	events       chan runtimeMySQLEvent
-	drain        chan struct{}
+	mu                      sync.Mutex
+	active, peak            int
+	events                  chan runtimeMySQLEvent
+	drain                   chan struct{}
+	camera, drainGeneration int64
+}
+
+func newRuntimeMySQLProbe(camera, drainGeneration int64) *runtimeMySQLProbe {
+	return &runtimeMySQLProbe{events: make(chan runtimeMySQLEvent, 16), drain: make(chan struct{}), camera: camera, drainGeneration: drainGeneration}
 }
 
 func (p *runtimeMySQLProbe) mark(kind string, lease store.ClusterLease, delta int) error {
@@ -384,7 +389,7 @@ func (p *runtimeMySQLProbe) hooks() worker.Hooks {
 	return worker.Hooks{
 		Start: func(_ context.Context, lease store.ClusterLease) error { return p.mark("start", lease, 1) },
 		Stop: func(ctx context.Context, lease store.ClusterLease) error {
-			if lease.Generation == 2 {
+			if lease.Generation == p.drainGeneration {
 				if err := p.mark("drain", lease, 0); err != nil {
 					return err
 				}
@@ -403,8 +408,8 @@ func (p *runtimeMySQLProbe) next(t *testing.T, ctx context.Context, kind string,
 	t.Helper()
 	select {
 	case event := <-p.events:
-		if event.kind != kind || event.lease.Generation != generation || event.lease.Function != "ingest" || event.lease.ResourceID != runtimeMySQLCamera {
-			t.Fatalf("worker event %+v; want %s for ingest/%d generation %d", event, kind, runtimeMySQLCamera, generation)
+		if event.kind != kind || event.lease.Generation != generation || event.lease.Function != "ingest" || event.lease.ResourceID != p.camera {
+			t.Fatalf("worker event %+v; want %s for ingest/%d generation %d", event, kind, p.camera, generation)
 		}
 		return event
 	case <-ctx.Done():
@@ -439,6 +444,11 @@ func runtimeMySQLSchema(t *testing.T, ctx context.Context) func() *sql.DB {
 	if err != nil || cfg.DBName != "" || cfg.Net != "unix" || !filepath.IsAbs(cfg.Addr) {
 		t.Fatalf("%s requires an absolute Unix socket DSN without a database", env)
 	}
+	return createRuntimeMySQLSchema(t, ctx, cfg)
+}
+
+func createRuntimeMySQLSchema(t *testing.T, ctx context.Context, cfg *mysql.Config) func() *sql.DB {
+	t.Helper()
 	open := func() *sql.DB {
 		t.Helper()
 		connector, err := mysql.NewConnector(cfg.Clone())
