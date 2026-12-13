@@ -1,7 +1,8 @@
 // Package webrtcpeer is an experimental, loopback-only VP8 and optional Opus
 // sender. It follows the server-offer, send-only flow of Python revision
 // 2d9667fa5862e34a8cf7240a017bc40a61cc5a61 (webrtc_manager/session.py and audio.py).
-// It does not capture, encode, or pace media, or serve WebSocket connections.
+// Play coordinates encoded tracks; individual writes are unpaced. The package
+// does not capture or encode media, or serve WebSocket connections.
 package webrtcpeer
 
 import (
@@ -359,6 +360,14 @@ func (p *Peer) WaitConnected(ctx context.Context) error {
 // The caller supplies frames in order and may reuse data when the call returns.
 // This checks size and duration, not whether the bitstream is decodable.
 func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
+	return p.writeVideo(data, duration, 0)
+}
+
+func validVideo(data []byte, duration time.Duration) bool {
+	return len(data) > 0 && len(data) <= MaxVideoFrameBytes && duration >= (time.Second+videoClockRate-1)/videoClockRate && duration <= time.Minute
+}
+
+func (p *Peer) writeVideo(data []byte, duration, gap time.Duration) error {
 	p.writeMu.Lock()
 	var onFirstFrame func()
 	defer func() {
@@ -370,13 +379,13 @@ func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
 	if p.isClosed() {
 		return ErrClosed
 	}
-	if len(data) == 0 || len(data) > MaxVideoFrameBytes || duration < (time.Second+videoClockRate-1)/videoClockRate || duration > time.Minute {
+	if !validVideo(data, duration) {
 		return ErrInvalidFrame
 	}
 	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
-	if err := p.video.WriteSample(media.Sample{Data: data, Duration: duration}); err != nil {
+	if err := writeSample(p.video, data, duration, gap); err != nil {
 		return err
 	}
 	onFirstFrame, p.options.OnFirstVideoFrame = p.options.OnFirstVideoFrame, nil
@@ -389,6 +398,10 @@ func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
 // silence insertion. Data may be reused after the call returns. Only packet
 // size is checked, not the encoding, channels or duration of the bitstream.
 func (p *Peer) WriteAudioFrame(data []byte) error {
+	return p.writeAudio(data, 0)
+}
+
+func (p *Peer) writeAudio(data []byte, gap time.Duration) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	if p.isClosed() {
@@ -403,7 +416,20 @@ func (p *Peer) WriteAudioFrame(data []byte) error {
 	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
-	return p.audio.WriteSample(media.Sample{Data: data, Duration: AudioFrameDuration})
+	return writeSample(p.audio, data, AudioFrameDuration, gap)
+}
+
+func writeSample(track *webrtc.TrackLocalStaticSample, data []byte, duration, gap time.Duration) error {
+	// Pion packetizes an empty sample as SkipSamples: advance RTP time
+	// without emitting packets or manufacturing sequence number loss.
+	for gap > 0 {
+		step := min(gap, time.Hour) // fit uint32 ticks at both clock rates
+		if err := track.WriteSample(media.Sample{Duration: step}); err != nil {
+			return err
+		}
+		gap -= step
+	}
+	return track.WriteSample(media.Sample{Data: data, Duration: duration})
 }
 
 func (p *Peer) isClosed() bool {
