@@ -237,15 +237,13 @@ func (s *session) process(ctx context.Context, frame Frame) bool {
 	}
 	area := float64(frame.Width * frame.Height)
 	filtered := s.filter(frame, detections, area)
-	if len(filtered) == 0 {
-		return false
-	}
+	// Empty frames also clear visibility and retire expired tracks.
 	for _, obj := range s.tracks.update(filtered, frame.CapturedAt) {
 		if ctx.Err() != nil {
 			break
 		}
 		box := obj.latest
-		confidence := obj.sumConfidence / float64(obj.count)
+		confidence := obj.averageConfidence()
 		size := float64(box.Width*box.Height) / area
 		match, ocr := s.match(obj.kind, confidence, size)
 		if !match {
@@ -312,6 +310,9 @@ func (s *session) filter(frame Frame, detections []Detection, area float64) []De
 		for _, p := range s.prefs {
 			if p.detects(d.ObjectType) {
 				filtered = append(filtered, d)
+				if len(filtered) == maxFrameDetections {
+					return filtered
+				}
 				break
 			}
 		}
