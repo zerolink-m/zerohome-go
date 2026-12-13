@@ -152,6 +152,10 @@ func TestSwitchReadsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testSwitchReadsMySQL(t, ctx, db)
+}
+
+func testSwitchReadsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	for _, stmt := range []string{
 		`CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL)`,
 		`CREATE TABLE invitations (id INT PRIMARY KEY, device_type ENUM('cams','switches','connections'), device_id INT, email VARCHAR(255), status ENUM('pending','accepted'), recipient_id INT)`,
@@ -248,6 +252,29 @@ func TestSwitchReadsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkIDs(rows, []int64{31, 10})
+	rows, err = s.GetSwitches(ctx, guest, []int64{30})
+	if err != nil || len(rows) != 1 || rows[0].Notify != nil || rows[0].ControlMetadata != nil {
+		t.Fatalf("single invited switch: %+v, %v", rows, err)
+	}
+	checkIDs(rows[0].Children, []int64{31})
+	mysqlExec(t, db, `CREATE TABLE sharings (id INT PRIMARY KEY, type VARCHAR(16), device_type VARCHAR(16), device_id INT, filename VARCHAR(255))`)
+	mysqlExec(t, db, `INSERT INTO sharings VALUES (7,'device_use','switches',30,NULL)`)
+	mysqlExec(t, db, `UPDATE switches SET enabled=0, last_used=77, last_used_by=1, state=1 WHERE id=30`)
+	if _, err := s.GetSwitches(ctx, guest, []int64{30}); err != ErrSwitchNotFound {
+		t.Fatalf("disabled invited switch: %v", err)
+	}
+	scope := ShareScope{Type: "device_use", DeviceType: "switches", DeviceID: 30}
+	if err := s.CheckShareAccess(ctx, 7, scope); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := s.ReadSharedSwitch(ctx, scope.DeviceID)
+	if err != nil || shared.ID != 30 || shared.Enabled != 0 || shared.State != 1 || shared.LastUsed != nil || shared.LastUsedBy != nil || shared.Notify != nil || shared.ControlMetadata != nil || shared.Children != nil {
+		t.Fatalf("share projection: %+v, %v", shared, err)
+	}
+	scope.DeviceID = 31
+	if err := s.CheckShareAccess(ctx, 7, scope); err != ErrShareNotFound {
+		t.Fatalf("parent grant cannot authorize a child: %v", err)
+	}
 	for _, denied := range []int64{11, 12, 13, 32, 33, 40, 41, 42, 43, 44, 45, 46, 50, 999} {
 		if rows, err := s.GetSwitches(ctx, guest, []int64{10, denied}); rows != nil || !errors.Is(err, ErrSwitchNotFound) {
 			t.Errorf("guest bulk must fail closed for %d; got %d rows (%v)", denied, len(rows), err)

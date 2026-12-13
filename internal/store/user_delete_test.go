@@ -187,6 +187,10 @@ func TestDeleteUserMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testDeleteUserMySQL(t, ctx, db)
+}
+
+func testDeleteUserMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	exec := func(statement string) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, statement); err != nil {
@@ -224,6 +228,34 @@ func TestDeleteUserMySQL(t *testing.T) {
 			t.Fatalf("%s: got %d, want %d; %v", query, got, want, err)
 		}
 	}
+	exec(`INSERT INTO users VALUES (9,'user','nine@example.test',NULL),(10,'user','ten@example.test',NULL)`)
+	exec(`INSERT INTO sessions VALUES (9,9,'nine'),(10,10,'ten')`)
+	exec(`INSERT INTO favorites VALUES (9),(10)`)
+	exec(`INSERT INTO user_tile_layout VALUES (9),(10)`)
+	wrong := first
+	wrong.SessionID = second.SessionID
+	if _, err := s.DeleteUsers(ctx, wrong, []int64{9, 10}); err != ErrTokenInvalid {
+		t.Fatalf("another admin's credential: %v", err)
+	}
+	for _, tc := range []struct {
+		id   int64
+		want error
+	}{{4, ErrUserDeleteLocked}, {8, ErrUserDeleteLocked}, {2, ErrUserDeleteSelf}, {99, ErrUserNotFound}} {
+		if failed, err := s.DeleteUsers(ctx, first, []int64{10, tc.id}); failed != tc.id || err != tc.want {
+			t.Fatalf("second target %d: failed=%d err=%v", tc.id, failed, err)
+		}
+		checkCount(`SELECT COUNT(*) FROM users WHERE id=10`, 1)
+		checkCount(`SELECT COUNT(*) FROM sessions WHERE uid=10`, 1)
+		checkCount(`SELECT COUNT(*) FROM favorites WHERE user_id=10`, 1)
+		checkCount(`SELECT COUNT(*) FROM user_tile_layout WHERE user_id=10`, 1)
+	}
+	if failed, err := s.DeleteUsers(ctx, first, []int64{10, 9}); failed != 0 || err != nil {
+		t.Fatalf("delete quiescent users: failed=%d err=%v", failed, err)
+	}
+	checkCount(`SELECT COUNT(*) FROM users WHERE id IN (9,10)`, 0)
+	checkCount(`SELECT COUNT(*) FROM sessions WHERE uid IN (9,10)`, 0)
+	checkCount(`SELECT COUNT(*) FROM favorites WHERE user_id IN (9,10)`, 0)
+	checkCount(`SELECT COUNT(*) FROM user_tile_layout WHERE user_id IN (9,10)`, 0)
 	if err := s.DeleteUser(ctx, first, 4); !errors.Is(err, ErrUserDeleteLocked) {
 		t.Fatalf("pending JSON recipient must block user deletion: %v", err)
 	}
