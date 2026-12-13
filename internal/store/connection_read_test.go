@@ -57,6 +57,11 @@ func TestConnectionReadMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	setupConnectionMySQL(t, ctx, db)
+	testConnectionReadMySQL(t, ctx, db)
+}
+
+func setupConnectionMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
 		`CREATE TEMPORARY TABLE invitations (device_type VARCHAR(16), device_id INT, status VARCHAR(16), email VARCHAR(255), recipient_id INT)`,
@@ -84,6 +89,9 @@ func TestConnectionReadMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func testConnectionReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	s := Store{DB: db}
 	guest := Principal{UserID: 2, Role: "user"}
 	owner := Principal{UserID: 1, Role: "user"}
@@ -144,4 +152,40 @@ func TestConnectionReadMySQL(t *testing.T) {
 	if err != nil || total != 2 || len(rows) != 0 {
 		t.Fatalf("empty filtered page: %v/%d, %v", idsOf(rows), total, err)
 	}
+}
+
+func testConnectionPatchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	setupConnectionMySQL(t, ctx, db)
+	s := Store{DB: db}
+	guest := Principal{UserID: 2, Role: "user"}
+	admin := Principal{UserID: 4, Role: "admin"}
+	edit := func(id int64, name string) ConnectionEdit {
+		return ConnectionEdit{ID: id, Patch: ConnectionPatch{Name: &name}}
+	}
+	now := time.Unix(99, 0)
+	edits := []ConnectionEdit{edit(7, "changed"), edit(1, "invited"), edit(8, "hidden")}
+	if got, err := s.PatchConnections(ctx, guest, edits, false, now); err != ErrConnectionNotManageable || got != nil {
+		t.Fatalf("atomic invited edit: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT CONCAT(name,':',updated_at) FROM connections WHERE id=7`, "mine disabled:20")
+	got, err := s.PatchConnections(ctx, guest, edits, true, now)
+	if err != nil || len(got) != 3 || !got[0].Changed || got[0].Connection.Name != "changed" || got[0].Connection.UpdatedAt != 99 ||
+		got[1].Err != ErrConnectionNotManageable || got[2].Err != ErrConnectionNotFound || got[1].Connection.ID != 0 || got[2].Connection.ID != 0 {
+		t.Fatalf("partial edits: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM connections WHERE updated_at=99`, "7")
+	got, err = s.PatchConnections(ctx, admin, []ConnectionEdit{edit(8, "admin"), edit(7, "changed"), edit(1, "renamed")}, false, time.Unix(101, 0))
+	if err != nil || len(got) != 3 || got[0].Connection.ID != 8 || got[1].Changed || got[1].Connection.UpdatedAt != 99 ||
+		got[2].Connection.ID != 1 || got[2].Connection.Meta["access_secret"] != nil || string(got[2].Connection.Meta["access_id"]) != `"aid"` {
+		t.Fatalf("admin edits: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT meta->>'$.access_secret' FROM connections WHERE id=1 AND name='renamed'`, "tuya-secret")
+
+	// A failed projection after both writes must roll back even in partial mode.
+	mysqlExec(t, db, `UPDATE connections SET meta='[]' WHERE id=8`)
+	got, err = s.PatchConnections(ctx, admin, []ConnectionEdit{edit(1, "first"), edit(8, "second")}, true, now)
+	if err != Error("invalid stored connection metadata") || got != nil {
+		t.Fatalf("projection failure: %+v, %v", got, err)
+	}
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(name ORDER BY id) FROM connections WHERE updated_at=101`, "renamed,admin")
 }
