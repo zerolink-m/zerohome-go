@@ -19,13 +19,13 @@ import (
 
 type connectionCreateScript struct {
 	*script
-	sealed string
+	envelopes []string
 }
 
 func (s *connectionCreateScript) Connect(context.Context) (driver.Conn, error) { return s, nil }
 func (s *connectionCreateScript) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if query == insertConnectionCredentials {
-		s.sealed = args[1].Value.(string)
+		s.envelopes = append(s.envelopes, args[1].Value.(string))
 		args[1].Value = "<sealed>"
 	}
 	step := s.next("exec", query, args)
@@ -67,6 +67,47 @@ func TestCreateDisabledConnection(t *testing.T) {
 		read := step{kind: "query", query: cols + connectionFrom + visible + ` AND c.id IN (?)`, args: append(append(args, more...), id), data: [][]driver.Value{{id, p.UserID, tc.provider, "Home", int64(0), "unknown", nil, nil, now.Unix(), now.Unix(), []byte(tc.public), nil}}}
 		badInsert, badCredentials, badRead := ins, credentials, read
 		badInsert.err, badCredentials.err, badRead.err = failure, failure, failure
+		t.Run(tc.provider+"/batch", func(t *testing.T) {
+			const secondID int64 = 31
+			secondInsert := ins
+			secondInsert.affected = secondID
+			secondCredentials := step{kind: "exec", query: insertConnectionCredentials, args: []any{secondID, "<sealed>", now.Unix()}, affected: 1}
+			failedCredentials := secondCredentials
+			failedCredentials.err = failure
+			secondRow := append([]driver.Value{secondID}, read.data[0][1:]...)
+			readBoth := step{kind: "query", query: cols + connectionFrom + visible + ` AND c.id IN (?, ?)`, args: append(append(args, more...), id, secondID), data: [][]driver.Value{secondRow, read.data[0]}}
+			for _, batch := range []struct {
+				steps []step
+				want  error
+			}{
+				{[]step{{kind: "begin"}, ins, credentials, secondInsert, secondCredentials, readBoth, {kind: "commit"}}, nil},
+				{[]step{{kind: "begin"}, ins, credentials, secondInsert, failedCredentials, {kind: "rollback"}}, failure},
+			} {
+				scriptDB := &connectionCreateScript{script: &script{t: t, steps: batch.steps}}
+				db := sql.OpenDB(scriptDB)
+				defer db.Close()
+				rows, err := (Store{DB: db}).CreateDisabledConnections(context.Background(), p, []DisabledConnection{input, input}, now)
+				if !errors.Is(err, batch.want) || len(scriptDB.steps) != 0 || err != nil && rows != nil {
+					t.Fatal("wrong batch transaction outcome")
+				}
+				if err == nil && (len(rows) != 2 || rows[0].ID != id || rows[1].ID != secondID) {
+					t.Fatal("incorrect batch projection order")
+				}
+				if len(scriptDB.envelopes) != 2 {
+					t.Fatal("missing sealed credentials")
+				}
+				for i, rowID := range []int64{id, secondID} {
+					var envelope map[string][]byte
+					if json.Unmarshal([]byte(scriptDB.envelopes[i]), &envelope) != nil || len(envelope) != 1 || strings.Contains(scriptDB.envelopes[i], "hidden-value") {
+						t.Fatal("invalid batch envelope")
+					}
+					plain, err := box.Open(nil, nil, envelope["aes256gcm_v1"], []byte(fmt.Sprintf("connection:v1:8:%d:%s", rowID, tc.provider)))
+					if err != nil || !bytes.Equal(plain, original) {
+						t.Fatal("batch credentials not bound to row")
+					}
+				}
+			}
+		})
 		var previous string
 		for _, test := range []struct {
 			label string
@@ -97,10 +138,11 @@ func TestCreateDisabledConnection(t *testing.T) {
 					return
 				}
 				var envelope map[string][]byte
-				if s.sealed == previous || strings.Contains(s.sealed, "hidden-value") || json.Unmarshal([]byte(s.sealed), &envelope) != nil || len(envelope) != 1 {
+				sealed := s.envelopes[0]
+				if sealed == previous || strings.Contains(sealed, "hidden-value") || json.Unmarshal([]byte(sealed), &envelope) != nil || len(envelope) != 1 {
 					t.Fatal("invalid or reused envelope")
 				}
-				previous = s.sealed
+				previous = sealed
 				ciphertext := envelope["aes256gcm_v1"]
 				aad := fmt.Sprintf("connection:v1:8:27:%s", tc.provider)
 				plain, err := box.Open(nil, nil, ciphertext, []byte(aad))

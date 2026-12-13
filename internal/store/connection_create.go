@@ -95,60 +95,79 @@ const insertConnectionCredentials = `INSERT INTO connection_credentials (connect
 // Both providers use a versioned encrypted credentials record, never the
 // legacy plaintext format. A future sync reader must explicitly support it.
 func (s Store) CreateDisabledConnection(ctx context.Context, p Principal, input DisabledConnection, now time.Time) (ConnectionMetadata, error) {
-	var empty ConnectionMetadata
-	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
-		return empty, ErrForbidden
+	rows, err := s.CreateDisabledConnections(ctx, p, []DisabledConnection{input}, now)
+	if err != nil {
+		return ConnectionMetadata{}, err
 	}
-	if len(input.credentials) == 0 {
-		return empty, ErrInvalidConnection
+	return rows[0], nil
+}
+
+// CreateDisabledConnections commits the validated subset as a unit. Even in
+// partial mode, a storage failure must never leave a row without credentials.
+func (s Store) CreateDisabledConnections(ctx context.Context, p Principal, inputs []DisabledConnection, now time.Time) ([]ConnectionMetadata, error) {
+	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
+		return nil, ErrForbidden
+	}
+	if len(inputs) == 0 || len(inputs) > MaxConnectionBulk {
+		return nil, ErrInvalidConnection
+	}
+	for _, input := range inputs {
+		if len(input.credentials) == 0 {
+			return nil, ErrInvalidConnection
+		}
 	}
 	key, err := hex.DecodeString(os.Getenv(connectionKeyEnv))
 	if err != nil || len(key) != 32 {
-		return empty, ErrConnectionKeyUnavailable
+		return nil, ErrConnectionKeyUnavailable
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return empty, ErrConnectionKeyUnavailable
+		return nil, ErrConnectionKeyUnavailable
 	}
 	box, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
-		return empty, ErrConnectionKeyUnavailable
+		return nil, ErrConnectionKeyUnavailable
 	}
 	if s.DB == nil {
-		return empty, ErrNoDB
+		return nil, ErrNoDB
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	// No account/name uniqueness constraint: identical creates get distinct IDs.
-	res, err := tx.ExecContext(ctx, insertDisabledConnection, p.UserID, input.provider, input.name, string(input.public), now.Unix(), now.Unix())
+	ids := make([]int64, len(inputs))
+	for i, input := range inputs {
+		// No account/name uniqueness constraint: identical creates get distinct IDs.
+		res, err := tx.ExecContext(ctx, insertDisabledConnection, p.UserID, input.provider, input.name, string(input.public), now.Unix(), now.Unix())
+		if err != nil {
+			return nil, err
+		}
+		id, err := res.LastInsertId()
+		if err != nil || id <= 0 {
+			return nil, Error("missing connection insert id")
+		}
+		aad := fmt.Sprintf("connection:v1:%d:%d:%s", p.UserID, id, input.provider)
+		sealed, err := json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, []byte(aad))})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, insertConnectionCredentials, id, string(sealed), now.Unix()); err != nil {
+			return nil, err
+		}
+		ids[i] = id
+	}
+	rows, err := getConnections(ctx, tx, p, ids)
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil || id <= 0 {
-		return empty, Error("missing connection insert id")
-	}
-	aad := fmt.Sprintf("connection:v1:%d:%d:%s", p.UserID, id, input.provider)
-	sealed, err := json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, []byte(aad))})
-	if err != nil {
-		return empty, err
-	}
-	if _, err := tx.ExecContext(ctx, insertConnectionCredentials, id, string(sealed), now.Unix()); err != nil {
-		return empty, err
-	}
-	rows, err := getConnections(ctx, tx, p, []int64{id})
-	if err != nil {
-		return empty, err
-	}
-	row := rows[0]
-	if !input.Matches(p, row) {
-		return empty, Error("invalid disabled connection projection")
+	for i, row := range rows {
+		if !inputs[i].Matches(p, row) {
+			return nil, Error("invalid disabled connection projection")
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return empty, err
+		return nil, err
 	}
-	return row, nil
+	return rows, nil
 }
