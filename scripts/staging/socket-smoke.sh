@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        "Usage: ${0##*/} --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        "Usage: ${0##*/} [--startup-only TRUSTED_SHA256] --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        'Startup only: require an independent digest; skip auth and ICE fixtures and probes.' \
         'Supply only a reviewed, schema-only export from a verified, freshly migrated disposable database.' \
         'No implicit dump, database connection information, Docker, or custom HTTP bind address is accepted.' \
         'See docs/staging-socket-smoke.md for provenance, export, and host requirements.'
@@ -12,6 +13,13 @@ usage() {
 die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage; exit 0; fi
+mode=full
+if [[ ${1:-} == --startup-only ]]; then
+    [[ ${2:-} =~ ^[0-9a-f]{64}$ ]] || die 'Startup gate requires an independently reviewed SHA-256'
+    trusted_digest=$2
+    mode=startup
+    shift 2
+fi
 if [[ $# != 4 || ${1:-} != --disposable-dump || ${3:-} != --provenance ]]; then
     usage >&2
     exit 2
@@ -33,6 +41,9 @@ mapfile -t provenance < "$4"
     ${provenance[5]} == "alembic_head=$schema" &&
     ${provenance[6]} =~ ^sha256=([0-9a-f]{64})$ ]] || die 'Provenance does not match the pinned migration source; see docs/staging-socket-smoke.md'
 digest=${BASH_REMATCH[1]}
+if [[ $mode == startup ]]; then
+    [[ $trusted_digest == "$digest" ]] || die 'Provenance does not match the independently reviewed SHA-256'
+fi
 
 [[ $(uname -s) == Linux ]] || die 'Linux is required'
 (( EUID != 0 )) || die 'Run as an ordinary user on a disposable non-production Linux host, not as root'
@@ -69,7 +80,9 @@ cleanup() {
     if [[ -n $go_pid ]]; then stop_child "$go_pid" || rc=1; fi
     if [[ -n $mysql_pid ]]; then stop_child "$mysql_pid" || rc=1; fi
     rm -rf -- "$work" || rc=1
-    if (( rc == 0 && passed == 1 )); then
+    if (( rc == 0 && passed == 1 )) && [[ $mode == startup ]]; then
+        printf '%s\n' 'PASS: ordinary Go CLI startup, socket SQL, health and SIGTERM only.'
+    elif (( rc == 0 && passed == 1 )); then
         printf '%s\n' 'PASS: disposable socket MySQL and loopback Go/auth/ICE-config smoke only. Full Go staging remains BLOCKED.'
     elif (( rc != 0 )); then
         printf 'Socket smoke failed (scratch path: %s; child logs are private and removed on cleanup).\n' "$work" >&2
@@ -141,11 +154,22 @@ printf '%s\n' 'Restoring the verified schema-only copy.'
 mysql_local --user=smoke_import --password=staging-only-import --database=staging_go \
     <"$work/schema.sql" >"$work/import.log" 2>&1 || die 'Schema-only import failed or timed out'
 
-# --no-data omits the verified donor's sole alembic_version row. Restore
-# that metadata separately, then seed only the synthetic smoke settings.
-mysql_local --user=root --database=staging_go <<SQL
-DROP USER 'smoke_import'@'localhost';
-INSERT INTO alembic_version (version_num) VALUES ('$schema');
+mysql_local --user=root --execute="DROP USER 'smoke_import'@'localhost'"
+cli=(env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C HOST=127.0.0.1 PORT=0
+    ZEROHOME_APP_VERSION=staging-smoke ZEROHOME_TRUST_PROXY_REAL_IP=0
+    ZEROHOME_MYSQL_DSN="staging_go:staging-only-mysql@unix($socket)/staging_go")
+
+# --no-data leaves the revision table empty. The ordinary CLI must refuse
+# this database before listening, then accept the same DB with the pinned row.
+if [[ $mode == startup ]]; then
+    rc=0
+    timeout --kill-after=5s 20s "${cli[@]}" "$work/zerohome" >"$work/reject.log" 2>&1 || rc=$?
+    [[ $rc == 1 ]] && grep -Fq "does not have the expected Alembic revision $schema" "$work/reject.log" &&
+        ! grep -Fq 'zerohome listening on' "$work/reject.log" || die 'CLI did not reject missing schema revision before listening'
+    printf '%s\n' 'PASS: Go rejected missing Alembic revision before listening'
+else
+    cli+=(ZEROHOME_ENABLE_ICE_CONFIG=1)
+    mysql_local --user=root --database=staging_go <<'SQL'
 INSERT INTO global_settings (\`key\`, value) VALUES
     ('JWT_ALGORITHM', JSON_QUOTE('HS256')),
     ('JWT_SECRET_SESSION', JSON_QUOTE('staging-only-legacy-HS256-signing-key')),
@@ -155,13 +179,12 @@ INSERT INTO global_settings (\`key\`, value) VALUES
     ('WEBRTC_TURN_SECRET', JSON_QUOTE('staging-only-turn-key')),
     ('WEBRTC_TURN_CREDENTIAL_TTL_SECONDS', CAST('60' AS JSON));
 SQL
+fi
+mysql_local --user=root --database=staging_go --execute="INSERT INTO alembic_version (version_num) VALUES ('$schema')"
 [[ $(mysql_local --user=root --database=staging_go --execute="SELECT IF(COUNT(*) = 1, MIN(version_num), '') FROM alembic_version" </dev/null) == "$schema" ]] || die 'Restored schema revision check failed'
 
 # Let the kernel assign an unused loopback port without a check/bind race.
-env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C HOST=127.0.0.1 PORT=0 \
-    ZEROHOME_APP_VERSION=staging-smoke ZEROHOME_TRUST_PROXY_REAL_IP=0 ZEROHOME_ENABLE_ICE_CONFIG=1 \
-    ZEROHOME_MYSQL_DSN="staging_go:staging-only-mysql@unix($socket)/staging_go" \
-    "$work/zerohome" >"$work/go.log" 2>&1 &
+"${cli[@]}" "$work/zerohome" >"$work/go.log" 2>&1 &
 go_pid=$!
 deadline=$((SECONDS + 45))
 until listener=$(grep -Eo 'zerohome listening on 127\.0\.0\.1:[0-9]+$' "$work/go.log" 2>/dev/null); do
@@ -173,13 +196,13 @@ done
 port=${BASH_REMATCH[1]}
 
 # Reuse the container harness's assertions without DNS, redirects, proxy
-# variables or edits to the existing probe/runner.
-clean timeout --kill-after=5s 75s python3 -I - "$here/probe.py" "$port" <<'PY' || die 'Go loopback HTTP probe failed or timed out'
+# variables. The startup gate needs no user accounts or tokens.
+clean timeout --kill-after=5s 75s python3 -I - "$here/probe.py" "$port" "$mode" <<'PY' || die 'Go loopback HTTP probe failed or timed out'
 import http.client
 import runpy
 import sys
 
-probe, port = sys.argv[1:]
+probe, port, mode = sys.argv[1:]
 
 class LoopbackConnection(http.client.HTTPConnection):
     def __init__(self, host, probe_port, *args, **kwargs):
@@ -188,11 +211,24 @@ class LoopbackConnection(http.client.HTTPConnection):
         super().__init__("127.0.0.1", int(port), *args, **kwargs)
 
 http.client.HTTPConnection = LoopbackConnection
-runpy.run_path(probe, run_name="__main__")
+if mode == "startup":
+    runpy.run_path(probe)["check_health"]()
+else:
+    runpy.run_path(probe, run_name="__main__")
 PY
 
+cli_connections() {
+    mysql_local --user=root --execute="SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_USER='staging_go' AND PROCESSLIST_DB='staging_go'"
+}
+if [[ $mode == startup ]]; then
+    [[ $(cli_connections) =~ ^[1-9][0-9]*$ ]] || die 'Missing CLI SQL connection'
+fi
+kill -0 "$go_pid" 2>/dev/null || die 'Go exited before SIGTERM'
 rc=0
 stop_child "$go_pid" || rc=$?
 go_pid=
 (( rc == 0 )) || die 'Go did not exit cleanly on SIGTERM'
+if [[ $mode == startup ]]; then
+    [[ $(cli_connections) == 0 ]] || die 'CLI SQL connection remained after shutdown'
+fi
 passed=1

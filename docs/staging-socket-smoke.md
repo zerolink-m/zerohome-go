@@ -14,6 +14,16 @@ scripts/staging/socket-smoke.sh \
   --provenance /absolute/path/schema.provenance
 ```
 
+For the **ordinary CLI startup gate** without application auth secrets, ICE settings or user fixtures, run in a disposable network namespace with only loopback up. Set `REVIEWED_SHA256` to the lowercase SQL digest obtained independently of the files, not a hash computed from the received pair:
+
+```sh
+scripts/staging/socket-smoke.sh --startup-only "$REVIEWED_SHA256" \
+  --disposable-dump /absolute/path/schema.sql \
+  --provenance /absolute/path/schema.provenance
+```
+
+This mode requires the independent digest, sidecar and private import copy to agree. Before inserting the verified revision row, it requires the ordinary binary to exit 1 with the expected missing-revision diagnostic and no listener announcement. With the row restored it checks `/v1/health`, `/v1/version`, and a live CLI database connection via MySQL `performance_schema.threads` (keep instrumentation enabled). It requires a zero exit on SIGTERM within 20 seconds and no remaining CLI connection. This is not the full socket smoke, Compose validation or staging acceptance.
+
 If the verified files are unavailable, stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
 
 ## Produce and verify the input on a separate working host
