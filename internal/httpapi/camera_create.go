@@ -52,7 +52,11 @@ func (s *server) createCameras(r *http.Request, repo cameraCreateRepository, bul
 		return result, err
 	}
 
-	valid, failed, err := s.readCameraCreates(r, bulk)
+	data, partial, err := s.userWriteEnvelope(r)
+	if err != nil {
+		return result, err
+	}
+	valid, failed, err := validateCameraWrites(s, data, bulk, partial, validateNewCamera)
 	if err != nil {
 		return result, err
 	}
@@ -102,16 +106,12 @@ func (s *server) limitCameraWrite(r *http.Request, now time.Time) error {
 	return nil
 }
 
-type cameraCreateFailure struct {
+type cameraWriteFailure struct {
 	Index int    `json:"id"`
 	Error object `json:"error"`
 }
 
-func (s *server) readCameraCreates(r *http.Request, bulk bool) ([]store.NewCamera, []cameraCreateFailure, error) {
-	data, partial, err := s.userWriteEnvelope(r)
-	if err != nil {
-		return nil, nil, err
-	}
+func validateCameraWrites[T any](s *server, data object, bulk, partial bool, validate func(object) (T, object)) ([]T, []cameraWriteFailure, error) {
 	if !bulk {
 		raw, present := data["cam"]
 		if !present {
@@ -121,11 +121,11 @@ func (s *server) readCameraCreates(r *http.Request, bulk bool) ([]store.NewCamer
 		if !ok {
 			return nil, nil, s.authFieldError(invalidFields, "cam", typeError("object", raw))
 		}
-		input, fields := validateNewCamera(props)
+		input, fields := validate(props)
 		if len(fields) != 0 {
 			return nil, nil, s.sessionError("269", invalidFields, object{"fields": fields})
 		}
-		return []store.NewCamera{input}, nil, nil
+		return []T{input}, nil, nil
 	}
 	raw, present := data["cams"]
 	if !present {
@@ -143,13 +143,13 @@ func (s *server) readCameraCreates(r *http.Request, bulk bool) ([]store.NewCamer
 			"error": "too many items", "type": "array", "max_length": store.MaxCameraCreateBulk, "actual_length": len(items),
 		}))
 	}
-	valid := make([]store.NewCamera, 0, len(items))
-	var failed []cameraCreateFailure
+	valid := make([]T, 0, len(items))
+	var failed []cameraWriteFailure
 	for i, raw := range items {
-		var input store.NewCamera
+		var input T
 		var fields, itemError object
 		if props, ok := raw.(object); ok {
-			input, fields = validateNewCamera(props)
+			input, fields = validate(props)
 			if len(fields) == 0 {
 				valid = append(valid, input)
 				continue
@@ -165,7 +165,7 @@ func (s *server) readCameraCreates(r *http.Request, bulk bool) ([]store.NewCamer
 				"items": object{"index": i, "fields": itemError},
 			})
 		}
-		failed = append(failed, cameraCreateFailure{i, object{"error": "Validation error", "fields": fields}})
+		failed = append(failed, cameraWriteFailure{i, object{"error": "Validation error", "fields": fields}})
 	}
 	return valid, failed, nil
 }

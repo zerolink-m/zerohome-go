@@ -14,14 +14,27 @@ import (
 )
 
 var _ cameraPatchRepository = store.Store{}
+var _ cameraBulkPatchRepository = store.Store{}
 
 type stubCameraPatches struct {
 	stubCameraCreates
-	patch      store.CameraPatch
-	patchCalls int
-	changed    bool
-	badOwner   bool
-	patchErr   error
+	patch        store.CameraPatch
+	patchCalls   int
+	changed      bool
+	badOwner     bool
+	patchErr     error
+	batch        []store.CameraPatchItem
+	partial      bool
+	batchResults []store.CameraPatchResult
+}
+
+func (s *stubCameraPatches) PatchCameras(_ context.Context, p store.Principal, items []store.CameraPatchItem, partial bool, now time.Time) ([]store.CameraPatchResult, error) {
+	s.patchCalls++
+	s.batch, s.partial = items, partial
+	if p.UserID != s.p.UserID || p.Role != s.p.Role || now.IsZero() {
+		return nil, errors.New("missing principal or timestamp")
+	}
+	return s.batchResults, s.patchErr
 }
 
 func (s *stubCameraPatches) PatchCamera(_ context.Context, p store.Principal, id int64, patch store.CameraPatch, now time.Time) (store.CameraMetadata, bool, error) {
@@ -75,7 +88,7 @@ func TestCameraPatchWire(t *testing.T) {
 		{name: "unsupported fields with otherwise valid name", path: "/7", body: bad, code: "269", status: 422, fields: []string{"address", "path", "password", "control_password", "protocol", "record_metadata", "owner"}},
 		{name: "non-off or null values", path: "/7", body: flags, code: "269", status: 422, fields: []string{"name", "enabled", "notify", "record", "onvif_enabled", "onvif_snapshot_enabled", "onvif_ptz_enabled"}},
 		{name: "oversize Unicode name", path: "/7", body: `{"data":{"cam":{"name":"` + strings.Repeat("é", 256) + `"}}}`, code: "269", status: 422, fields: []string{"name"}},
-		{name: "bulk remains unwired", path: "/bulk/7,8", body: good, code: "217", status: 404},
+		{name: "bulk requires plural envelope", path: "/bulk/7,8", body: good, code: "269", status: 422, fields: []string{"cams"}},
 		{name: "unrelated path remains unwired", path: "/7/stream", body: good, code: "217", status: 404},
 		{name: "database error is redacted", path: "/7", body: good, code: "332", status: 500, wantPatch: &allOff, repoErr: errors.New("never-return-me")},
 		{name: "foreign owner projection withheld", path: "/7", body: good, code: "332", status: 500, wantPatch: &allOff, badOwner: true},
@@ -128,6 +141,97 @@ func TestCameraPatchWire(t *testing.T) {
 	}
 }
 
+func TestCameraPatchBulkWire(t *testing.T) {
+	const one = `{"data":{"cams":[{}]}}`
+	const two = `{"data":{"cams":[{"name":"new"},{"notify":false}]}}`
+	row := func(id, owner int64) store.CameraPatchResult {
+		return store.CameraPatchResult{ID: id, Camera: store.CameraMetadata{ID: id, Owner: owner, CameraOwnerMetadata: &store.CameraOwnerMetadata{Password: "fixture-password"}}}
+	}
+	missing := store.CameraPatchResult{ID: 8, Err: store.ErrCameraNotFound}
+	foreign := row(8, 9)
+	badID := row(8, 7)
+	badID.Camera.ID = 9
+	name := "new"
+	pair := []store.CameraPatchItem{{ID: 8, Patch: store.CameraPatch{Name: &name}}, {ID: 4, Patch: store.CameraPatch{DisableNotification: true}}}
+	single := []store.CameraPatchItem{{ID: 8}}
+	for _, tc := range []struct {
+		name, path, body, code string
+		status                 int
+		partial, admin, noAuth bool
+		items                  []store.CameraPatchItem
+		results                []store.CameraPatchResult
+		err                    error
+		success, failed        []float64
+	}{
+		{name: "deduplicated IDs, unchanged still edited", path: "8,08,4", body: two, code: "002", status: 200, items: pair, results: []store.CameraPatchResult{row(8, 7), row(4, 7)}, success: []float64{8, 4}},
+		{name: "admin", admin: true, path: "8", body: one, code: "002", status: 200, items: single, results: []store.CameraPatchResult{foreign}, success: []float64{8}},
+		{name: "atomic missing", path: "8,4", body: two, code: "215", status: 404, items: pair, err: store.ErrCameraNotFound},
+		{name: "atomic imported", path: "8", body: one, code: "399", status: 400, items: single, err: store.ErrImportedCameraReadOnly},
+		{name: "atomic guest", path: "8", body: one, code: "189", status: 403, items: single, err: store.ErrCameraNotManageable},
+		{name: "missing auth", path: "8", body: one, code: "177", status: 401, noAuth: true},
+		{name: "bad ID", path: "8,x", body: two, code: "269", status: 422},
+		{name: "length mismatch", path: "8,8", body: two, code: "269", status: 422},
+		{name: "empty", path: "8", body: `{"data":{"cams":[]}}`, code: "073", status: 400},
+		{name: "too many", path: "8", body: `{"data":{"cams":[` + strings.Repeat(`{},`, 100) + `{}]}}`, code: "132", status: 400},
+		{name: "atomic invalid", path: "8,4", body: `{"data":{"cams":[{},{"password":"never-return-me"}]}}`, code: "269", status: 422},
+		{name: "body false overrides query", path: "8,4?partial_allowed=true", body: `{"data":{"cams":[{},{"enabled":1}]},"options":{"partial_allowed":false}}`, code: "269", status: 422},
+		{name: "body true and mixed failures", path: "8,6,4?partial_allowed=false", body: `{"data":{"cams":[{"name":"new"},{"address":"never-return-me"},{"notify":false}]},"options":{"partial_allowed":true}}`, partial: true, code: "004", status: 200, items: pair, results: []store.CameraPatchResult{missing, row(4, 7)}, success: []float64{4}, failed: []float64{8, 6}},
+		{name: "all failed first cause", path: "8,4?partial_allowed=yes", body: two, partial: true, code: "215", status: 404, items: pair, results: []store.CameraPatchResult{missing, {ID: 4, Err: store.ErrCameraNotManageable}}, failed: []float64{8, 4}},
+		{name: "all invalid", path: "8,4?partial_allowed=1", body: `{"data":{"cams":[null,{"name":null}]}}`, code: "269", status: 422, failed: []float64{8, 4}},
+		{name: "foreign projection", path: "8", body: one, code: "332", status: 500, items: single, results: []store.CameraPatchResult{foreign}},
+		{name: "wrong projected ID", path: "8", body: one, code: "332", status: 500, items: single, results: []store.CameraPatchResult{badID}},
+		{name: "short results", path: "8", body: one, code: "332", status: 500, items: single},
+		{name: "reordered results", path: "8,4", body: two, code: "332", status: 500, items: pair, results: []store.CameraPatchResult{row(4, 7), row(8, 7)}},
+		{name: "partial DB failure", path: "8?partial_allowed=on", body: one, partial: true, code: "332", status: 500, items: single, err: errors.New("never-return-me")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &stubCameraPatches{batchResults: tc.results, patchErr: tc.err}
+			repo.p = store.Principal{UserID: 7, Role: "user"}
+			if tc.admin {
+				repo.p.Role = "admin"
+			}
+			h, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth := "Bearer example"
+			if tc.noAuth {
+				auth = ""
+			}
+			w := cameraPatchRequest(h, http.MethodPatch, "/v1/cams/bulk/"+tc.path, tc.body, auth)
+			env := checkSessionItemEnvelope(t, w, tc.status, tc.code)
+			if repo.partial != tc.partial || !reflect.DeepEqual(repo.batch, tc.items) || (tc.items == nil && repo.patchCalls != 0) || (tc.items != nil && repo.patchCalls != 1) {
+				t.Fatalf("unexpected dispatch: calls=%d partial=%v items=%v", repo.patchCalls, repo.partial, repo.batch)
+			}
+			if w.Header().Get("Cache-Control") != "private, no-store" || strings.Contains(w.Body.String(), "never-return-me") || (tc.status != 200 && strings.Contains(w.Body.String(), "fixture-password")) {
+				t.Fatal("cache or redaction failure")
+			}
+			if tc.failed == nil && tc.success == nil {
+				return
+			}
+			cams := env["data"].(object)["cams"]
+			check := func(items any, want []float64) {
+				t.Helper()
+				arr := items.([]any)
+				if len(arr) != len(want) {
+					t.Fatal("incorrect result length")
+				}
+				for i, id := range want {
+					if arr[i].(object)["id"] != id {
+						t.Fatal("wrong camera order")
+					}
+				}
+			}
+			if tc.failed != nil {
+				obj := cams.(object)
+				check(obj["failed"], tc.failed)
+				cams = obj["succeeded"]
+			}
+			check(cams, tc.success)
+		})
+	}
+}
+
 func TestCameraPatchSharesCreateWriteLimit(t *testing.T) {
 	const auth = "Bearer example"
 	const patch = `{"data":{"cam":{}}}`
@@ -143,11 +247,16 @@ func TestCameraPatchSharesCreateWriteLimit(t *testing.T) {
 	if redirect.Code != 307 || redirect.Header().Get("Cursed-Code") != "055" || redirect.Header().Get("Location") != "http://example.com/v1/cams/7?partial_allowed=false" {
 		t.Fatalf("unexpected redirect: %d %v", redirect.Code, redirect.Header())
 	}
+	bulkRedirect := cameraPatchRequest(h, http.MethodPatch, "/v1/cams/bulk/7,8/?partial_allowed=true", patch, auth)
+	if bulkRedirect.Code != 307 || bulkRedirect.Header().Get("Location") != "http://example.com/v1/cams/bulk/7,8?partial_allowed=true" {
+		t.Fatal("bad bulk redirect")
+	}
 	for range 10 {
 		checkSessionItemEnvelope(t, cameraPatchRequest(h, http.MethodPost, "/v1/cams", create, auth), 201, "039")
 		checkSessionItemEnvelope(t, cameraPatchRequest(h, http.MethodPatch, "/v1/cams/7", patch, auth), 200, "007")
 	}
 	checkSessionItemEnvelope(t, cameraPatchRequest(h, http.MethodPatch, "/v1/cams/7", patch, auth), 429, "321")
+	checkSessionItemEnvelope(t, cameraPatchRequest(h, http.MethodPatch, "/v1/cams/bulk/7", `{"data":{"cams":[{}]}}`, auth), 429, "321")
 	checkSessionItemEnvelope(t, cameraPatchRequest(h, http.MethodPost, "/v1/cams", create, auth), 429, "321")
 	if repo.calls != 10 || repo.patchCalls != 10 {
 		t.Fatal("redirect or rate-limited request reached the repository")
