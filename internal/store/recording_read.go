@@ -57,6 +57,10 @@ func (s Store) readRecordingDirectory(ctx context.Context, query string, args ..
 	case enabled.Int64 != 1 || kind.String != "local":
 		return CameraRecordingDirectory{}, ErrRecordingNotConfigured
 	}
+	return localRecordingDirectory(raw)
+}
+
+func localRecordingDirectory(raw []byte) (CameraRecordingDirectory, error) {
 	var meta struct {
 		Local struct {
 			Path string `json:"path"`
