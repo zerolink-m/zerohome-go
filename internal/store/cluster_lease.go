@@ -47,7 +47,7 @@ func readClusterLeaseDBTime(ctx context.Context, tx *sql.Tx) (int64, error) {
 }
 
 func (s ClusterLeaseDBClock) TryAcquireClusterLease(ctx context.Context, function string, resourceID int64, nodeID, holder string, ttl int64) (*ClusterLease, error) {
-	return s.Store.tryAcquireClusterLease(ctx, function, resourceID, nodeID, holder, ttl, readClusterLeaseDBTime, 0)
+	return s.Store.tryAcquireClusterLease(ctx, function, resourceID, nodeID, holder, ttl, readClusterLeaseDBTime, 0, false)
 }
 
 // RenewClusterLease returns the updated token with the actual persisted expiry,
@@ -102,10 +102,10 @@ func (s Store) TryAcquireClusterLease(ctx context.Context, function string, reso
 	if !validClusterLeaseTTL(ttl, now) {
 		return nil, ErrInvalidClusterLease
 	}
-	return s.tryAcquireClusterLease(ctx, function, resourceID, nodeID, holder, ttl, fixedClusterLeaseTime(now), 0)
+	return s.tryAcquireClusterLease(ctx, function, resourceID, nodeID, holder, ttl, fixedClusterLeaseTime(now), 0, false)
 }
 
-func (s Store) tryAcquireClusterLease(ctx context.Context, function string, resourceID int64, nodeID, holder string, ttl int64, clock clusterLeaseClock, heartbeat int64) (*ClusterLease, error) {
+func (s Store) tryAcquireClusterLease(ctx context.Context, function string, resourceID int64, nodeID, holder string, ttl int64, clock clusterLeaseClock, heartbeat int64, requireReady bool) (*ClusterLease, error) {
 	if !validClusterLeaseIdentity(function, resourceID, nodeID, holder) || ttl <= 0 {
 		return nil, ErrInvalidClusterLease
 	}
@@ -114,7 +114,7 @@ func (s Store) tryAcquireClusterLease(ctx context.Context, function string, reso
 		// A reservation is not authority for a stale receiver to start work.
 		var now int64
 		var err error
-		if heartbeat > 0 && row != nil && row.recipient.Valid && row.recipient.String == nodeID {
+		if requireReady || (heartbeat > 0 && row != nil && row.recipient.Valid && row.recipient.String == nodeID) {
 			var ready bool
 			now, ready, err = cameraReceiverTime(ctx, tx, function, nodeID, heartbeat)
 			if !ready {

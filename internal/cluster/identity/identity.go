@@ -1,12 +1,12 @@
 // Package identity reads and provisions the local cluster node identity format
 // used by ZeroHome 5.5.2 (Python revision 2d9667fa5862e34a8cf7240a017bc40a61cc5a61).
 // It does not choose a default path, consult bootstrap environment variables,
-// cache identity, or perform registration or persist its completion.
+// cache identity, or perform database registration.
 //
 // File operations require an explicit absolute, clean identity file path with an
 // existing parent directory trusted by the caller. On Linux they reject symlinks
 // in the entire path and nonregular identity files. New files are mode 0600;
-// existing file permissions are preserved. Reads are capped at 4 KiB, and malformed
+// pending records are replaced only on explicit registration. Reads are capped at 4 KiB, and malformed
 // JSON objects and non-string node IDs are rejected rather than used as legacy IDs.
 // Storage requires procfs and openat2; provisioning also requires a filesystem
 // supporting O_TMPFILE, hard links and directory fsync.
@@ -46,7 +46,7 @@ type Identity struct {
 // to a requested ID, hostname, or generated value. A missing file or parent is
 // reported as an error matching fs.ErrNotExist.
 func Read(path string) (Identity, error) {
-	if !validPath(path) {
+	if !ValidPath(path) {
 		return Identity{}, ErrPath
 	}
 	return read(path)
@@ -58,13 +58,14 @@ func Read(path string) (Identity, error) {
 // Concurrent provisioners adopt the winner. Errors after publication can leave
 // the identity in place; a retry returns it, without allocating a replacement.
 func Provision(path, requestedID string) (Identity, error) {
-	if !validPath(path) {
+	if !ValidPath(path) {
 		return Identity{}, ErrPath
 	}
 	return provision(path, requestedID)
 }
 
-func validPath(path string) bool {
+// ValidPath checks the path syntax without opening the filesystem.
+func ValidPath(path string) bool {
 	return filepath.IsAbs(path) && path != string(filepath.Separator) &&
 		filepath.Clean(path) == path && !strings.ContainsRune(path, 0)
 }
@@ -124,4 +125,14 @@ func SafeNodeDirName(nodeID string) string {
 		return "node"
 	}
 	return truncate(name, maxID)
+}
+
+// MarkRegistered replaces a pending record only after registration committed.
+// As with provisioning, the caller must trust the directory and must exclusively
+// control this identity during registration. Legacy records remain untouched.
+func MarkRegistered(path string, expected Identity) error {
+	if !ValidPath(path) {
+		return ErrPath
+	}
+	return markRegistered(path, expected)
 }

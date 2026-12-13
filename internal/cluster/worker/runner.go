@@ -174,8 +174,10 @@ func (r *Runner) RunWithRelease(ctx context.Context, key Key, hooks Hooks, relea
 	released := launch(&db, releaseCtx, func(ctx context.Context) (bool, error) {
 		return release(ctx, lease)
 	})
-	if _, err := await(releaseCtx, released); err != nil {
+	if ok, err := await(releaseCtx, released); err != nil {
 		return errors.Join(cause, fmt.Errorf("release cluster lease: %w", err))
+	} else if !ok {
+		return errors.Join(cause, ErrLeaseLost)
 	}
 	return cause
 }

@@ -52,28 +52,34 @@ const lockClusterNode = `SELECT node_id, started_at, heartbeat_at, JSON_TYPE(con
 
 var clusterNodeVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}$`)
 
+// Validate checks a proposed registration before provisioning an identity.
+func (advertised ClusterNodeAdvertisement) Validate(nodeID string) error {
+	if !validClusterLeaseString(nodeID, 64) || strings.TrimSpace(nodeID) != nodeID ||
+		strings.ContainsFunc(nodeID, unicode.IsControl) || !clusterNodeVersion.MatchString(advertised.Version) {
+		return ErrInvalidClusterNode
+	}
+	if addr := strings.TrimSpace(advertised.Address); addr != "" && (!validClusterLeaseString(addr, 255) || !safeClusterAddress(addr)) {
+		return ErrInvalidClusterNode
+	}
+	for key := range advertised.Capabilities {
+		if !publicNodeCapability(key) {
+			return ErrInvalidClusterNode
+		}
+	}
+	return nil
+}
+
 func (s Store) writeClusterNode(ctx context.Context, local identity.Identity, advertised ClusterNodeAdvertisement, startedAt *int64, now int64) error {
-	if !validClusterLeaseString(local.NodeID, 64) || strings.TrimSpace(local.NodeID) != local.NodeID ||
-		strings.ContainsFunc(local.NodeID, unicode.IsControl) ||
-		now < 0 || (startedAt != nil && (local.Pending || *startedAt < 0 || *startedAt > now)) ||
-		!clusterNodeVersion.MatchString(advertised.Version) {
+	if advertised.Validate(local.NodeID) != nil || now < 0 || (startedAt != nil && (local.Pending || *startedAt < 0 || *startedAt > now)) {
 		return ErrInvalidClusterNode
 	}
 	var address any
 	if addr := strings.TrimSpace(advertised.Address); addr != "" {
-		if !validClusterLeaseString(addr, 255) || !safeClusterAddress(addr) {
-			return ErrInvalidClusterNode
-		}
 		address = addr
 	}
 	caps := advertised.Capabilities
 	if caps == nil {
 		caps = map[string]bool{}
-	}
-	for key := range caps {
-		if !publicNodeCapability(key) {
-			return ErrInvalidClusterNode
-		}
 	}
 	// Encoding a map with string keys and boolean values cannot fail.
 	rawCaps, _ := json.Marshal(caps)
@@ -151,4 +157,30 @@ func (s Store) clusterNodeTransaction(ctx context.Context, local identity.Identi
 	// A locked, matched row can be unchanged on a same-second repeat. Do not
 	// use RowsAffected to decide success or missingness.
 	return tx.Commit()
+}
+
+// ClusterCameraIDs returns authoritative selections for enabled camera workers
+// only. A successful empty query is distinct from a missing selector.
+func (s Store) ClusterCameraIDs(ctx context.Context, enabled map[string]bool) (map[string][]int64, error) {
+	if !enabled["ingest"] && !enabled["motion"] {
+		return nil, nil
+	}
+	if s.DB == nil {
+		return nil, ErrNoDB
+	}
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	ids := make(map[string][]int64)
+	for function, query := range map[string]string{"ingest": clusterIngestIDs, "motion": clusterMotionIDs} {
+		if enabled[function] {
+			ids[function], err = readClusterWanted(ctx, tx, query)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return ids, tx.Commit()
 }

@@ -59,31 +59,14 @@ func provision(path, requestedID string) (Identity, error) {
 		value = truncate(host, 52) + "-" + hex.EncodeToString(suffix[:])
 	}
 
-	// Stage an unnamed inode: nothing to clean up after a crash, and no
-	// temporary pathname that another process can replace before publication.
-	fd, err := unix.Openat(dir, ".", unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
+	file, err := stage(dir, value, "pending")
 	if err != nil {
-		return Identity{}, fmt.Errorf("stage node identity: %w", err)
+		return Identity{}, err
 	}
-	file := os.NewFile(uintptr(fd), "staged node identity")
 	defer file.Close()
-	if err := unix.Fchmod(fd, 0600); err != nil {
-		return Identity{}, fmt.Errorf("set node identity permissions: %w", err)
-	}
-	record := struct {
-		NodeID string `json:"node_id"`
-		State  string `json:"state"`
-	}{NodeID: value, State: "pending"}
-	if err := json.NewEncoder(file).Encode(record); err != nil {
-		return Identity{}, fmt.Errorf("write node identity: %w", err)
-	}
-	if err := file.Sync(); err != nil {
-		return Identity{}, fmt.Errorf("sync node identity: %w", err)
-	}
-
 	// The procfs descriptor form works without CAP_DAC_READ_SEARCH. linkat
 	// fails if anything is already at name; it never replaces the winner.
-	if err := unix.Linkat(unix.AT_FDCWD, fdPath(fd), dir, name, unix.AT_SYMLINK_FOLLOW); err != nil {
+	if err := unix.Linkat(unix.AT_FDCWD, fdPath(int(file.Fd())), dir, name, unix.AT_SYMLINK_FOLLOW); err != nil {
 		if !errors.Is(err, unix.EEXIST) {
 			return Identity{}, fmt.Errorf("publish node identity: %w", err)
 		}
@@ -157,3 +140,65 @@ func syncParent(dir int, id Identity) (Identity, error) {
 }
 
 func fdPath(fd int) string { return fmt.Sprintf("/proc/self/fd/%d", fd) }
+
+func stage(dir int, value, state string) (out *os.File, err error) {
+	// Stage an unnamed inode: nothing to clean up after a crash, and no
+	// temporary pathname that another process can replace before publication.
+	fd, err := unix.Openat(dir, ".", unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("stage node identity: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "staged node identity")
+	defer func() {
+		if err != nil {
+			file.Close()
+		}
+	}()
+	if err := unix.Fchmod(fd, 0600); err != nil {
+		return nil, fmt.Errorf("set node identity permissions: %w", err)
+	}
+	record := struct {
+		NodeID string `json:"node_id"`
+		State  string `json:"state"`
+	}{NodeID: value, State: state}
+	if err := json.NewEncoder(file).Encode(record); err != nil {
+		return nil, fmt.Errorf("write node identity: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return nil, fmt.Errorf("sync node identity: %w", err)
+	}
+
+	return file, nil
+}
+
+func markRegistered(path string, expected Identity) error {
+	dir, name, err := openParent(path, unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	current, err := readAt(dir, name)
+	if err != nil {
+		return err
+	}
+	if current != expected {
+		return ErrRecord
+	}
+	if !current.Pending {
+		return nil
+	}
+	file, err := stage(dir, current.NodeID, "registered")
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	tmp := ".registered-" + rand.Text()
+	if err := unix.Linkat(unix.AT_FDCWD, fdPath(int(file.Fd())), dir, tmp, unix.AT_SYMLINK_FOLLOW); err != nil {
+		return err
+	}
+	if err := unix.Renameat(dir, tmp, dir, name); err != nil {
+		unix.Unlinkat(dir, tmp, 0)
+		return err
+	}
+	return unix.Fsync(dir)
+}

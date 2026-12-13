@@ -138,7 +138,8 @@ func (r *Runner) renew(ctx context.Context, db *operations, token store.ClusterL
 		if err != nil {
 			return grant{}, err
 		}
-		if lease == nil {
+		if lease == nil || lease.Function != token.Function || lease.ResourceID != token.ResourceID ||
+			lease.OwnerNodeID != token.OwnerNodeID || lease.Holder != token.Holder || lease.Generation != token.Generation {
 			return grant{}, ErrLeaseLost
 		}
 		return grant{lease: *lease, sent: sent}, nil

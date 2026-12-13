@@ -258,7 +258,7 @@ func (s ClusterLeaseDBClock) TryAcquireCameraLease(ctx context.Context, function
 	if !cameraHandoffFunction(function) || id <= 0 || heartbeat <= 0 || heartbeat > math.MaxInt64/2 {
 		return nil, ErrInvalidCameraHandoff
 	}
-	return s.Store.tryAcquireClusterLease(ctx, function, id, node, holder, ttl, readClusterLeaseDBTime, heartbeat)
+	return s.Store.tryAcquireClusterLease(ctx, function, id, node, holder, ttl, readClusterLeaseDBTime, heartbeat, false)
 }
 
 // Sample the assignment and receiver fences at one DB time, after lock waits.
@@ -296,4 +296,16 @@ func cameraReceiverTime(ctx context.Context, tx *sql.Tx, function, receiver stri
 	}
 	now, err := readClusterLeaseDBTime(ctx, tx)
 	return now, err == nil && seen >= now-2*heartbeat && started <= now-heartbeat, err
+}
+
+// ClusterNodeLeases additionally fences ordinary camera claims on a fresh
+// heartbeat, advertised capability and available capacity. Like reservation
+// consumption this requires at least one heartbeat after registration.
+type ClusterNodeLeases struct{ ClusterLeaseDBClock }
+
+func (s ClusterNodeLeases) TryAcquireCameraLease(ctx context.Context, function string, id int64, node, holder string, ttl, heartbeat int64) (*ClusterLease, error) {
+	if !cameraHandoffFunction(function) || id <= 0 || heartbeat <= 0 || heartbeat > math.MaxInt64/2 {
+		return nil, ErrInvalidCameraHandoff
+	}
+	return s.Store.tryAcquireClusterLease(ctx, function, id, node, holder, ttl, readClusterLeaseDBTime, heartbeat, true)
 }
