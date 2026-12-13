@@ -50,6 +50,8 @@ type ProcessOptions struct {
 // private temporary output. It does not own the Hub or restart itself.
 type Process struct {
 	run    *Run
+	source ingest.Generation
+	ctx    context.Context
 	dir    string
 	cancel context.CancelFunc
 	ready  chan struct{}
@@ -62,10 +64,17 @@ type Process struct {
 // run, not just startup. WaitReady checks for the first complete playlist;
 // Wait waits for exit, reaping and scratch cleanup. Reuse t across restarts.
 func StartProcess(ctx context.Context, t *Timeline, hub *ingest.Hub, opts ProcessOptions) (*Process, error) {
+	if hub == nil {
+		return nil, ErrProcessStart
+	}
+	return startGeneration(ctx, t, hub, hub.Generation(), opts)
+}
+
+func startGeneration(ctx context.Context, t *Timeline, hub *ingest.Hub, source ingest.Generation, opts ProcessOptions) (*Process, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if t == nil || hub == nil || t.window <= 0 || t.window > math.MaxInt32 ||
+	if t == nil || t.window <= 0 || t.window > math.MaxInt32 ||
 		opts.SegmentDuration < 0 || opts.ReadyTimeout < 0 || opts.StallTimeout < 0 {
 		return nil, ErrProcessStart
 	}
@@ -114,8 +123,12 @@ func StartProcess(ctx context.Context, t *Timeline, hub *ingest.Hub, opts Proces
 		return nil, fmt.Errorf("%w: %w", ErrProcessStart, err)
 	}
 	defer input.Close() // the child gets its own descriptor
+	sub, ok := hub.SubscribeGeneration(source.ID)
+	if !ok {
+		_ = writer.Close()
+		return nil, ingest.ErrStaleProducer
+	}
 	procCtx, cancel := context.WithCancel(ctx)
-	sub := hub.Subscribe(true)
 	defer func() {
 		if !started {
 			cancel()
@@ -150,7 +163,7 @@ func StartProcess(ctx context.Context, t *Timeline, hub *ingest.Hub, opts Proces
 		}
 		return nil, fmt.Errorf("%w: %w", ErrProcessStart, err)
 	}
-	p := &Process{run: run, dir: dir, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
+	p := &Process{run: run, source: source, ctx: procCtx, dir: dir, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
 	started = true
 	go p.supervise(procCtx, cmd, sub, writer, opts)
 	return p, nil
@@ -190,6 +203,28 @@ func (p *Process) Stop() error {
 	return p.Wait()
 }
 
+// live fences reads immediately on source loss or cancellation, before the
+// child has finished draining and the timeline can safely be released.
+func (p *Process) live() bool {
+	select {
+	case <-p.source.Ended:
+		return false
+	default:
+		return p.ctx.Err() == nil
+	}
+}
+
+// Playlist never returns a later run's snapshot, even after timeline reuse.
+func (p *Process) Playlist() string {
+	t := p.run.timeline
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active != p.run || !p.live() {
+		return ""
+	}
+	return t.playlist
+}
+
 // OpenSegment opens an exactly matching retained regular file from this run
 // only, without following symlinks. A concurrent eviction or stop can return
 // os.ErrNotExist. The caller closes the file; it may remain readable after unlink.
@@ -223,7 +258,7 @@ func (p *Process) OpenSegment(name string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 || st.Nlink > 1 {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size <= 0 || st.Nlink > 1 || !p.live() {
 		_ = unix.Close(fd)
 		return nil, os.ErrNotExist
 	}
@@ -237,7 +272,7 @@ func (p *Process) supervise(ctx context.Context, cmd *exec.Cmd, sub *ingest.Subs
 	go func() {
 		feed <- feedProcess(ctx, sub, writer)
 	}()
-	p.err = p.monitor(ctx, exit, feed, writer, opts)
+	p.err = p.monitor(ctx, exit, feed, sub, writer, opts)
 	// Invalidate the playlist before deleting files. Keep the timeline reserved
 	// until the child and feeder have stopped, as enforced by monitor.
 	p.run.Stop()
@@ -247,7 +282,7 @@ func (p *Process) supervise(ctx context.Context, cmd *exec.Cmd, sub *ingest.Subs
 	close(p.done)
 }
 
-func (p *Process) monitor(ctx context.Context, exit, feed <-chan error, writer *os.File, opts ProcessOptions) error {
+func (p *Process) monitor(ctx context.Context, exit, feed <-chan error, sub *ingest.Subscription, writer *os.File, opts ProcessOptions) error {
 	defer func() {
 		p.cancel()
 		_ = writer.Close() // also unblocks a pending write
@@ -268,6 +303,8 @@ func (p *Process) monitor(ctx context.Context, exit, feed <-chan error, writer *
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-p.source.Ended:
+			return fmt.Errorf("%w: %w", ErrProcessInput, sub.Err())
 		case err := <-exit:
 			exit = nil
 			if ctx.Err() != nil {

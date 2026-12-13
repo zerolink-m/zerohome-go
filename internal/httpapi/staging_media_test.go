@@ -163,7 +163,7 @@ func TestStagingMediaRoutesReadOnePrestartedGeneration(t *testing.T) {
 }
 
 func TestStagingMediaFailsClosedWhenARunExits(t *testing.T) {
-	for _, reason := range []string{"ingest exits", "HLS exits", "parent canceled"} {
+	for _, reason := range []string{"ingest exits", "HLS exits", "generation replaced", "parent canceled"} {
 		t.Run(reason, func(t *testing.T) {
 			parent, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -185,6 +185,9 @@ func TestStagingMediaFailsClosedWhenARunExits(t *testing.T) {
 			t.Cleanup(m.Close)
 			if reason == "parent canceled" {
 				cancel()
+			}
+			if reason == "generation replaced" {
+				m.stream.hub.Reset(nil) // runner still alive: only pinned HLS can fail this runtime closed
 			}
 			select {
 			case <-m.done:

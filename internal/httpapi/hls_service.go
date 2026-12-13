@@ -27,7 +27,7 @@ type scratchHLSService struct {
 
 type scratchHLSCamera struct {
 	timeline *hls.Timeline
-	process  *hls.Process
+	process  *hls.Supervisor
 	stopping bool
 }
 
@@ -43,9 +43,13 @@ func newScratchHLSService(parent context.Context, window, retain int, opts hls.P
 	}
 }
 
-// Start manages one run for id without waiting for readiness. Explicit restarts
-// reuse the camera timeline but must wait until the previous run is reaped.
-func (s *scratchHLSService) Start(id int64, hub *ingest.Hub) (*hls.Process, error) {
+// Start follows replacements on this camera's hub until stopped or retries
+// are exhausted. Explicit restarts reuse the camera timeline after cleanup.
+func (s *scratchHLSService) Start(id int64, hub *ingest.Hub) (*hls.Supervisor, error) {
+	return s.start(id, hub, true)
+}
+
+func (s *scratchHLSService) start(id int64, hub *ingest.Hub, follow bool) (*hls.Supervisor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ctx.Err(); err != nil {
@@ -68,7 +72,7 @@ func (s *scratchHLSService) Start(id int64, hub *ingest.Hub) (*hls.Process, erro
 			return nil, hls.ErrActive
 		}
 	}
-	process, err := hls.StartProcess(s.ctx, camera.timeline, hub, s.opts)
+	process, err := hls.StartSupervisor(s.ctx, camera.timeline, hub, s.opts, follow)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +102,7 @@ func (s *scratchHLSService) Close() {
 	s.cancel()
 	// Synchronize with any Start that already passed the cancellation check.
 	s.mu.RLock()
-	processes := make([]*hls.Process, 0, len(s.cameras))
+	processes := make([]*hls.Supervisor, 0, len(s.cameras))
 	for _, camera := range s.cameras {
 		processes = append(processes, camera.process)
 	}
@@ -115,7 +119,7 @@ func (s *scratchHLSService) Playlist(ctx context.Context, id int64) (string, err
 	if err != nil {
 		return "", err
 	}
-	body := camera.timeline.Playlist()
+	body := camera.process.Playlist()
 	if body == "" {
 		return "", fs.ErrNotExist
 	}
