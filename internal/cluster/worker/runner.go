@@ -84,7 +84,13 @@ func New(repo Repository, cfg Config) (*Runner, error) {
 // missed renewal deadline instead lets the lease expire. If stop cannot be
 // confirmed, this Runner refuses to start the same key again.
 func (r *Runner) Run(ctx context.Context, key Key, hooks Hooks) error {
-	if key.Function == "" || hooks.Start == nil || hooks.Stop == nil {
+	return r.RunWithRelease(ctx, key, hooks, r.repo.ReleaseClusterLease)
+}
+
+// RunWithRelease uses a stricter release fence for planned drains. The callback
+// must fence on the complete lease token; it runs only after a confirmed stop.
+func (r *Runner) RunWithRelease(ctx context.Context, key Key, hooks Hooks, release func(context.Context, store.ClusterLease) (bool, error)) error {
+	if release == nil || key.Function == "" || hooks.Start == nil || hooks.Stop == nil {
 		return errors.New("invalid cluster worker key or hooks")
 	}
 	if err := ctx.Err(); err != nil {
@@ -166,7 +172,7 @@ func (r *Runner) Run(ctx context.Context, key Key, hooks Hooks) error {
 	releaseCtx, cancel := context.WithTimeout(cleanup, r.cfg.RenewInterval)
 	defer cancel()
 	released := launch(&db, releaseCtx, func(ctx context.Context) (bool, error) {
-		return r.repo.ReleaseClusterLease(ctx, lease)
+		return release(ctx, lease)
 	})
 	if _, err := await(releaseCtx, released); err != nil {
 		return errors.Join(cause, fmt.Errorf("release cluster lease: %w", err))

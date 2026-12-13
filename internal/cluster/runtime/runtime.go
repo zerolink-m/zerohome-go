@@ -24,7 +24,7 @@ var ErrRunning = errors.New("cluster runtime already running")
 // missing CameraIDs entry is unknown (leave existing workers alone), whereas
 // a present empty entry is authoritative (stop all its workers).
 // Camera IDs must already reflect any caller-applied placement policy. This
-// runtime does not apply the advisory camera rebalance/handoff plan.
+// runtime only requests and drains reservations when explicitly enabled.
 type Snapshot struct {
 	Enabled   map[string]bool
 	CameraIDs map[string][]int64
@@ -40,6 +40,10 @@ type Config struct {
 	Worker          worker.Config
 	Interval        time.Duration // Delay after each reconciliation pass.
 	SnapshotTimeout time.Duration
+	// HandoffHeartbeatInterval opts into camera reservations and voluntary
+	// drains. Use the cluster heartbeat period in whole seconds; zero disables.
+	// Requires a handoff-capable repository and authoritative camera selections.
+	HandoffHeartbeatInterval time.Duration
 	// OnError, if set, observes snapshot and worker errors serially. It must
 	// return promptly, including during shutdown. Lease refusal is not an error.
 	OnError func(error)
@@ -48,6 +52,7 @@ type Config struct {
 // Runtime owns one lease runner. Construct it with New and do not copy it.
 type Runtime struct {
 	runner   *worker.Runner
+	handoffs *handoffRepo
 	cfg      Config
 	snapshot SnapshotFunc
 	hooks    map[string]worker.Hooks
@@ -67,14 +72,24 @@ func New(repo worker.Repository, cfg Config, snapshot SnapshotFunc, hooks map[st
 			return nil, fmt.Errorf("invalid cluster runtime hooks for %q", function)
 		}
 	}
+	var handoffs *handoffRepo
+	if heartbeat := cfg.HandoffHeartbeatInterval; heartbeat != 0 {
+		db, ok := repo.(handoffStore)
+		if !ok || heartbeat < time.Second || heartbeat%time.Second != 0 {
+			return nil, errors.New("invalid cluster runtime camera handoff configuration")
+		}
+		handoffs = &handoffRepo{db, int64(heartbeat / time.Second)}
+		repo = handoffs
+	}
 	runner, err := worker.New(repo, cfg.Worker)
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{runner: runner, cfg: cfg, snapshot: snapshot, hooks: maps.Clone(hooks)}, nil
+	return &Runtime{runner: runner, handoffs: handoffs, cfg: cfg, snapshot: snapshot, hooks: maps.Clone(hooks)}, nil
 }
 
 type job struct {
+	cameraJob
 	cancel context.CancelFunc
 	done   chan struct{}
 	err    error // Read only after done closes.
@@ -178,6 +193,13 @@ func (r *Runtime) reconcile(ctx context.Context, jobs map[worker.Key]*job) {
 			r.report(fmt.Errorf("cluster runtime has no hooks for %q", sel.Function))
 			continue
 		}
+		camera := r.handoffs != nil && isCamera(sel.Function)
+		if camera && ok && len(sel.Wanted) > 0 {
+			if err := r.reconcileHandoffs(ctx, sel, jobs); err != nil {
+				r.report(fmt.Errorf("cluster runtime %s handoff: %w", sel.Function, err))
+				continue
+			}
+		}
 		for _, id := range sel.Missing {
 			if ctx.Err() != nil {
 				return
@@ -188,7 +210,11 @@ func (r *Runtime) reconcile(ctx context.Context, jobs map[worker.Key]*job) {
 			jobs[key] = j
 			go func() {
 				defer close(j.done)
-				j.err = r.runner.Run(jobCtx, key, hooks)
+				if camera {
+					j.err = r.runCamera(jobCtx, key, hooks, j)
+				} else {
+					j.err = r.runner.Run(jobCtx, key, hooks)
+				}
 			}()
 		}
 	}
