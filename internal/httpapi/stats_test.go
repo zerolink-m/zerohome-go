@@ -50,7 +50,7 @@ func TestStatsRoutes(t *testing.T) {
 			switch path {
 			case "system":
 				cpu, ok := section["cpu_percent"].(float64)
-				if !ok || cpu < 0 || cpu > 100 || section["uptime_seconds"] != float64(37) {
+				if _, present := section["cpu_percent"]; !present || (section["cpu_percent"] != nil && !ok) || cpu < 0 || cpu > 100 || section["uptime_seconds"] != float64(37) {
 					t.Fatalf("unexpected process stats: %#v", section)
 				}
 				assertSessionItemJSON(t, section["disk"], `{}`)
@@ -61,9 +61,9 @@ func TestStatsRoutes(t *testing.T) {
 					t.Fatalf("unexpected runtime memory stats: %#v", section["memory"])
 				}
 			case "streams":
-				assertSessionItemJSON(t, section, `{"active_streams":{"hls":0,"webrtc":0,"legacy":0,"fmp4":2,"total":2},"total_clients":2}`)
+				assertSessionItemJSON(t, section, `{"active_streams":{"hls":null,"webrtc":null,"legacy":null,"fmp4":2,"total":2},"total_clients":2}`)
 			case "errors":
-				assertSessionItemJSON(t, section, `{"errors_by_type":{},"http_4xx":0,"http_5xx":0,"rtsp_failures":0,"onvif_failures":0}`)
+				assertSessionItemJSON(t, section, `{"errors_by_type":{},"http_4xx":0,"http_5xx":0,"rtsp_failures":null,"onvif_failures":null}`)
 			case "performance":
 				assertSessionItemJSON(t, section["snapshots"], `{}`)
 				endpoints := section["endpoints"].(map[string]any)
@@ -74,7 +74,13 @@ func TestStatsRoutes(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"", "?period=1", "?period=invalid&period=168.0", "/cameras", "/recordings", "/motion", "/motion?period=1_2", "/users"} {
+	env := checkSessionItemEnvelope(t, request(statsPath), http.StatusOK, "000")
+	for _, key := range []string{"users", "cameras", "motion", "recordings"} {
+		if value, present := env["data"].(map[string]any)[key]; !present || value != nil {
+			t.Fatalf("expected explicit null for %s: %v", key, env)
+		}
+	}
+	for _, path := range []string{"/cameras", "/recordings", "/motion", "/motion?period=1_2", "/users"} {
 		env := checkSessionItemEnvelope(t, request("/v1/stats"+path), http.StatusNotImplemented, "353")
 		assertSessionItemJSON(t, env["data"], `{}`)
 	}
@@ -158,6 +164,53 @@ func (s *statsStub) ReadMotionStats(_ context.Context, _ store.Principal, since 
 		TotalEvents: 2, EventsByObject: map[string]int64{"person": 1, "car": 1}, AvgConfidence: 0.826,
 		LicensePlatesDetected: 1, TopCameras: []store.MotionCameraStats{{CameraID: 2, Events: 2}},
 	}, s.err
+}
+
+func TestAggregateStats(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	repo := &statsStub{}
+	repo.p = store.Principal{UserID: 8, Role: "user"}
+	s, err := newServer("", func() time.Time { return now }, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(query, token string) *httptest.ResponseRecorder {
+		return statsRequest(s, http.MethodGet, statsPath+query, token)
+	}
+	checkSessionItemEnvelope(t, request("?period=bad", ""), http.StatusUnauthorized, "177")
+	checkSessionItemEnvelope(t, request("?period=bad", "example"), http.StatusForbidden, "186")
+	repo.p.Role = "admin"
+	checkSessionItemEnvelope(t, request("?period=0", "example"), http.StatusBadRequest, "066")
+	if len(repo.calls) != 0 {
+		t.Fatalf("queries before admin and period checks: %v", repo.calls)
+	}
+	s.stats.activeFMP4.Add(3)
+	for query, hours := range map[string]int{"": 24, "?period=1": 1, "?period=invalid&period=168.0": 168} {
+		repo.calls = nil
+		w := request(query, "secret_token")
+		env := checkSessionItemEnvelope(t, w, http.StatusOK, "000")
+		data := env["data"].(map[string]any)
+		if len(data) != 8 || w.Header().Get("Cursed-Stats-Scope") != "mixed" || w.Header().Get("Cache-Control") != "private, no-store" || strings.Contains(w.Body.String(), "secret_token") {
+			t.Fatalf("unexpected aggregate: %s %v", w.Body, w.Header())
+		}
+		if strings.Join(repo.calls, ",") != "cameras,motion,users" || repo.now != now || repo.since != now.Add(-time.Duration(hours)*time.Hour) {
+			t.Fatalf("unexpected queries: %v %v %v", repo.calls, repo.now, repo.since)
+		}
+		if data["system"].(map[string]any)["uptime_seconds"] != 0.0 || data["streams"].(map[string]any)["total_clients"] != 3.0 || data["errors"].(map[string]any)["http_4xx"] != 3.0 || data["performance"].(map[string]any)["endpoints"] == nil {
+			t.Fatalf("unexpected process data: %v", data)
+		}
+		motion := data["motion"].(map[string]any)
+		if motion["period_hours"] != float64(hours) || motion["avg_confidence"] != 0.83 || data["cameras"].(map[string]any)["total"] != 7.0 || data["users"].(map[string]any)["total_users"] != 9.0 || data["recordings"] != nil {
+			t.Fatalf("unexpected database or recording data: %v", data)
+		}
+	}
+	repo.err = errors.New("secret_driver_message")
+	w := request("", "example")
+	env := checkSessionItemEnvelope(t, w, http.StatusInternalServerError, "332")
+	assertSessionItemJSON(t, env["data"], `{}`)
+	if strings.Contains(w.Body.String(), "secret_driver_message") || w.Header().Get("Cursed-Stats-Scope") != "" {
+		t.Fatalf("unexpected error: %s %v", w.Body, w.Header())
+	}
 }
 
 func TestDatabaseStatsRoutes(t *testing.T) {
@@ -259,7 +312,7 @@ func TestStatsMiddlewareDoesNotExposeRawPathsOrQuery(t *testing.T) {
 	statsRequest(s, http.MethodGet, "/v1/health?token=secret_query", "")
 	w := statsRequest(s, http.MethodGet, "/v1/stats/errors", "example")
 	env := checkSessionItemEnvelope(t, w, http.StatusOK, "000")
-	assertSessionItemJSON(t, env["data"], `{"errors":{"errors_by_type":{"HTTP 404":1},"http_4xx":1,"http_5xx":0,"rtsp_failures":0,"onvif_failures":0}}`)
+	assertSessionItemJSON(t, env["data"], `{"errors":{"errors_by_type":{"HTTP 404":1},"http_4xx":1,"http_5xx":0,"rtsp_failures":null,"onvif_failures":null}}`)
 	w = statsRequest(s, http.MethodGet, "/v1/stats/performance", "example")
 	checkSessionItemEnvelope(t, w, http.StatusOK, "000")
 	body := w.Body.String()

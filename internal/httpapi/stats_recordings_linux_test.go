@@ -13,7 +13,7 @@ import (
 )
 
 type recordingStatsStub struct {
-	stubSessions
+	statsStub
 	root string
 	err  error
 }
@@ -59,14 +59,22 @@ func TestRecordingStatsRoute(t *testing.T) {
 	if repo.root != root || w.Header().Get("Cursed-Stats-Scope") != "local" || w.Header().Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("unexpected scope: %v", w.Header())
 	}
+	w = statsRequest(s, http.MethodGet, statsPath+"?path=secret_override&root=secret_override", "example")
+	env = checkSessionItemEnvelope(t, w, http.StatusOK, "000")
+	assertSessionItemJSON(t, env["data"].(map[string]any)["recordings"], `{"total_recordings":1,"total_size_bytes":134217728,"total_size_gb":0.12}`)
+	if repo.root != root || strings.Contains(w.Body.String(), root) || strings.Contains(w.Body.String(), "secret_override") {
+		t.Fatalf("unsafe recording path handling: %s", w.Body)
+	}
 	for _, failure := range []error{errors.New(root), nil} {
 		repo.err = failure
 		s.recordingRoot = root + "/missing"
-		w = statsRequest(s, http.MethodGet, path, "example")
-		env = checkSessionItemEnvelope(t, w, http.StatusInternalServerError, "332")
-		assertSessionItemJSON(t, env["data"], `{}`)
-		if strings.Contains(w.Body.String(), root) || w.Header().Get("Cursed-Stats-Scope") != "" {
-			t.Fatalf("leaked error: %s", w.Body)
+		for _, target := range []string{path, statsPath} {
+			w = statsRequest(s, http.MethodGet, target, "example")
+			env = checkSessionItemEnvelope(t, w, http.StatusInternalServerError, "332")
+			assertSessionItemJSON(t, env["data"], `{}`)
+			if strings.Contains(w.Body.String(), root) || w.Header().Get("Cursed-Stats-Scope") != "" {
+				t.Fatalf("leaked error: %s", w.Body)
+			}
 		}
 	}
 }
