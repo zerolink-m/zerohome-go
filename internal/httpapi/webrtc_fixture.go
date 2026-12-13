@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/ivf"
@@ -24,11 +25,6 @@ const (
 
 var errWebRTCFixtureUnavailable = errors.New("synthetic WebRTC camera unavailable")
 
-type webRTCFixtureFrame struct {
-	data             []byte
-	offset, duration time.Duration
-}
-
 // webRTCFixtureSource is a test-only source for one synthetic camera. Each
 // Open replays the same immutable VP8 frames on a new loopback-only peer.
 // As with any WebRTCSource, the handler gates Open on Authorize for each request;
@@ -36,17 +32,19 @@ type webRTCFixtureFrame struct {
 type webRTCFixtureSource struct {
 	cameraID  int64
 	authorize func(context.Context, int64, WebRTCAccess) error
-	frames    []webRTCFixtureFrame
+	frames    []webrtcpeer.EncodedFrame
+	audio     [][]byte
 	lifetime  time.Duration
 }
 
 var _ WebRTCSource = (*webRTCFixtureSource)(nil)
 
 // newWebRTCFixtureSource validates and owns a bounded in-memory copy of a
-// caller-supplied synthetic VP8 IVF fixture. It does not decode VP8, open any
-// paths or start any processes. authorize must honor its context.
+// caller-supplied synthetic VP8 IVF fixture and optional 20 ms Opus packets.
+// It does not decode VP8, open paths or start processes. authorize must honor
+// its context.
 // lifetime starts at Open and includes negotiation as well as playback.
-func newWebRTCFixtureSource(cameraID int64, fixture []byte, authorize func(context.Context, int64, WebRTCAccess) error, lifetime time.Duration) (*webRTCFixtureSource, error) {
+func newWebRTCFixtureSource(cameraID int64, fixture []byte, authorize func(context.Context, int64, WebRTCAccess) error, lifetime time.Duration, opus ...[]byte) (*webRTCFixtureSource, error) {
 	if cameraID <= 0 || authorize == nil {
 		return nil, errors.New("WebRTC fixture requires a camera ID and authorization callback")
 	}
@@ -60,17 +58,27 @@ func newWebRTCFixtureSource(cameraID int64, fixture []byte, authorize func(conte
 	if err != nil {
 		return nil, fmt.Errorf("read WebRTC fixture: %w", err)
 	}
-	return &webRTCFixtureSource{cameraID: cameraID, authorize: authorize, frames: frames, lifetime: lifetime}, nil
+	if len(opus) > int(webRTCFixtureMaxLifetime/webrtcpeer.AudioFrameDuration) {
+		return nil, errors.New("too many WebRTC fixture audio packets")
+	}
+	audio := make([][]byte, len(opus))
+	for i, packet := range opus {
+		if len(packet) > webrtcpeer.MaxAudioFrameBytes {
+			return nil, webrtcpeer.ErrInvalidAudioFrame
+		}
+		audio[i] = bytes.Clone(packet)
+	}
+	return &webRTCFixtureSource{cameraID: cameraID, authorize: authorize, frames: frames, audio: audio, lifetime: lifetime}, nil
 }
 
-func readWebRTCFixture(fixture []byte) ([]webRTCFixtureFrame, error) {
+func readWebRTCFixture(fixture []byte) ([]webrtcpeer.EncodedFrame, error) {
 	src := bytes.NewReader(fixture)
 	r, err := ivf.NewReader(src)
 	if err != nil {
 		return nil, err
 	}
 	header := r.Header()
-	var frames []webRTCFixtureFrame
+	var frames []webrtcpeer.EncodedFrame
 	var first, prev uint64
 	for src.Len() > 0 {
 		if len(frames) == webRTCFixtureMaxFrames {
@@ -97,9 +105,9 @@ func readWebRTCFixture(fixture []byte) ([]webRTCFixtureFrame, error) {
 			if ticks <= prev {
 				return nil, errors.New("timestamps must increase by at least one RTP tick")
 			}
-			frames[len(frames)-1].duration = webRTCFixtureTickDuration(ticks - prev)
+			frames[len(frames)-1].Duration = webRTCFixtureTickDuration(ticks - prev)
 		}
-		frames = append(frames, webRTCFixtureFrame{data: frame.Data, offset: webRTCFixtureTickDuration(ticks)})
+		frames = append(frames, webrtcpeer.EncodedFrame{Data: frame.Data})
 		prev = ticks
 	}
 	if len(frames) == 0 {
@@ -108,9 +116,9 @@ func readWebRTCFixture(fixture []byte) ([]webRTCFixtureFrame, error) {
 	// With no next timestamp, carry forward the previous interval. A lone
 	// frame uses one nominal 30 fps interval; neither affects a later packet.
 	last := len(frames) - 1
-	frames[last].duration = time.Second / 30
+	frames[last].Duration = time.Second / 30
 	if last > 0 {
-		frames[last].duration = frames[last-1].duration
+		frames[last].Duration = frames[last-1].Duration
 	}
 	return frames, nil
 }
@@ -144,7 +152,7 @@ func (s *webRTCFixtureSource) Open(ctx context.Context, cameraID int64, onFirstV
 	if cameraID <= 0 || cameraID != s.cameraID || len(s.frames) == 0 {
 		return nil, errWebRTCFixtureUnavailable
 	}
-	peer, err := webrtcpeer.New(webrtcpeer.Options{OnFirstVideoFrame: onFirstVideoFrame})
+	peer, err := webrtcpeer.New(webrtcpeer.Options{Replay: true, EnableAudio: len(s.audio) > 0, OnFirstVideoFrame: onFirstVideoFrame})
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +164,7 @@ func (s *webRTCFixtureSource) Open(ctx context.Context, cameraID int64, onFirstV
 	// peer has a separate finite lifetime and its owner must call Close.
 	playback, cancel := context.WithTimeout(context.Background(), s.lifetime)
 	p := &webRTCFixturePeer{peer: peer, cancel: cancel, done: make(chan struct{})}
-	go p.run(playback, s.frames)
+	go p.run(playback, s.frames, s.audio)
 	return p, nil
 }
 
@@ -183,26 +191,37 @@ func (p *webRTCFixturePeer) Close() error {
 	return p.closeErr
 }
 
-func (p *webRTCFixturePeer) run(ctx context.Context, frames []webRTCFixtureFrame) {
+func (p *webRTCFixturePeer) run(ctx context.Context, frames []webrtcpeer.EncodedFrame, packets [][]byte) {
 	defer close(p.done)
 	defer func() { p.closeErr = p.peer.Close() }()
-	defer p.cancel()
+	var producers sync.WaitGroup
+	defer producers.Wait()
+	defer p.cancel() // Release blocked sends before joining producers.
 	if err := p.peer.WaitConnected(ctx); err != nil {
 		return
 	}
-	start := time.Now()
-	for _, frame := range frames {
-		if delay := time.Until(start.Add(frame.offset)); delay > 0 {
-			timer := time.NewTimer(delay)
+	video := feedWebRTCFixture(ctx, &producers, frames)
+	audio := feedWebRTCFixture(ctx, &producers, packets)
+	_ = p.peer.Play(ctx, video, audio)
+}
+
+// Prime each enabled track before Play so the first audio slot doesn't depend
+// on goroutine scheduling. The immutable fixture buffers are never modified.
+func feedWebRTCFixture[T any](ctx context.Context, producers *sync.WaitGroup, frames []T) <-chan T {
+	if len(frames) == 0 {
+		return nil
+	}
+	out := make(chan T, 1)
+	out <- frames[0]
+	producers.Go(func() {
+		defer close(out)
+		for _, frame := range frames[1:] {
 			select {
-			case <-timer.C:
 			case <-ctx.Done():
-				timer.Stop()
 				return
+			case out <- frame:
 			}
 		}
-		if ctx.Err() != nil || p.peer.WriteVideoFrame(frame.data, frame.duration) != nil {
-			return
-		}
-	}
+	})
+	return out
 }
