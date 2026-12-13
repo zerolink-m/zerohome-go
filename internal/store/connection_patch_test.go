@@ -45,7 +45,8 @@ func TestPatchConnectionTransaction(t *testing.T) {
 			}
 			if tc.failure != "exec" {
 				projection, args := connectionProjection(tc.p)
-				read := step{kind: "query", query: projection + ` FROM connections AS c WHERE c.id = ?`, args: append(args, id), data: [][]driver.Value{{
+				visible, visArgs := connectionVisibility(tc.p)
+				read := step{kind: "query", query: projection + connectionFrom + visible + ` AND c.id IN (?)`, args: append(append(args, visArgs...), id), data: [][]driver.Value{{
 					id, owner.UserID, "tuya_cloud", wantName, int64(0), "ok", int64(31), int64(32), int64(10), wantTime,
 					[]byte(`{"access_id":"public-id","access_secret":"private-secret"}`), "provider detail",
 				}}}
@@ -131,4 +132,51 @@ func connectionPatchLockFixture(p Principal, id int64, row []driver.Value) step 
 		lock.data = [][]driver.Value{row}
 	}
 	return lock
+}
+
+func TestPatchConnectionsBatch(t *testing.T) {
+	p := Principal{UserID: 7, Role: "user"}
+	now := time.Unix(60, 0)
+	name := "Changed"
+	edits := []ConnectionEdit{{ID: 10, Patch: ConnectionPatch{Name: &name}}, {ID: 8}, {ID: 9}, {ID: 4}}
+	first := connectionPatchLockFixture(p, 10, []driver.Value{p.UserID, "Old"})
+	update := step{kind: "exec", query: `UPDATE connections SET name = ?, updated_at = ? WHERE id = ?`, args: []any{name, now.Unix(), int64(10)}, affected: 1}
+	missing := connectionPatchLockFixture(p, 8, nil)
+	guest := connectionPatchLockFixture(p, 9, []driver.Value{int64(2), "Shared"})
+	t.Run("atomic rollback", func(t *testing.T) {
+		s := testStore(t, step{kind: "begin"}, first, update, missing, step{kind: "rollback"})
+		rows, err := s.PatchConnections(context.Background(), p, edits, false, now)
+		if !errors.Is(err, ErrConnectionNotFound) || rows != nil {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+	})
+	t.Run("partial commit in path order", func(t *testing.T) {
+		projection, args := connectionProjection(p)
+		visible, visArgs := connectionVisibility(p)
+		read := step{kind: "query", query: projection + connectionFrom + visible + ` AND c.id IN (?, ?)`, args: append(append(args, visArgs...), int64(10), int64(4)), data: [][]driver.Value{
+			{int64(4), p.UserID, "tuya_cloud", "Same", int64(0), "ok", nil, nil, int64(10), int64(20), []byte(`{}`), nil},
+			{int64(10), p.UserID, "tuya_cloud", name, int64(1), "ok", nil, nil, int64(10), now.Unix(), []byte(`{}`), nil},
+		}}
+		s := testStore(t, step{kind: "begin"}, first, update, missing, guest, connectionPatchLockFixture(p, 4, []driver.Value{p.UserID, "Same"}), read, step{kind: "commit"})
+		rows, err := s.PatchConnections(context.Background(), p, edits, true, now)
+		if err != nil || len(rows) != 4 || !rows[0].Changed || rows[0].Connection.Name != name || rows[1].Err != ErrConnectionNotFound || rows[2].Err != ErrConnectionNotManageable || rows[3].Changed || rows[3].Connection.ID != 4 {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+	})
+	t.Run("all failed rollback", func(t *testing.T) {
+		s := testStore(t, step{kind: "begin"}, missing, guest, step{kind: "rollback"})
+		rows, err := s.PatchConnections(context.Background(), p, edits[1:3], true, now)
+		if err != nil || len(rows) != 2 || rows[0].Err != ErrConnectionNotFound || rows[1].Err != ErrConnectionNotManageable {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+	})
+	t.Run("database failure aborts partial", func(t *testing.T) {
+		broken := missing
+		broken.err = errors.New("lock failed")
+		s := testStore(t, step{kind: "begin"}, first, update, broken, step{kind: "rollback"})
+		rows, err := s.PatchConnections(context.Background(), p, edits, true, now)
+		if !errors.Is(err, broken.err) || rows != nil {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+	})
 }
