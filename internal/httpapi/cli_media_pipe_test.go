@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -248,8 +249,6 @@ func (r *cliPipeRouteRepo) CheckShareAccess(context.Context, int64, store.ShareS
 func TestCLIMediaPipeHTTP(t *testing.T) {
 	m, w, send := cliPipeFixture(t, stagingpipe.ReceiveOptions{})
 	init, frag, snap := cliPipeInit(), cliPipeFragment(1), cliPipeSnapshot(0, 1)
-	send(init, frag, snap)
-	cliPipeWait(t, m)
 	repo := &cliPipeRouteRepo{stagingRouteRepo: stagingRouteRepo{stubAccounts: stubAccounts{stubSessions: stubSessions{p: store.Principal{UserID: 5}}}}}
 	handler, err := NewWithAccountsAndCLIMediaPipe("", repo, AuthConfig{ShareSecret: shareAccessTestSecret}, MediaConfig{}, m)
 	if err != nil {
@@ -285,6 +284,28 @@ func TestCLIMediaPipeHTTP(t *testing.T) {
 	}
 	share := localHLSTestShare(t, "stream", 42, localHLSTestNow.Add(time.Hour).Unix())
 	h.server.now = func() time.Time { return localHLSTestNow }
+	const capabilities = "/v1/config/frontend/supported_streams"
+	checkCapabilities := func(want string) {
+		t.Helper()
+		resp := do(capabilities, "", "")
+		if resp.Code != http.StatusOK || resp.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("capabilities: %d %q", resp.Code, resp.Body)
+		}
+		var envelope struct {
+			Code string `json:"code"`
+			Data any    `json:"data"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &envelope); err != nil || envelope.Code != "000" {
+			t.Fatalf("invalid capabilities envelope: %v %q", err, resp.Body)
+		}
+		assertSessionItemJSON(t, envelope.Data, want)
+	}
+	checkCapabilities(`{"streams":[]}`)
+	send(init, frag) // The pipe is still not ready without a validated HLS snapshot.
+	checkCapabilities(`{"streams":[]}`)
+	send(snap)
+	cliPipeWait(t, m)
+	checkCapabilities(`{"streams":[{"format":"fmp4","enabled":true,"readonly":true,"name":"Fragmented MP4","description":"Low latency streaming via HTTP","latency":"2-5s","endpoint":"/v1/cams/{id}/stream","mime_type":"video/mp4","features":["low_latency","seek","pause"]}]}`)
 	for _, path := range []string{stream, playlist, segment} {
 		check(path, "", "bytes=0-4", 401, "application/json", nil)
 		check(path+"?token="+localHLSTestSession, "", "bytes=0-4", 401, "application/json", nil)
@@ -326,6 +347,10 @@ func TestCLIMediaPipeHTTP(t *testing.T) {
 	h.ServeHTTP(resp, localHLSTestRequest(http.MethodGet, stream, localHLSTestSession))
 	if resp.Code != 200 || !bytes.Equal(resp.Body.Bytes(), init.MP4) {
 		t.Fatalf("committed stream replayed queued fragment or appended an error after EOF: %d %q", resp.Code, resp.Body)
+	}
+	checkCapabilities(`{"streams":[]}`)
+	if got := do(stream, localHLSTestSession, ""); got.Code != 503 || strings.Contains(got.Body.String(), "ftyp") {
+		t.Fatalf("stale fMP4 served after EOF: %d %q", got.Code, got.Body)
 	}
 	if got := do(playlist, localHLSTestSession, ""); got.Code == 200 || strings.Contains(got.Body.String(), "#EXTM3U") {
 		t.Fatal("stale playlist served after EOF")

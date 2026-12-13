@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,16 +20,19 @@ import (
 )
 
 var (
-	ErrInvalidRTSPURL = errors.New("invalid RTSP input URL")
-	ErrProcessStart   = errors.New("cannot start media process")
-	ErrProcessExit    = errors.New("media process exited unsuccessfully")
-	ErrProcessOutput  = errors.New("media process output did not complete")
+	ErrInvalidRTSPURL     = errors.New("invalid RTSP input URL")
+	ErrProcessStart       = errors.New("cannot start media process")
+	ErrProcessExit        = errors.New("media process exited unsuccessfully")
+	ErrProcessOutput      = errors.New("media process output did not complete")
+	ErrProcessFirstOutput = errors.New("media process did not produce its first fragment in time")
+	ErrProcessStalled     = errors.New("media process stopped producing fragments")
 )
 
 const (
-	rtspTimeout     = 10 * time.Second
-	processGrace    = 3 * time.Second
-	processGroupEnv = "ZEROHOME_INGEST_PROCESS_GROUP"
+	rtspTimeout          = 10 * time.Second
+	processOutputTimeout = 10 * time.Second
+	processGrace         = 3 * time.Second
+	processGroupEnv      = "ZEROHOME_INGEST_PROCESS_GROUP"
 )
 
 // RunRTSP runs one FFmpeg process against an explicitly supplied RTSP source,
@@ -36,6 +40,9 @@ const (
 // It begins a new Hub generation and waits for the child to be reaped. Callers
 // should cancel and await this run before starting a replacement on the same
 // Hub. A clean process exit returns nil and ends subscriptions with io.EOF.
+// A ten-second deadline applies to the first complete media fragment and to
+// each subsequent gap between fragments. A timeout cancels the run; it does
+// not restart it. URL validation checks syntax only, not the egress policy.
 // By default, cancellation sends SIGTERM to FFmpeg, then kills it if it is
 // still running after three seconds. Set ZEROHOME_INGEST_PROCESS_GROUP=1 in
 // staging to signal FFmpeg's process group instead. That mode requires Linux
@@ -65,10 +72,10 @@ func RunRTSPGenerationWithProcessGroup(ctx context.Context, hub *Hub, generation
 func runRTSPGeneration(ctx context.Context, hub *Hub, generation uint64, rawURL string, processGroup bool) error {
 	argv, err := rtspProcessArgs(rawURL)
 	if err != nil {
-		resetProcessGeneration(hub, generation, err)
+		hub.finishGeneration(generation, err)
 		return err
 	}
-	return runProcessGenerationWithMode(ctx, hub, generation, argv, processGrace, processGroup)
+	return runProcessGenerationWithTimeout(ctx, hub, generation, argv, processGrace, processGroup, processOutputTimeout)
 }
 
 func rtspProcessArgs(rawURL string) ([]string, error) {
@@ -120,20 +127,12 @@ func runProcess(ctx context.Context, hub *Hub, argv []string, grace time.Duratio
 	return runProcessGeneration(ctx, hub, hub.Reset(nil), argv, grace)
 }
 
-func resetProcessGeneration(hub *Hub, generation uint64, reason error) {
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	if hub.generation == generation {
-		hub.reset(reason)
-	}
-}
-
 func runProcessGeneration(ctx context.Context, hub *Hub, generation uint64, argv []string, grace time.Duration) error {
-	return runProcessGenerationWithMode(ctx, hub, generation, argv, grace, os.Getenv(processGroupEnv) == "1")
+	return runProcessGenerationWithTimeout(ctx, hub, generation, argv, grace, os.Getenv(processGroupEnv) == "1", processOutputTimeout)
 }
 
-func runProcessGenerationWithMode(ctx context.Context, hub *Hub, generation uint64, argv []string, grace time.Duration, processGroup bool) (runErr error) {
-	defer func() { resetProcessGeneration(hub, generation, runErr) }()
+func runProcessGenerationWithTimeout(ctx context.Context, hub *Hub, generation uint64, argv []string, grace time.Duration, processGroup bool, outputTimeout time.Duration) (runErr error) {
+	defer func() { hub.finishGeneration(generation, runErr) }()
 	hub.mu.Lock()
 	current := hub.generation == generation
 	hub.mu.Unlock()
@@ -147,22 +146,26 @@ func runProcessGenerationWithMode(ctx context.Context, hub *Hub, generation uint
 		return ErrProcessStart
 	}
 
-	processCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	output := &processOutput{hub: hub, generation: generation, cancel: cancel}
-	wait, err := startProcess(processCtx, argv, output, grace, processGroup)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return ErrProcessStart
+	processCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	output := newProcessOutput(processCtx, cancel, hub, generation, outputTimeout)
+	wait, startErr := startProcess(processCtx, argv, output, grace, processGroup)
+	var err error
+	if startErr == nil {
+		err = wait() // Do not release the generation before the child is reaped.
 	}
-	err = wait()
+	output.stopTimer()
+	if cause := context.Cause(processCtx); cause == ErrProcessFirstOutput || cause == ErrProcessStalled {
+		return cause
+	}
 	if output.err != nil {
 		return output.err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if startErr != nil {
+		return ErrProcessStart
 	}
 	if err != nil {
 		var exit *exec.ExitError
@@ -209,15 +212,83 @@ func startProcess(ctx context.Context, argv []string, output *processOutput, gra
 type processOutput struct {
 	hub        *Hub
 	generation uint64
-	cancel     context.CancelFunc
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	timeout    time.Duration
 	err        error // Written only by os/exec's stdout copier; read after Wait.
+
+	// Serialize publishing with expiry and timer teardown. Only the timer
+	// callback reschedules the timer; writes move the deadline forward.
+	mu          sync.Mutex
+	timer       *time.Timer // nil once stopped or timed out
+	deadline    time.Time
+	hasFragment bool
+}
+
+func newProcessOutput(ctx context.Context, cancel context.CancelCauseFunc, hub *Hub, generation uint64, timeout time.Duration) *processOutput {
+	o := &processOutput{ctx: ctx, cancel: cancel, hub: hub, generation: generation, timeout: timeout}
+	o.mu.Lock()
+	o.deadline = time.Now().Add(timeout)
+	o.timer = time.AfterFunc(timeout, o.checkDeadline)
+	o.mu.Unlock()
+	return o
+}
+
+func (o *processOutput) checkDeadline() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.timer == nil || o.ctx.Err() != nil {
+		return
+	}
+	if left := time.Until(o.deadline); left > 0 {
+		o.timer.Reset(left)
+		return
+	}
+	o.expireLocked()
+}
+
+func (o *processOutput) expireLocked() {
+	reason := ErrProcessFirstOutput
+	if o.hasFragment {
+		reason = ErrProcessStalled
+	}
+	o.cancel(reason)
+	// If parent cancellation won, preserve graceful output draining. If the
+	// watchdog won, don't publish late media or replace its terminal reason.
+	if context.Cause(o.ctx) == reason {
+		o.stopTimerLocked()
+	}
+}
+
+func (o *processOutput) stopTimer() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.stopTimerLocked()
+}
+
+func (o *processOutput) stopTimerLocked() {
+	if o.timer != nil {
+		o.timer.Stop()
+		o.timer = nil
+	}
 }
 
 func (o *processOutput) Write(p []byte) (int, error) {
-	if o.err == nil {
-		o.err = o.hub.Feed(o.generation, p)
-		if o.err != nil {
-			o.cancel()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.timer != nil && o.err == nil && o.ctx.Err() == nil && !time.Now().Before(o.deadline) {
+		// Don't let a late write extend the deadline before the timer runs.
+		o.expireLocked()
+	}
+	if o.timer != nil && o.err == nil {
+		published, err := o.hub.feed(o.generation, p)
+		switch {
+		case err != nil:
+			o.err = err
+			o.cancel(err)
+		case published:
+			o.hasFragment = true
+			o.deadline = time.Now().Add(o.timeout)
 		}
 	}
 	// Keep draining during shutdown so the child can exit gracefully even

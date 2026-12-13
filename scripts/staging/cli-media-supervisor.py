@@ -24,6 +24,9 @@ ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
 SCHEMA = '49100_device_activity'
 REVISION = '2d9667fa5862e34a8cf7240a017bc40a61cc5a61'
 DB = 'staging_cli_media'
+REACT = Path('/opt/zerocams-react')
+REACT_REF = '4dab2be6fb7d091d38ad8d67651540d7582b438c'
+BROWSER_SCRIPT = HERE / 'browser/cli-media-playback.mjs'
 
 
 class Failure(Exception):
@@ -58,6 +61,11 @@ def args():
     p.add_argument('--offline-reviewed', action='store_true', required=True)
     p.add_argument('--worker-death', action='store_true',
                    help='run only the isolated worker-death negative scenario (not the positive gate)')
+    p.add_argument('--browser-fixture-aac', action='store_true',
+                   help='publish synthetic AAC as well as video for Chromium; default remains video-only')
+    p.add_argument('--browser-node', help='opt into Chromium fMP4 playback with this reviewed Node 24 binary')
+    p.add_argument('--browser-playwright', help='reviewed local playwright-core package directory')
+    p.add_argument('--browser-chromium', help='reviewed local Chromium AOT browser package executable (chrome)')
     p.add_argument('--run-as', type=int, required=True)
     p.add_argument('--backend', choices=['nft', 'iptables'], required=True)
     for flag in ('module-cache', 'go', 'mysqld', 'mysql', 'mysql-share', 'ffmpeg', 'ffprobe', 'mediamtx',
@@ -95,7 +103,11 @@ class Gate:
         self.exit_status = {}
         self.namespaces = {}
         self.phase = 'preflight'
-        self.evidence = {'profile': 'cli-media-worker-death' if a.worker_death else 'cli-media-positive',
+        browser_flags = (a.browser_node, a.browser_playwright, a.browser_chromium)
+        self.browser = any(browser_flags)
+        self.browser_flags = browser_flags
+        self.evidence = {'profile': 'cli-media-worker-death' if a.worker_death else
+                         'cli-media-react-fmp4' if self.browser else 'cli-media-positive',
                          'full': 'BLOCKED', 'backend': a.backend,
                          'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'checks': []}
 
@@ -184,9 +196,13 @@ class Gate:
             except FileNotFoundError:
                 continue
             need(not match or str(self.uid) not in match[1].split(), 'app UID is already in use', Blocked)
+        need(not (self.browser or self.a.browser_fixture_aac) or (all(self.browser_flags) and not self.a.worker_death),
+             'all three Chromium inputs are required together, only for the positive gate', Blocked)
         self.tools = {}
         firewall = ('nft',) if self.a.backend == 'nft' else ('iptables', 'ip6tables', 'iptables-restore', 'ip6tables-restore')
-        for tool in ('ip', 'ss', 'sysctl', 'unshare', 'nsenter', 'setpriv', 'mount', 'chroot', 'bwrap', 'timeout', *firewall):
+        browser_tools = ('git', 'tar') if self.browser else ()
+        for tool in ('ip', 'ss', 'sysctl', 'unshare', 'nsenter', 'setpriv', 'mount', 'chroot', 'bwrap', 'timeout',
+                     *firewall, *browser_tools):
             p = shutil.which(tool, path=ENV['PATH'])
             need(p, 'a required system tool is missing', Blocked)
             self.tools[tool] = Path(p)
@@ -255,6 +271,8 @@ class Gate:
     def launcher_cmd(self):
         launcher = [HERE / 'media-launcher.sh', 'cli-media', '--backend', self.a.backend]
         if not self.a.worker_death:
+            if self.a.browser_fixture_aac:
+                launcher.append('--synthetic-aac')
             return [*launcher, self.inputs['mediamtx'], self.work / 'bin/zerohome-media-fixture']
         # The launcher hardcodes /tmp. Give it a private view backed by our
         # scratch so we can independently verify that it removed its resources.
@@ -389,6 +407,118 @@ class Gate:
 
     def driver(self, mode, port):
         return self.sandbox('driver', '/usr/bin/python3', '-I', '-S', '/bin/driver.py', mode, port)
+
+    def browser_sandbox(self, mounts, *cmd):
+        # Same verified loopback namespace, no app/DB scratch or host PID view.
+        system = []
+        for path in ('/usr', '/bin', '/lib', '/lib64', '/etc/fonts', '/etc/ld.so.cache'):
+            if Path(path).exists():
+                system.extend(('--ro-bind', path, path))
+        return self.ns(self.tools['bwrap'], '--die-with-parent', '--new-session', '--unshare-user',
+                       '--disable-userns', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+                       '--uid', self.uid, '--gid', self.gid, '--cap-drop', 'ALL', *system,
+                       '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+                       '--setenv', 'HOME', '/tmp', *mounts, '--', *cmd)
+
+    def prepare_browser(self):
+        self.phase = 'offline pinned React build'
+        self.node = input_path(self.a.browser_node, executable=True)
+        self.playwright = input_path(self.a.browser_playwright, directory=True)
+        self.chromium = input_path(self.a.browser_chromium, executable=True)
+        dependencies = input_path(REACT / 'node_modules', directory=True)
+        need(self.chromium.name == 'chrome' and (self.playwright / 'package.json').is_file(),
+             'supply a local Chromium chrome binary and playwright-core package', Blocked)
+        frontend = self.work / 'frontend'
+        frontend.mkdir()
+        archive = self.work / 'frontend.tar'
+        paths = ('index.html', 'package.json', 'package-lock.json', 'vite.config.js', 'src', 'public')
+        git = self.ns(self.tools['git'], '-C', REACT)
+        listing = self.run([*git, 'ls-tree', '-rz', REACT_REF, '--', *paths], seconds=5)
+        for row in listing.rstrip(b'\0').split(b'\0'):
+            meta, _, name = row.partition(b'\t')
+            need(meta.split()[:2] in ([b'100644', b'blob'], [b'100755', b'blob']) and
+                 all(not item.startswith(b'.env') for item in name.split(b'/')),
+                 'React archive contains an unexpected entry', Blocked)
+        with archive.open('wb') as out:
+            self.run([*git, 'archive', REACT_REF, '--', *paths], stdout=out, seconds=10)
+        self.run([self.tools['tar'], '--extract', '--file', archive, '--directory', frontend,
+                  '--no-same-owner', '--no-same-permissions'], seconds=10)
+        # The unprivileged user inside this single-ID user namespace maps to
+        # the supervisor's UID outside; writable binds are only run-owned scratch.
+        # Vite writes temporary config under node_modules and/or the source tree.
+        local_deps = frontend / 'node_modules'
+        shutil.copytree(dependencies, local_deps, symlinks=True, ignore=shutil.ignore_patterns('.vite*', '.cache'))
+        build_script = HERE / 'browser/build.mjs'
+        command = ('--bind', frontend, '/src', '--ro-bind', self.node, '/node',
+                   '--ro-bind', build_script, '/build.mjs', '--chdir', '/src')
+        try:
+            version = self.run(self.browser_sandbox(command, '/node', '-p', 'process.versions.node.split(".")[0]'))
+        except Failure as err:
+            raise Blocked('browser build sandbox unavailable') from err
+        need(version == b'24\n', 'Node 24 is required', Blocked)
+        try:
+            self.run(self.browser_sandbox(command, '/node', '/build.mjs'), seconds=120, stdout=self.log)
+        except Failure as err:
+            raise Blocked('offline React build failed; check reviewed installed dependencies against the pin and lock') from err
+        self.browser_dist = frontend / 'dist'
+        need((self.browser_dist / 'index.html').is_file() and
+             not any(p.is_symlink() for p in self.browser_dist.rglob('*')), 'invalid React build output')
+        dist_hash = hashlib.sha256('\n'.join(f'{p.relative_to(self.browser_dist)} {sha(p)}' for p in
+                                   sorted(self.browser_dist.rglob('*')) if p.is_file()).encode()).hexdigest()
+        self.evidence['browser_fixture'] = 'synthetic-h264-aac' if self.a.browser_fixture_aac else 'synthetic-h264-only'
+        self.evidence['browser_build'] = {'react_revision': REACT_REF, 'dist_sha256': dist_hash,
+                                          'archive_sha256': sha(archive), 'driver_sha256': sha(BROWSER_SCRIPT),
+                                          'chromium_sha256': sha(self.chromium), 'node_sha256': sha(self.node)}
+        self.check('pinned React source built offline from tracked files and lock-checked local dependencies')
+
+    def browser_playback(self, port, state):
+        command = ('--ro-bind', self.node, '/node', '--ro-bind', self.chromium.parent, '/chromium',
+                   '--ro-bind', self.playwright, '/playwright', '--ro-bind', self.browser_dist, '/dist',
+                   '--ro-bind', BROWSER_SCRIPT, '/driver.mjs')
+        # Retain no logs/screenshots/profiles or credentials. Pass only the real owner session.
+        try:
+            raw = self.run([self.tools['timeout'], '--kill-after=2s', '32s',
+                            *self.browser_sandbox(command, '/node', '/driver.mjs', port)], seconds=36,
+                           data=json.dumps({key: state[key] for key in ('camera', 'uid', 'owner')}).encode(),
+                           label='browser-playback', stderr_file=sp.DEVNULL)
+            need(len(raw) < 2048, 'oversize Chromium result')
+            result = json.loads(raw)
+            need((result.get('result'), result.get('reason')) in (
+                ('PASS', 'fmp4-rendered'), ('BLOCKED', 'supported-streams-unported'),
+                ('BLOCKED', 'mse-audio-track-missing'),
+                ('FAIL', 'camera-page'), ('FAIL', 'format-config'), ('FAIL', 'fmp4-response'),
+                ('FAIL', 'fmp4-render'), ('FAIL', 'chromium-launch'), ('FAIL', 'browser-execution'),
+                ('FAIL', 'browser-input'), ('FAIL', 'playwright-import')),
+                'invalid Chromium completion')
+            flags = ('config_unported', 'stream_bearer_only', 'stream_video_mp4', 'selector_error',
+                     'changing_pixels', 'mse_audio_track_missing', 'mse_decode_error')
+            numbers = {'camera_http': 599, 'config_http': 599, 'stream_http': 599, 'media_error': 4,
+                       'frames': 1000, 'stream_requests': 100}
+            version = result.get('chromium', '')
+            safe = {'result': result['result'], 'reason': result['reason']}
+            if isinstance(version, str) and re.fullmatch(r'[0-9.]{3,30}', version):
+                safe['chromium'] = version
+            safe.update({k: result[k] for k in flags if type(result.get(k)) is bool})
+            safe.update({k: result[k] for k, limit in numbers.items()
+                         if k in result and (result[k] is None or (type(result[k]) is int and 0 <= result[k] <= limit))})
+            result = safe
+            if result['reason'] in ('fmp4-rendered', 'mse-audio-track-missing'):
+                need(result.get('camera_http') == result.get('config_http') == result.get('stream_http') == 200 and
+                     result.get('stream_bearer_only') and result.get('stream_video_mp4'),
+                     'incomplete Chromium stream evidence')
+            if result['result'] == 'PASS':
+                need((result.get('frames') or 0) >= 5 and result.get('changing_pixels'),
+                     'incomplete Chromium playback proof')
+            if result['reason'] == 'mse-audio-track-missing':
+                need(result.get('mse_audio_track_missing') and result.get('frames') == 0,
+                     'incomplete Chromium missing audio diagnostic')
+            if result['reason'] == 'supported-streams-unported':
+                need(result.get('camera_http') == 200 and result.get('config_http') == 404 and
+                     result.get('config_unported') and result.get('selector_error') and result.get('stream_requests') == 0,
+                     'incomplete Chromium selector diagnostic')
+        except (Failure, ValueError, AttributeError, TypeError):
+            result = {'result': 'FAIL', 'reason': 'browser-supervision'}
+        self.evidence['browser_playback'] = result
 
     def mysql(self, sql=None, *, user='root', password='', database=False, stdin=None, seconds=10, ok=(0,)):
         return self.run(self.sandbox('app', '/bin/mysql', '--no-defaults', '--no-login-paths', '--protocol=SOCKET',
@@ -619,6 +749,12 @@ class Gate:
             if self.a.worker_death:
                 self.worker_death(state, cli, port, pidfd)
                 return
+            if self.browser:
+                self.phase = 'Chromium fMP4 playback'
+                self.browser_playback(port, state)
+                self.running(cli, self.launcher, self.db, self.holder)
+                self.listeners(port)
+                self.phase = 'supervised media playback'
             driver = self.spawn(self.driver('media', port), stdin=sp.PIPE, label='playback-driver')
             driver.stdin.write(json.dumps(state).encode())
             driver.stdin.close()
@@ -649,6 +785,8 @@ class Gate:
             self.negative_namespace()
         self.build()
         self.namespace()
+        if self.browser:
+            self.prepare_browser()
         self.database()
         self.playback(self.bootstrap())
         self.phase = 'normal shutdown'
@@ -657,6 +795,16 @@ class Gate:
         self.holder.terminate()
         self.wait(self.holder, 5, -signal.SIGTERM)
         self.check('clean MySQL shutdown and app namespace holder reaped')
+        if self.browser:
+            self.evidence['cli_media_assertions'] = 'PASS'
+            self.phase = 'Chromium fMP4 verdict'
+            browser = self.evidence['browser_playback']
+            if browser['reason'] == 'supported-streams-unported':
+                raise Blocked('React requires supported_streams; real CLI returns 404/217, so no fMP4 player mounted')
+            if browser['reason'] == 'mse-audio-track-missing' and not self.a.browser_fixture_aac:
+                raise Blocked('Chromium MSE rejected the video-only init segment: React unconditionally declares AAC')
+            need(browser['result'] == 'PASS', 'Chromium did not prove fMP4 playback: ' + browser['reason'])
+            self.check('Chromium presented advancing 160x90 frames with changing pixels from the authenticated React fMP4 player')
 
     def cleanup(self):
         # Give the launcher its own trap budget before killing anything else.
@@ -768,7 +916,8 @@ def main():
     evidence = Path(tempfile.mkdtemp(prefix='zh-cli-evidence.', dir='/tmp')) / 'manifest.json'
     evidence.write_text(json.dumps(gate.evidence, indent=2) + '\n')
     print(f'Evidence: {evidence}')
-    scenario = 'cli-media-worker-death' if gate.a.worker_death else 'cli-media'
+    scenario = ('cli-media-worker-death' if gate.a.worker_death else
+                'cli-media-react-fmp4' if gate.browser else 'cli-media')
     print(f'{scenario}={status}; full=BLOCKED')
     return {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}[status]
 

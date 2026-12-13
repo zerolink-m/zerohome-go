@@ -19,6 +19,7 @@ import (
 const (
 	clientConfigPath         = "/v1/config"
 	clientConfigFrontendPath = clientConfigPath + "/frontend"
+	clientConfigStreamsPath  = clientConfigFrontendPath + "/supported_streams"
 	clientConfigTimePath     = clientConfigPath + "/time"
 
 	frontendUpdateAvailable = "FRONTEND_UPDATE_AVAILABLE"
@@ -74,8 +75,11 @@ func (s *server) registerClientConfigRoutes(version string, rules []frontendRule
 	return nil
 }
 
-// supported_streams is intentionally not registered or advertised.
 func (s *server) serveClientConfig(w http.ResponseWriter, r *http.Request) bool {
+	if s.clientSupportedStreams && r.URL.Path == clientConfigStreamsPath && r.Method == http.MethodGet {
+		s.api.ServeHTTP(w, r)
+		return true
+	}
 	path, schema := discoveryTarget(r.URL.Path)
 	switch path {
 	case clientConfigFrontendPath, clientConfigTimePath, clientConfigPath:

@@ -6,8 +6,13 @@ usage() {
         'Usage: cli-media.sh [plan | run --offline-reviewed --run-as UID --module-cache /ABS/DIR' \
         '        --go /ABS/GO --mysqld /ABS/MYSQLD --mysql /ABS/MYSQL --mysql-share /ABS/DIR' \
         '        --ffmpeg /ABS/FFMPEG --ffprobe /ABS/FFPROBE --mediamtx /ABS/MEDIAMTX --backend nft|iptables' \
-        '        --disposable-dump /ABS/SCHEMA.SQL --provenance /ABS/SIDECAR --producer-log /ABS/LOG]' \
+        '        --disposable-dump /ABS/SCHEMA.SQL --provenance /ABS/SIDECAR --producer-log /ABS/LOG' \
+        '        [--browser-node /ABS/NODE --browser-playwright /ABS/PLAYWRIGHT-CORE --browser-chromium /ABS/chrome' \
+        '         [--browser-fixture-aac]]]' \
         'Standalone positive CLI media gate; does not change isolated/full staging.' \
+        'Supply all three browser inputs to also require rendered fMP4 on the pinned React live page.' \
+        'Add --browser-fixture-aac for synthetic AVC+AAC; the default AVC-only fixture diagnoses the current MSE incompatibility.' \
+        'Browser mode uses local lock-matched React dependencies; no downloads or default Docker daemon.' \
         'Use a reviewed disposable Linux host with outbound blocked, a dedicated nonroot UID,' \
         'pinned local binaries (use resolved paths), offline Go 1.26.8 cache and a reviewed disposable schema export.' \
         'Review the donor producer log and schema using docs/staging-socket-smoke.md before opting in.' \

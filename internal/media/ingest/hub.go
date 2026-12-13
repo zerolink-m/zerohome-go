@@ -68,29 +68,44 @@ func (h *Hub) reset(reason error) {
 	}
 }
 
+func (h *Hub) finishGeneration(gen uint64, reason error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.generation == gen {
+		h.reset(reason)
+	}
+}
+
 func (h *Hub) Feed(generation uint64, data []byte) error {
+	_, err := h.feed(generation, data)
+	return err
+}
+
+// feed reports whether this call published a complete media fragment. Init
+// data and incomplete boxes do not count as progress for a local process.
+func (h *Hub) feed(generation uint64, data []byte) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if generation != h.generation {
-		return ErrStaleProducer
+		return false, ErrStaleProducer
 	}
 	if h.producer == 2 {
-		return ErrMixedProducers
+		return false, ErrMixedProducers
 	}
 	h.producer = 1
 	fragments, err := h.splitter.Feed(data)
 	if err != nil {
 		h.reset(err)
-		return err
+		return false, err
 	}
 	if h.init == nil {
 		init, ready := h.splitter.Init()
 		if !ready {
-			return nil
+			return false, nil
 		}
 		if len(init) == 0 {
 			h.reset(ErrMissingInit)
-			return ErrMissingInit
+			return false, ErrMissingInit
 		}
 		h.init = init
 		for sub := range h.subs {
@@ -100,7 +115,7 @@ func (h *Hub) Feed(generation uint64, data []byte) error {
 	for _, fragment := range fragments {
 		h.publish(fragment)
 	}
-	return nil
+	return len(fragments) != 0, nil
 }
 
 // FeedRemote accepts complete segments from an authorized upstream relay.

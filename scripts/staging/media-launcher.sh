@@ -10,7 +10,7 @@ fail() { printf 'media-launcher: %s\n' "$*" >&2; exit 1; }
 usage() {
     printf '%s\n' \
         "Usage: ${0##*/} [plan | run [--backend nft|iptables] /ABS/MEDIAMTX [-- /ABS/WORKLOAD [ARG...]]]" \
-        "       ${0##*/} cli-media --backend nft|iptables /ABS/MEDIAMTX /ABS/zerohome-media-fixture" \
+        "       ${0##*/} cli-media --backend nft|iptables [--synthetic-aac] /ABS/MEDIAMTX /ABS/zerohome-media-fixture" \
         '  plan       Print the offline plan (default); create no resources.' \
         '  run        Require a packet from the isolated synthetic stream, then optionally run a local workload.' \
         '  cli-media  Run the trusted fixture worker with an inherited anonymous write-only pipe on fd 3.'
@@ -36,6 +36,12 @@ if [[ ${1:-} == --backend ]]; then
     [[ ${2:-} == nft || ${2:-} == iptables ]] || fail 'choose nft or iptables'
     backend_args=(--backend "$2")
     shift 2
+fi
+synthetic_aac=0
+if [[ ${1:-} == --synthetic-aac ]]; then
+    (( cli_media )) || fail '--synthetic-aac is only for the supervised cli-media browser fixture'
+    synthetic_aac=1
+    shift
 fi
 local_executable() { [[ $1 == /* && -f $1 && -x $1 ]]; }
 local_executable "${1:-}" || fail 'provide an absolute path to a trusted local MediaMTX binary'
@@ -392,9 +398,17 @@ while :; do
     (( SECONDS < deadline )) || fail 'scratch MediaMTX listener timed out'
     sleep .1
 done
+# Browser-only variant for clients that declare an AVC+AAC SourceBuffer.
+# The ordinary fixture intentionally still has no audio track.
+fixture_audio_input=() fixture_audio_output=()
+if (( synthetic_aac )); then
+    fixture_audio_input=(-re -f lavfi -i sine=frequency=880:sample_rate=48000)
+    fixture_audio_output=(-map 0:v:0 -map 1:a:0 -c:a aac -ac 1 -b:a 64k)
+fi
 sandbox "$fixture_ns" -- /bin/ffmpeg -nostdin -hide_banner -loglevel error -re -f lavfi \
-    -i testsrc2=size=160x90:rate=8 -c:v libx264 -threads 1 -preset ultrafast -tune zerolatency \
-    -g 8 -pix_fmt yuv420p -f rtsp -rtsp_transport tcp "$url" </dev/null >"$work/publisher.log" 2>&1 &
+    -i testsrc2=size=160x90:rate=8 "${fixture_audio_input[@]}" \
+    -c:v libx264 -threads 1 -preset ultrafast -tune zerolatency -g 8 -pix_fmt yuv420p \
+    "${fixture_audio_output[@]}" -f rtsp -rtsp_transport tcp "$url" </dev/null >"$work/publisher.log" 2>&1 &
 publisher_pid=$!
 
 # The diagnostic runs under the same worker restrictions but never receives

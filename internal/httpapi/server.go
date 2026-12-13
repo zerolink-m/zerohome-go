@@ -86,6 +86,7 @@ type server struct {
 	cameraStreamLimit          pointLimiter
 	streamManager              *ingest.Manager
 	fixtureCameraStream        *fixtureCameraStream
+	clientSupportedStreams     bool
 	fixturePTZ                 *ptzFixture
 	fixtureTuya                *tuyaFixture
 	fixtureUfanetHLS           *ufanetHLSFixture

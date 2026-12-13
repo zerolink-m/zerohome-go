@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	cursedapi "github.com/zerolink-m/cursedapi-go"
 	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -309,7 +310,33 @@ func NewWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, conf
 	}
 	s.fixtureCameraStream = runtime.stream
 	s.localHLS = runtime.hls
+	if err := s.api.Action(http.MethodGet, clientConfigStreamsPath, s.withMetadata(runtime.supportedStreams)); err != nil {
+		return nil, err
+	}
+	s.clientSupportedStreams = true
 	return &cliMediaHTTP{server: s, runtime: runtime, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}, nil
+}
+
+func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
+	streams := []cursedapi.Record{}
+	select {
+	case <-m.ready:
+		if m.stream.ctx.Err() == nil {
+			// Python 2d9667f, app/routers/config.py. The unchanged frontend
+			// uses Bearer for fMP4 but query auth for HLS, which this CLI rejects.
+			streams = append(streams, cursedapi.Record{
+				"format": "fmp4", "enabled": true, "readonly": true,
+				"name": "Fragmented MP4", "description": "Low latency streaming via HTTP",
+				"latency": "2-5s", "endpoint": "/v1/cams/{id}/stream", "mime_type": "video/mp4",
+				"features": []string{"low_latency", "seek", "pause"},
+			})
+		}
+	default:
+	}
+	return cursedapi.Result{
+		Headers: http.Header{"Cache-Control": {"private, no-store"}},
+		Data:    cursedapi.Record{"streams": streams},
+	}, nil
 }
 
 type cliMediaHTTP struct {

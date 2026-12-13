@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/fmp4"
@@ -156,6 +157,97 @@ func TestProcessCancellationReapsChild(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProcessOutputTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		mode         string
+		want         error
+		readInit     bool
+		readPID      bool
+		processGroup bool
+	}{
+		{mode: "silent", want: ErrProcessFirstOutput},
+		{mode: "drip", want: ErrProcessFirstOutput, readInit: true},
+		{mode: "ignore", want: ErrProcessStalled, readInit: true, readPID: true},
+		{mode: "group-cancel", want: ErrProcessStalled, readInit: true, readPID: true, processGroup: true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			if tc.processGroup && !processGroupSupported(t) {
+				t.Skip("pidfd group signaling unavailable")
+			}
+			hub := New(0, 0)
+			generation := hub.Reset(nil)
+			sub := hub.Subscribe(false)
+			defer sub.Close()
+			result, _ := startTestProcessRun(t, func(ctx context.Context) error {
+				return runProcessGenerationWithTimeout(ctx, hub, generation, processHelperArgs(tc.mode), 150*time.Millisecond, tc.processGroup, time.Second)
+			})
+			if tc.readInit {
+				if got := nextProcessSegment(t, sub); !bytes.Equal(got, mediaBox("ftyp", nil)) {
+					t.Fatalf("expected init, got %q", got)
+				}
+			}
+			var pid int
+			if tc.readPID {
+				media := nextProcessSegment(t, sub)
+				if len(media) <= 16 {
+					t.Fatal("short child PID fragment")
+				}
+				var err error
+				pid, err = strconv.Atoi(string(media[16:])) // moof + mdat headers
+				if err != nil || pid <= 1 {
+					t.Fatal("expected child PID in fragment")
+				}
+			}
+			if err := waitProcessResult(t, result); !errors.Is(err, tc.want) {
+				t.Fatalf("runner error = %v, want %v", err, tc.want)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if _, err := sub.Next(ctx); !errors.Is(err, tc.want) {
+				t.Fatalf("subscriber error = %v, want %v", err, tc.want)
+			}
+			if tc.processGroup {
+				waitProcessDeath(t, pid) // Check the descendant rather than the leader.
+			} else if tc.readPID {
+				if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+					t.Fatalf("child still present after timeout and Wait: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestProcessOutputProgressRenewsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = processOutputTimeout
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		hub := New(0, 0)
+		output := newProcessOutput(ctx, cancel, hub, hub.Reset(nil), limit)
+		defer output.stopTimer()
+		_, _ = output.Write(mediaBox("ftyp", nil))
+		for range 3 {
+			time.Sleep(limit - time.Second)
+			synctest.Wait()
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("timed out while making progress: %v", context.Cause(ctx))
+			}
+			_, _ = output.Write(processTestFragment("frame"))
+		}
+		// Check both sides of the latest deadline; no earlier timer can win.
+		time.Sleep(limit - time.Second)
+		synctest.Wait()
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("timed out before the last fragment's deadline: %v", context.Cause(ctx))
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if err := context.Cause(ctx); !errors.Is(err, ErrProcessStalled) {
+			t.Fatalf("watchdog cause = %v, want %v", err, ErrProcessStalled)
+		}
+	})
 }
 
 func TestProcessGroupCleanup(t *testing.T) {
@@ -484,6 +576,20 @@ func TestProcessHelper(t *testing.T) {
 		<-term
 		_, _ = os.Stdout.Write(processTestFragment("descendant got TERM"))
 		select {} // Keep stdout open until SIGKILL (or the fixture's safety timeout).
+	case "silent", "drip":
+		time.AfterFunc(8*time.Second, func() { os.Exit(100) })
+		signal.Ignore(syscall.SIGTERM)
+		if mode == "silent" {
+			select {}
+		}
+		_, _ = os.Stdout.Write(mediaBox("ftyp", nil))
+		_, _ = os.Stdout.Write(mediaBox("moof", nil))
+		const size = 2048
+		_, _ = os.Stdout.Write([]byte{0, 0, size >> 8, size & 0xff, 'm', 'd', 'a', 't'})
+		for {
+			_, _ = os.Stdout.Write([]byte{'x'}) // Never finish the mdat before the fixture timeout.
+			time.Sleep(20 * time.Millisecond)
+		}
 	case "exit":
 		_, _ = io.WriteString(os.Stderr, strings.Repeat("user:secret (rtsp://user:secret@host/live?token=secret)\n", 4096))
 		os.Exit(23)

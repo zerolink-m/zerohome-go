@@ -52,7 +52,8 @@ func NewManager(run Runner, capacity int, idle time.Duration) *Manager {
 }
 
 // Attach shares one process per camera. A source change fences the old process
-// and requires a fresh request after it is fully reaped.
+// and requires a fresh request after it is fully reaped. Process errors end all
+// current viewers; only a new attachment can start another run.
 func (m *Manager) Attach(cameraID int64, source string) (*Viewer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -173,11 +174,3 @@ type Viewer struct {
 
 func (v *Viewer) Next(ctx context.Context) ([]byte, error) { return v.sub.Next(ctx) }
 func (v *Viewer) Close()                                   { v.once.Do(func() { v.sub.Close(); v.manager.detach(v.entry) }) }
-
-func (h *Hub) finishGeneration(gen uint64, reason error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.generation == gen {
-		h.reset(reason)
-	}
-}
