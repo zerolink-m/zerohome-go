@@ -58,6 +58,9 @@ type Options struct {
 	// OnFirstVideoFrame runs once after a successful video sample write, not
 	// on negotiation or audio. It runs on the writer's goroutine; return promptly.
 	OnFirstVideoFrame func()
+	// CanWrite is an optional nonblocking ownership fence checked before
+	// every sample, including queued frames and generated silence.
+	CanWrite func() bool
 }
 
 // Peer owns a Pion connection with a send-only VP8 track and optionally a
@@ -366,7 +369,8 @@ func (p *Peer) WriteVideoFrame(data []byte, duration time.Duration) error {
 	return p.writeVideo(data, duration, 0)
 }
 
-func validVideo(data []byte, duration time.Duration) bool {
+// ValidVideo checks the encoded sample bounds, not VP8 decodability.
+func ValidVideo(data []byte, duration time.Duration) bool {
 	return len(data) > 0 && len(data) <= MaxVideoFrameBytes && duration >= (time.Second+videoClockRate-1)/videoClockRate && duration <= time.Minute
 }
 
@@ -382,10 +386,10 @@ func (p *Peer) writeVideo(data []byte, duration, gap time.Duration) error {
 	if p.isClosed() {
 		return ErrClosed
 	}
-	if !validVideo(data, duration) {
+	if !ValidVideo(data, duration) {
 		return ErrInvalidFrame
 	}
-	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+	if (p.options.CanWrite != nil && !p.options.CanWrite()) || p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
 	if err := writeSample(p.video, data, duration, gap); err != nil {
@@ -416,7 +420,7 @@ func (p *Peer) writeAudio(data []byte, gap time.Duration) error {
 	if len(data) == 0 || len(data) > MaxAudioFrameBytes {
 		return ErrInvalidAudioFrame
 	}
-	if p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+	if (p.options.CanWrite != nil && !p.options.CanWrite()) || p.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 		return ErrNotConnected
 	}
 	return writeSample(p.audio, data, AudioFrameDuration, gap)
