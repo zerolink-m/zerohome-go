@@ -64,6 +64,8 @@ func TestTelegramWorkerBatch(t *testing.T) {
 		{"storage failure", 1, nil, ErrLoad},
 		{"upload pending", 0, nil, ErrLoad},
 		{"wrong owner", 0, nil, ErrClaimLost},
+		{"lost on load", 0, nil, ErrClaimLost},
+		{"lost on resolve", 1, []string{"resolve"}, ErrClaimLost},
 		{"canceled read", 1, nil, context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -118,6 +120,8 @@ func TestTelegramWorkerBatch(t *testing.T) {
 					job.Photo = []byte("inline")
 				case "cross camera":
 					job.PhotoKey = "motion/6/event.jpg"
+				case "lost on load":
+					return store.NotificationDeliveryJob{}, store.ErrNotificationClaimUnavailable
 				case "upload pending":
 					return store.NotificationDeliveryJob{}, store.ErrNotificationPhotoPending
 				}
@@ -132,6 +136,9 @@ func TestTelegramWorkerBatch(t *testing.T) {
 				target := store.NotificationTelegramTarget{Kind: "motion", DeviceType: "cams", DeviceID: 5, PhotoKey: key, ChatID: 7, BotToken: "fixture"}
 				if tc.name == "removed event" {
 					target.PhotoKey = ""
+				}
+				if tc.name == "lost on resolve" {
+					return store.NotificationTelegramTarget{}, store.ErrNotificationClaimUnavailable
 				}
 				if tc.name == "revoked" {
 					return store.NotificationTelegramTarget{}, nil
