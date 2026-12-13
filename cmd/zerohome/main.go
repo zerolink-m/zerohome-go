@@ -1,0 +1,314 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/zerolink-m/zerohome-go/internal/httpapi"
+	"github.com/zerolink-m/zerohome-go/internal/store"
+)
+
+const supportedRevision = "49100_device_activity"
+const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
+
+func configure(version, dsn string) (http.Handler, func(), error) {
+	return configureService(context.Background(), version, dsn, nil, nil)
+}
+
+func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, func(), error) {
+	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
+	if err != nil {
+		return nil, nil, err
+	}
+	media.AllowQuiescentCameraDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE") == "1"
+	media.AllowQuiescentUserDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE") == "1"
+	media.AllowQuiescentSwitchDelete = os.Getenv(switchDeleteEnv) == "1"
+	if dsn == "" {
+		if media.AllowQuiescentCameraDelete || media.AllowQuiescentUserDelete || media.AllowQuiescentSwitchDelete {
+			return nil, nil, errors.New("quiescent deletion requires ZEROHOME_MYSQL_DSN")
+		}
+		if media.RecordingRoot != "" {
+			return nil, nil, errors.New("recording delivery requires ZEROHOME_MYSQL_DSN")
+		}
+		handler, err := httpapi.New(version)
+		return handler, func() {}, err
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil || cfg.DBName == "" {
+		return nil, nil, errors.New("invalid ZEROHOME_MYSQL_DSN: a database name is required")
+	}
+	cfg.Timeout = boundedTimeout(cfg.Timeout, 5*time.Second)
+	cfg.ReadTimeout = boundedTimeout(cfg.ReadTimeout, 15*time.Second)
+	cfg.WriteTimeout = boundedTimeout(cfg.WriteTimeout, 15*time.Second)
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, nil, errors.New("invalid ZEROHOME_MYSQL_DSN options")
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	if staging != nil {
+		var socketOnly bool
+		var socket, dataDir string
+		if err := db.QueryRowContext(ctx, `SELECT @@global.skip_networking, @@global.socket, @@global.datadir`).Scan(&socketOnly, &socket, &dataDir); err != nil ||
+			!socketOnly || socket != staging.socket || dataDir != staging.dataDir+"/" {
+			_ = db.Close()
+			return nil, nil, errors.New("CLI media staging requires a socket-only MySQL instance using the scratch data directory")
+		}
+	}
+	var revision string
+	if err := db.QueryRowContext(ctx, `SELECT IF(COUNT(*) = 1, MIN(version_num), '') FROM alembic_version`).Scan(&revision); err != nil || revision != supportedRevision {
+		db.Close()
+		return nil, nil, errors.New("MySQL is unavailable or does not have the expected Alembic revision " + supportedRevision)
+	}
+	config, err := legacyConfig(ctx, db, os.Getenv("ZEROHOME_LEGACY_SESSION_SECRET"), os.Getenv("ZEROHOME_LEGACY_SESSION_ALGORITHM"))
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	config.TrustProxyRealIP = os.Getenv("ZEROHOME_TRUST_PROXY_REAL_IP") == "1"
+	if os.Getenv("ZEROHOME_ENABLE_ICE_CONFIG") == "1" {
+		config.WebRTCICE, err = loadICEConfig(ctx, db)
+		if err != nil {
+			db.Close()
+			return nil, nil, err
+		}
+		config.WebRTCICEEnabled = true
+	}
+	repo := store.Store{DB: db, RecordingRoot: media.RecordingRoot}
+	var handler http.Handler
+	if pipe != nil {
+		handler, err = pipe.newHandler(version, repo, config, media)
+	} else {
+		handler, err = httpapi.NewWithAccountsAndMedia(version, repo, config, media)
+	}
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return handler, func() { _ = db.Close() }, nil
+}
+
+func legacyConfig(ctx context.Context, db *sql.DB, secret, algorithm string) (httpapi.AuthConfig, error) {
+	cfg := httpapi.AuthConfig{LegacySessionSecret: secret, LegacyAlgorithm: algorithm}
+	rows, err := db.QueryContext(ctx, "SELECT `key`, JSON_UNQUOTE(value), JSON_TYPE(value) FROM global_settings WHERE `key` IN ('JWT_SECRET_SESSION','JWT_SECRET_SHARE','JWT_ALGORITHM','SHARE_TOKEN_MIN_TTL_SECONDS','SHARE_TOKEN_MAX_TTL_SECONDS')")
+	if err != nil {
+		return cfg, errors.New("could not read legacy session configuration")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, value, kind string
+		if err := rows.Scan(&key, &value, &kind); err != nil {
+			return cfg, errors.New("could not read legacy session configuration")
+		}
+		switch {
+		case key == "JWT_SECRET_SESSION" && secret == "" && kind == "STRING":
+			cfg.LegacySessionSecret = value
+		case key == "JWT_SECRET_SHARE" && kind == "STRING":
+			cfg.ShareSecret = value
+		case key == "JWT_ALGORITHM" && algorithm == "" && kind == "STRING":
+			cfg.LegacyAlgorithm = value
+		case key == "SHARE_TOKEN_MIN_TTL_SECONDS" || key == "SHARE_TOKEN_MAX_TTL_SECONDS":
+			ttl, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || ttl <= 0 {
+				return cfg, errors.New("invalid share token TTL setting")
+			}
+			if key == "SHARE_TOKEN_MIN_TTL_SECONDS" {
+				cfg.ShareMinTTL = ttl
+			} else {
+				cfg.ShareMaxTTL = ttl
+			}
+		}
+	}
+	if rows.Err() != nil {
+		return cfg, errors.New("could not read legacy session configuration")
+	}
+	return cfg, nil
+}
+
+func loadICEConfig(ctx context.Context, db *sql.DB) (store.WebRTCICEConfig, error) {
+	var cfg store.WebRTCICEConfig
+	rows, err := db.QueryContext(ctx, "SELECT `key`, JSON_UNQUOTE(value), JSON_TYPE(value) FROM global_settings WHERE `key` IN ('WEBRTC_STUN_SERVER','WEBRTC_TURN_SERVER','WEBRTC_TURNS_SERVER','WEBRTC_TURN_SECRET','WEBRTC_TURN_CREDENTIAL_TTL_SECONDS')")
+	if err != nil {
+		return cfg, errors.New("could not read ICE configuration")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, value, kind string
+		if err := rows.Scan(&key, &value, &kind); err != nil {
+			return cfg, errors.New("could not read ICE configuration")
+		}
+		if key == "WEBRTC_TURN_CREDENTIAL_TTL_SECONDS" {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return cfg, errors.New("invalid ICE credential TTL")
+			}
+			cfg.CredentialTTLSeconds = max(1, n)
+			continue
+		}
+		if kind != "STRING" {
+			return cfg, errors.New("invalid ICE configuration value")
+		}
+		switch key {
+		case "WEBRTC_STUN_SERVER":
+			cfg.STUNServer = value
+		case "WEBRTC_TURN_SERVER":
+			cfg.TURNServer = value
+		case "WEBRTC_TURNS_SERVER":
+			cfg.TURNSServer = value
+		case "WEBRTC_TURN_SECRET":
+			cfg.TURNSecret = value
+		}
+	}
+	if rows.Err() != nil {
+		return cfg, errors.New("could not read ICE configuration")
+	}
+	return cfg, nil
+}
+
+func boundedTimeout(value, max time.Duration) time.Duration {
+	if value <= 0 || value > max {
+		return max
+	}
+	return value
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	env := os.Environ()
+	if stagingClusterRequested(env) {
+		return runStagingCluster(env)
+	}
+	host, port := os.Getenv("HOST"), os.Getenv("PORT")
+	dsn := os.Getenv("ZEROHOME_MYSQL_DSN")
+	staging, err := loadStagingCLIConfig(host, port, dsn)
+	if err != nil {
+		return err
+	}
+	startupCtx := context.Background()
+	var ctx context.Context
+	var pipe stagingCLIRuntime
+	var pipeDone <-chan struct{}
+	if staging != nil {
+		// The pipe must own and check the inherited descriptors before Go
+		// initializes its network poller, and before any DB or HTTP activity.
+		pipe, err = startStagingCLI(staging)
+		if err != nil {
+			return err
+		}
+		defer pipe.Close()
+		pipeDone = pipe.Done()
+		var stop, cancel context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		startupCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := checkStagingCLIScratch(staging); err != nil {
+			return err
+		}
+		if err := pipe.WaitReady(startupCtx); err != nil {
+			return errors.New("CLI media staging did not become ready")
+		}
+	}
+	handler, closeDB, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8000"
+	}
+	srv := &http.Server{
+		Addr: net.JoinHostPort(host, port), Handler: handler,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	network := "tcp"
+	if staging != nil {
+		select {
+		case <-pipeDone:
+			return errStagingCLIPipeStopped
+		default:
+		}
+		if startupCtx.Err() != nil {
+			return errors.New("CLI media staging startup was interrupted or timed out")
+		}
+		network = "tcp4"
+	}
+	ln, err := (&net.ListenConfig{}).Listen(startupCtx, network, srv.Addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	if ctx == nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+	if staging != nil {
+		// A single bounded status record on the supervisor's private stdout,
+		// separate from both diagnostic logs and the worker's media pipe.
+		select {
+		case <-pipeDone:
+			return errStagingCLIPipeStopped
+		default:
+		}
+		if err := reportStagingCLIReady(ln.Addr().String()); err != nil {
+			return err
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	log.Printf("zerohome listening on %s", ln.Addr())
+	var mediaErr error
+	select {
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-pipeDone:
+		mediaErr = errStagingCLIPipeStopped
+	case <-ctx.Done():
+	}
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if pipe != nil {
+		// Cancel media readers before draining HTTP; close the inherited
+		// read end so a blocked producer is released as well.
+		pipe.Close()
+		if pipe.Err() != nil {
+			mediaErr = errStagingCLIPipeStopped
+		}
+	}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+		return errors.Join(mediaErr, err)
+	}
+	if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		return errors.Join(mediaErr, err)
+	}
+	return mediaErr
+}
+
+var errStagingCLIPipeStopped = errors.New("CLI media staging pipe stopped unexpectedly")

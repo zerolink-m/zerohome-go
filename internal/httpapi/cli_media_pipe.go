@@ -1,0 +1,429 @@
+//go:build linux && staging_media
+
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io/fs"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
+	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
+	"github.com/zerolink-m/zerohome-go/internal/store"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	cliMediaFD          = 3
+	cliMediaClients     = 8
+	cliHLSRetain        = 5
+	cliStreamLifetime   = 15 * time.Second
+	cliHLSWriteLifetime = 5 * time.Second
+)
+
+var errCLIMediaFD = errors.New("CLI media requires only the supervisor's anonymous read pipe on fd 3")
+
+// CLIMediaPipe owns one receive-only staging bridge. It has no source or
+// restart mechanism. The supervisor must establish and verify isolation.
+type CLIMediaPipe struct {
+	stream *fixtureCameraStream
+	hls    *cliHLSSnapshot
+	cancel context.CancelFunc
+	ready  chan struct{}
+	done   chan struct{}
+	err    error // published by closing done
+}
+
+// StartCLIMediaPipe adopts the supervisor's fixed read descriptor and starts
+// validation. Call once, before initializing the database or network poller.
+// This checks descriptor shape, not whether the launcher ran its preflight.
+func StartCLIMediaPipe(ctx context.Context, cameraID int64) (*CLIMediaPipe, error) {
+	if cameraID <= 0 {
+		return nil, errors.New("CLI media requires a positive fixture camera ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	pipe, err := adoptCLIMediaPipe()
+	if err != nil {
+		return nil, err
+	}
+	return receiveCLIMediaPipe(ctx, cameraID, pipe, stagingpipe.ReceiveOptions{}), nil
+}
+
+func adoptCLIMediaPipe() (*os.File, error) {
+	fdFlags, err := unix.FcntlInt(cliMediaFD, unix.F_GETFD, 0)
+	if err != nil || fdFlags&unix.FD_CLOEXEC != 0 {
+		return nil, errCLIMediaFD
+	}
+	flags, err := unix.FcntlInt(cliMediaFD, unix.F_GETFL, 0)
+	if err != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY {
+		return nil, errCLIMediaFD
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(cliMediaFD, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return nil, errCLIMediaFD
+	}
+	link, err := os.Readlink("/proc/self/fd/3")
+	if err != nil || !strings.HasPrefix(link, "pipe:[") || !strings.HasSuffix(link, "]") {
+		return nil, errCLIMediaFD
+	}
+	// Use a non-pollable directory FD so the audit itself creates no Go
+	// poller descriptors. Its own entry is visible during enumeration.
+	dirFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, errCLIMediaFD
+	}
+	dir := os.NewFile(uintptr(dirFD), "descriptor audit")
+	defer dir.Close()
+	// Descriptors marked close-on-exec could not have survived the exec.
+	// Go can open such descriptors itself before main (e.g. cgroup or poller).
+	// Bound the audit and fail closed if the descriptor table is unexpected.
+	const auditLimit = 32
+	names, err := dir.Readdirnames(auditLimit)
+	if err != nil || len(names) == auditLimit {
+		return nil, errCLIMediaFD
+	}
+	for _, name := range names {
+		n, err := strconv.Atoi(name)
+		if err != nil {
+			return nil, errCLIMediaFD
+		}
+		if n <= cliMediaFD || n == dirFD {
+			continue
+		}
+		flags, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0)
+		if err != nil || flags&unix.FD_CLOEXEC == 0 {
+			return nil, errCLIMediaFD
+		}
+	}
+	if _, err := unix.FcntlInt(cliMediaFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+		return nil, errCLIMediaFD
+	}
+	// os.NewFile registers an inherited descriptor only if it is nonblocking.
+	if err := unix.SetNonblock(cliMediaFD, true); err != nil {
+		_ = unix.Close(cliMediaFD)
+		return nil, errCLIMediaFD
+	}
+	pipe := os.NewFile(cliMediaFD, "CLI media pipe")
+	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
+		_ = pipe.Close()
+		return nil, errCLIMediaFD
+	}
+	return pipe, nil
+}
+
+func receiveCLIMediaPipe(parent context.Context, id int64, pipe *os.File, opts stagingpipe.ReceiveOptions) *CLIMediaPipe {
+	ctx, cancel := context.WithCancel(parent)
+	hub := ingest.New(0, 0)
+	m := &CLIMediaPipe{
+		stream: &fixtureCameraStream{id: id, hub: hub, generation: hub.Reset(nil), ctx: ctx, viewers: make(chan struct{}, cliMediaClients)},
+		hls:    &cliHLSSnapshot{id: id, ctx: ctx},
+		cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
+	}
+	go func() {
+		var haveFragment, haveHLS, ready bool
+		err := stagingpipe.Receive(ctx, pipe, opts, func(rec stagingpipe.Record) error {
+			switch rec.Kind {
+			case stagingpipe.Init:
+				return hub.FeedRemote(m.stream.generation, rec.MP4, nil)
+			case stagingpipe.Fragment:
+				if err := hub.FeedRemote(m.stream.generation, nil, rec.MP4); err != nil {
+					return err
+				}
+				haveFragment = true
+			case stagingpipe.HLS:
+				m.hls.publish(rec.Snapshot)
+				haveHLS = true
+			}
+			if !ready && haveFragment && haveHLS {
+				ready = true
+				close(m.ready)
+			}
+			return nil
+		})
+		// Fence all HTTP readers before clearing the published generation.
+		cancel()
+		m.hls.clear()
+		hub.Reset(err)
+		_ = pipe.Close()
+		if !errors.Is(err, context.Canceled) {
+			m.err = err
+		}
+		close(m.done)
+	}()
+	return m
+}
+
+// WaitReady waits for validated init, fragment and HLS data. Canceling this
+// wait alone does not close the bridge.
+func (m *CLIMediaPipe) WaitReady(ctx context.Context) error {
+	select {
+	case <-m.ready:
+		if m.stream.ctx.Err() == nil {
+			return ctx.Err()
+		}
+	case <-m.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-m.done:
+		if m.err != nil {
+			return m.err
+		}
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Done closes after media has been invalidated and the bridge closed.
+func (m *CLIMediaPipe) Done() <-chan struct{} { return m.done }
+
+// Err waits for Done and returns the terminal receive error, or nil on
+// intentional context cancellation or Close. EOF is an error in a live run.
+func (m *CLIMediaPipe) Err() error { <-m.done; return m.err }
+
+// Close cancels active media readers and closes the bridge. It is idempotent.
+func (m *CLIMediaPipe) Close() { m.cancel(); <-m.done }
+
+// cliHLSSnapshot is an immutable byte store as seen by HTTP. Only the single
+// validated pipe reader can publish. No I/O happens with the lock held.
+type cliHLSSnapshot struct {
+	id  int64
+	ctx context.Context
+	mu  sync.RWMutex
+
+	playlist string
+	assets   []stagingpipe.Asset // oldest to newest, at most cliHLSRetain
+}
+
+func (s *cliHLSSnapshot) publish(snap *stagingpipe.Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Wire order need not match playlist order. Use the validated playlist so
+	// the eviction order is chronological. Overlapping assets are immutable.
+	for line := range strings.SplitSeq(snap.Playlist, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		for _, asset := range snap.Assets {
+			if line != asset.Name {
+				continue
+			}
+			found := false
+			for _, old := range s.assets {
+				found = found || old.Name == asset.Name
+			}
+			if !found {
+				if len(s.assets) == cliHLSRetain {
+					copy(s.assets, s.assets[1:])
+					s.assets = s.assets[:cliHLSRetain-1]
+				}
+				s.assets = append(s.assets, asset)
+			}
+		}
+	}
+	s.playlist = snap.Playlist
+}
+
+func (s *cliHLSSnapshot) clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.playlist, s.assets = "", nil
+}
+
+func (s *cliHLSSnapshot) check(ctx context.Context, id int64) error {
+	if id != s.id {
+		return store.ErrCameraNotFound
+	}
+	if s.ctx.Err() != nil || s.playlist == "" {
+		return fs.ErrNotExist
+	}
+	return ctx.Err()
+}
+
+func (s *cliHLSSnapshot) Playlist(ctx context.Context, id int64) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.check(ctx, id); err != nil {
+		return "", err
+	}
+	return s.playlist, nil
+}
+
+func (s *cliHLSSnapshot) OpenSegment(ctx context.Context, id int64, name string) (localHLSSegment, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.check(ctx, id); err != nil {
+		return localHLSSegment{}, err
+	}
+	for _, asset := range s.assets {
+		if asset.Name == name {
+			file := &cliHLSSegmentReader{reader: bytes.NewReader(asset.TS), ctx: ctx, lifetime: s.ctx}
+			return localHLSSegment{File: file, Size: int64(len(asset.TS))}, nil
+		}
+	}
+	return localHLSSegment{}, fs.ErrNotExist
+}
+
+type cliHLSSegmentReader struct {
+	reader        *bytes.Reader
+	ctx, lifetime context.Context
+}
+
+func (r *cliHLSSegmentReader) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.lifetime.Err(); err != nil {
+		return 0, err
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.ReadAt(p, off)
+}
+
+func (r *cliHLSSegmentReader) Close() error { return nil }
+
+// NewWithAccountsAndCLIMediaPipe binds a single read-only pipe generation to
+// the existing media handlers without changing ordinary CLI routing. Wait for
+// runtime readiness before opening the HTTP listener.
+func NewWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, config AuthConfig, media MediaConfig, runtime *CLIMediaPipe) (http.Handler, error) {
+	if runtime == nil || runtime.stream == nil || runtime.hls == nil {
+		return nil, errors.New("CLI media pipe runtime is required")
+	}
+	if _, ok := repo.(cameraStreamRepository); !ok {
+		return nil, errors.New("CLI media requires a camera stream repository")
+	}
+	if media != (MediaConfig{}) || config.WebRTCICEEnabled || config.TrustProxyRealIP {
+		return nil, errors.New("CLI media cannot be combined with other staging opt-ins")
+	}
+	s, err := newServerWithAccountsAndMedia(version, repo, config, media)
+	if err != nil {
+		return nil, err
+	}
+	s.fixtureCameraStream = runtime.stream
+	s.localHLS = runtime.hls
+	return &cliMediaHTTP{server: s, runtime: runtime, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}, nil
+}
+
+type cliMediaHTTP struct {
+	server         *server
+	runtime        *CLIMediaPipe
+	hlsClients     chan struct{}
+	streamLifetime time.Duration
+}
+
+func (h *cliMediaHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path, camera := strings.CutPrefix(r.URL.Path, "/v1/cams/")
+	id, suffix, resource := strings.Cut(path, "/")
+	hlsRequest := strings.HasPrefix(suffix, "hls/")
+	if r.Method != http.MethodGet || !camera || !resource || id == "" || (!hlsRequest && suffix != "stream") {
+		h.server.ServeHTTP(w, r)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "private, no-store")
+	duration := h.streamLifetime
+	if hlsRequest {
+		duration = cliHLSWriteLifetime
+	}
+	deadline := time.Now().Add(duration)
+	writer := &cliMediaWriter{ResponseWriter: w, limit: deadline}
+	if err := writer.SetWriteDeadline(deadline); err != nil {
+		http.Error(w, "Media unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+	lifetime := h.runtime.stream.ctx
+	if lifetime.Err() == nil {
+		// Cancel in-flight DB work and fMP4 reads, including queued replay.
+		// Requests arriving after failure still go through normal authorization.
+		stop := context.AfterFunc(lifetime, cancel)
+		defer stop()
+	}
+	writer.mediaContext = ctx
+	writer.lifetime = lifetime
+	r = r.WithContext(ctx)
+	if hlsRequest {
+		if r.URL.EscapedPath() != r.URL.Path || strings.ContainsAny(suffix, "\\?#") {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case h.hlsClients <- struct{}{}:
+			defer func() { <-h.hlsClients }()
+		default:
+			http.Error(w, "HLS unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		// The regular handler also accepts query sessions and signed JWT
+		// shares. Do not pass either into it in this mode. Opaque session
+		// tokens cannot be JWTs (the alphabets are disjoint at '.').
+		u := *r.URL
+		u.RawQuery, u.ForceQuery = "", false
+		r.URL = &u
+		token, err := h.server.extractBearer(r)
+		if err != nil || len(token) != 43 || strings.Trim(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != "" {
+			r.Header = r.Header.Clone()
+			r.Header.Del("Authorization")
+		}
+	}
+	h.server.ServeHTTP(writer, r)
+	if writer.status == 0 && (ctx.Err() != nil || lifetime.Err() != nil) {
+		http.Error(writer, "Media unavailable", http.StatusServiceUnavailable)
+	}
+}
+
+// cliMediaWriter enforces an absolute write cap even when the stream handler
+// resets its usual rolling write deadline. Never append an error after media
+// has committed. An already in-flight network write retains its bounded deadline.
+type cliMediaWriter struct {
+	http.ResponseWriter
+	limit                  time.Time
+	mediaContext, lifetime context.Context
+	status                 int
+	media, blocked         bool
+}
+
+func (w *cliMediaWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *cliMediaWriter) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() || w.limit.Before(t) {
+		t = w.limit
+	}
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(t)
+}
+
+func (w *cliMediaWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.media = status == http.StatusOK || status == http.StatusPartialContent || status == http.StatusNotModified
+	if w.media && (w.mediaContext.Err() != nil || w.lifetime.Err() != nil) {
+		w.blocked = true
+		for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "Cursed-Code", "ETag", "Last-Modified", "X-Accel-Buffering"} {
+			w.Header().Del(name)
+		}
+		http.Error(w.ResponseWriter, "Media unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *cliMediaWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.blocked || w.media && (w.mediaContext.Err() != nil || w.lifetime.Err() != nil) {
+		return 0, context.Canceled
+	}
+	return w.ResponseWriter.Write(p)
+}

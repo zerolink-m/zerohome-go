@@ -1,0 +1,456 @@
+{
+  "schema": {
+    "path_template": "/v1/health",
+    "path_parameters": {},
+    "methods": {
+      "GET": {
+        "summary": "Готовность API",
+        "responses": {
+          "200": [
+            {
+              "code": "000",
+              "code_name": "SUCCESS",
+              "content_type": "application/json",
+              "description": "API доступен.",
+              "name": "healthy",
+              "body_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "const": "000"
+                  },
+                  "code_detail": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "object",
+                    "maxProperties": 0
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "properties": {
+                      "request_id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "generated_at": {
+                        "type": "integer"
+                      },
+                      "duration": {
+                        "type": "number"
+                      },
+                      "cursed_version": {
+                        "const": "1.2"
+                      },
+                      "deprecated": {
+                        "type": "boolean"
+                      },
+                      "expand": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "warnings": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "data": {
+                    "properties": {
+                      "status": {
+                        "title": "Status",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "status"
+                    ],
+                    "title": "HealthData",
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "code",
+                  "code_detail",
+                  "error",
+                  "metadata",
+                  "data"
+                ]
+              }
+            }
+          ],
+          "429": [
+            {
+              "code": "314",
+              "code_name": "TOO_MANY_REQUESTS",
+              "content_type": "application/json",
+              "description": "Общий лимит запросов исчерпан; повторите позже.",
+              "name": "rate_limited",
+              "body_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "const": "314"
+                  },
+                  "code_detail": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "object",
+                    "required": [
+                      "error"
+                    ],
+                    "properties": {
+                      "error": {
+                        "type": "string"
+                      },
+                      "fields": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "query": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "path": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "hint": {
+                        "type": "string"
+                      },
+                      "docs": {
+                        "type": "string"
+                      },
+                      "request_schema": {
+                        "type": "object"
+                      },
+                      "request_example": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "properties": {
+                      "request_id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "generated_at": {
+                        "type": "integer"
+                      },
+                      "duration": {
+                        "type": "number"
+                      },
+                      "cursed_version": {
+                        "const": "1.2"
+                      },
+                      "deprecated": {
+                        "type": "boolean"
+                      },
+                      "expand": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "warnings": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "data": {}
+                },
+                "required": [
+                  "code",
+                  "code_detail",
+                  "error",
+                  "metadata",
+                  "data"
+                ]
+              }
+            }
+          ],
+          "500": [
+            {
+              "code": "332",
+              "code_name": "INTERNAL_SERVER_ERROR",
+              "content_type": "application/json",
+              "description": "Сервер не смог выполнить запрос; повторите позже или передайте request_id администратору.",
+              "name": "zerohome_common_332",
+              "body_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "const": "332"
+                  },
+                  "code_detail": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "object",
+                    "required": [
+                      "error"
+                    ],
+                    "properties": {
+                      "error": {
+                        "type": "string"
+                      },
+                      "fields": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "query": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "path": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "headers": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "object",
+                          "required": [
+                            "error"
+                          ],
+                          "properties": {
+                            "error": {
+                              "type": "string"
+                            },
+                            "required": {
+                              "type": "boolean"
+                            },
+                            "type": {
+                              "type": "string"
+                            },
+                            "actual_type": {
+                              "type": "string"
+                            },
+                            "value": {}
+                          }
+                        }
+                      },
+                      "hint": {
+                        "type": "string"
+                      },
+                      "docs": {
+                        "type": "string"
+                      },
+                      "request_schema": {
+                        "type": "object"
+                      },
+                      "request_example": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "properties": {
+                      "request_id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "generated_at": {
+                        "type": "integer"
+                      },
+                      "duration": {
+                        "type": "number"
+                      },
+                      "cursed_version": {
+                        "const": "1.2"
+                      },
+                      "deprecated": {
+                        "type": "boolean"
+                      },
+                      "expand": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "warnings": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "data": {}
+                },
+                "required": [
+                  "code",
+                  "code_detail",
+                  "error",
+                  "metadata",
+                  "data"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

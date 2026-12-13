@@ -1,0 +1,294 @@
+package httpapi
+
+import (
+	"context"
+	"math"
+	"net/http"
+	"net/url"
+	"runtime/metrics"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	cursedapi "github.com/zerolink-m/cursedapi-go"
+)
+
+const (
+	statsPath          = "/v1/stats"
+	statsSampleLimit   = 1000 // As in the pinned collector, retain only recent samples per endpoint.
+	statsEndpointLimit = 128  // Bound memory independently of the caller's route classification.
+)
+
+func statsSection(path string) (string, bool) {
+	if path == statsPath {
+		return "", true
+	}
+	section, ok := strings.CutPrefix(path, statsPath+"/")
+	if !ok {
+		return "", false
+	}
+	switch section {
+	case "system", "streams", "cameras", "recordings", "motion", "users", "errors", "performance":
+		return section, true
+	default:
+		return "", false
+	}
+}
+
+func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
+	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
+	section, ok := statsSection(path)
+	if !ok || s.sessions == nil || r.Method == http.MethodOptions {
+		return false
+	}
+	if trailingSlash {
+		target := *r.URL
+		target.Path, target.RawPath = path, strings.TrimSuffix(target.RawPath, "/")
+		target.Scheme, target.Host = "http", r.Host
+		if r.TLS != nil {
+			target.Scheme = "https"
+		}
+		w.Header().Set("Location", target.String())
+		w.Header().Set("Content-Length", "0")
+		w.Header().Set("Cursed-Code", "055")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		return true
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")
+		return true
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	result, err := s.readStats(r, section)
+	if err == nil {
+		w.Header().Set("Cursed-Stats-Scope", "process")
+	}
+	s.writeSessionItems(w, r, result, err)
+	return true
+}
+
+func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	now := s.now()
+	const capacity, refill = 20, 20.0 / 60
+	remaining, retry := s.statsLimit.take(s.clientIP(r), now, capacity, refill)
+	if retry > 0 {
+		info := r.Context().Value(requestKey{}).(requestInfo)
+		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
+		return result, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	principal, err := s.authenticateSession(ctx, r, now)
+	if err != nil {
+		return result, err
+	}
+	if principal.UserID <= 0 || principal.Role != "admin" {
+		return result, s.sessionError("186", "Доступ только для администраторов", nil)
+	}
+	if section == "" || section == "motion" {
+		if field := statsPeriodError(r.URL.RawQuery); field != nil {
+			return result, s.sessionError("066", "Invalid query parameters", cursedapi.Record{
+				"query": cursedapi.Record{"period": field},
+			})
+		}
+	}
+
+	var data cursedapi.Record
+	switch section {
+	case "system":
+		data = s.stats.system(now)
+	case "streams":
+		data = s.stats.streams()
+	case "errors":
+		data = s.stats.errors()
+	case "performance":
+		data = s.stats.performance()
+	case "":
+		return result, s.sessionError("353", "Aggregate statistics are not available in the Go service", nil)
+	default:
+		return result, s.sessionError("353", "Statistics for this section are not available in the Go service", nil)
+	}
+	return cursedapi.Result{Code: "SUCCESS", Data: cursedapi.Record{section: data}}, nil
+}
+
+// Only the aggregate and motion endpoints accept a period (default 24 hours).
+// Neither is collected by Go, but validation still follows the pinned API.
+func statsPeriodError(rawQuery string) cursedapi.Record {
+	query, _ := url.ParseQuery(strings.ReplaceAll(rawQuery, ";", "%3B"))
+	values := query["period"]
+	if len(values) == 0 {
+		return nil
+	}
+	raw := values[len(values)-1]
+	fields := cursedapi.Record{}
+	period := parseItemPathInt(fields, "period", raw)
+	if field, ok := fields["period"].(cursedapi.Record); ok {
+		return field
+	}
+	if chars := []rune(raw); len(chars) > 200 {
+		raw = string(chars[:200]) + "..."
+	}
+	switch {
+	case period < 1:
+		return cursedapi.Record{"error": "out of range", "min": 1, "value": raw}
+	case period > 168:
+		return cursedapi.Record{"error": "out of range", "max": 168, "value": raw}
+	default:
+		return nil
+	}
+}
+
+// statsCollector is local to one HTTP server. The middleware supplies response
+// start times and known route labels, never request URLs or auth data.
+type statsCollector struct {
+	started    time.Time
+	activeFMP4 atomic.Int64
+	mu         sync.Mutex
+	endpoints  map[string]*statsDurationWindow
+	status     [200]uint64 // 400–599, indexed by status minus 400.
+}
+
+type statsDurationWindow struct {
+	samples []time.Duration
+	next    int
+}
+
+func (w *statsDurationWindow) add(sample time.Duration) {
+	if len(w.samples) < statsSampleLimit {
+		w.samples = append(w.samples, sample)
+		return
+	}
+	w.samples[w.next] = sample
+	w.next = (w.next + 1) % statsSampleLimit
+}
+
+func (w *statsDurationWindow) summary() cursedapi.Record {
+	minTime, maxTime := w.samples[0], w.samples[0]
+	var total float64
+	for _, sample := range w.samples {
+		minTime, maxTime = min(minTime, sample), max(maxTime, sample)
+		total += float64(sample)
+	}
+	return cursedapi.Record{
+		"count":  len(w.samples),
+		"avg_ms": roundStats(total / float64(len(w.samples)) / float64(time.Millisecond)),
+		"min_ms": roundStats(float64(minTime) / float64(time.Millisecond)),
+		"max_ms": roundStats(float64(maxTime) / float64(time.Millisecond)),
+	}
+}
+
+func (c *statsCollector) record(method, route string, status int, elapsed time.Duration) {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+	default:
+		method = "OTHER"
+	}
+	if route == "" {
+		route = "unmatched"
+	}
+	key := method + " " + route
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if status >= 400 && status < 600 {
+		c.status[status-400]++
+	}
+	if window := c.endpoints[key]; window != nil {
+		window.add(max(0, elapsed))
+	} else if len(c.endpoints) < statsEndpointLimit {
+		if c.endpoints == nil {
+			c.endpoints = make(map[string]*statsDurationWindow)
+		}
+		c.endpoints[key] = &statsDurationWindow{samples: []time.Duration{max(0, elapsed)}}
+	}
+}
+
+func (c *statsCollector) errors() cursedapi.Record {
+	c.mu.Lock()
+	counts := c.status
+	c.mu.Unlock()
+
+	var clientErrors, serverErrors uint64
+	var statuses []int
+	for i, count := range counts {
+		if i < 100 {
+			clientErrors += count
+		} else {
+			serverErrors += count
+		}
+		if count != 0 {
+			statuses = append(statuses, i)
+		}
+	}
+	slices.SortStableFunc(statuses, func(a, b int) int {
+		switch {
+		case counts[a] > counts[b]:
+			return -1
+		case counts[a] < counts[b]:
+			return 1
+		default:
+			return 0
+		}
+	})
+	byType := make(map[string]uint64)
+	for _, i := range statuses[:min(10, len(statuses))] {
+		byType["HTTP "+strconv.Itoa(400+i)] = counts[i]
+	}
+	// No dedicated RTSP/ONVIF failure hooks are wired into the Go collector.
+	return cursedapi.Record{
+		"errors_by_type": byType, "http_4xx": clientErrors, "http_5xx": serverErrors,
+		"rtsp_failures": 0, "onvif_failures": 0,
+	}
+}
+
+func (c *statsCollector) performance() cursedapi.Record {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	endpoints := make(map[string]cursedapi.Record, len(c.endpoints))
+	for key, window := range c.endpoints {
+		endpoints[key] = window.summary()
+	}
+	return cursedapi.Record{"endpoints": endpoints, "snapshots": cursedapi.Record{}}
+}
+
+func (c *statsCollector) streams() cursedapi.Record {
+	// Count live Go fMP4 HTTP responses, not upstream ingest processes. The
+	// Python HLS/WebRTC/legacy streaming protocols are not served here.
+	active := max(0, c.activeFMP4.Load())
+	return cursedapi.Record{
+		"active_streams": cursedapi.Record{"hls": 0, "webrtc": 0, "legacy": 0, "fmp4": active, "total": active},
+		"total_clients":  active,
+	}
+}
+
+func (c *statsCollector) system(now time.Time) cursedapi.Record {
+	samples := []metrics.Sample{
+		{Name: "/cpu/classes/total:cpu-seconds"},
+		{Name: "/cpu/classes/idle:cpu-seconds"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples)
+	// This is an estimate of Go runtime CPU use relative to its GOMAXPROCS
+	// budget over the process lifetime, not a sampled host CPU percentage.
+	total, idle := samples[0].Value.Float64(), samples[1].Value.Float64()
+	cpu := 0.0
+	if total > 0 {
+		cpu = roundStats(min(100, max(0, 100*(1-idle/total))))
+	}
+	mapped, released := samples[2].Value.Uint64(), samples[3].Value.Uint64()
+	// Report estimated runtime-managed physical memory only, not RSS or host
+	// memory. Empty maps indicate disk/network metrics are not collected.
+	return cursedapi.Record{
+		"cpu_percent": cpu,
+		"memory":      cursedapi.Record{"used_mb": roundStats(float64(mapped-min(mapped, released)) / (1 << 20))},
+		"disk":        cursedapi.Record{}, "network": cursedapi.Record{},
+		"uptime_seconds": int64(max(0, now.Sub(c.started)) / time.Second),
+	}
+}
+
+func roundStats(value float64) float64 { return math.RoundToEven(value*100) / 100 }
