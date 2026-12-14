@@ -87,17 +87,7 @@ func TestWebRTCLiveFFmpegLoopback(t *testing.T) {
 func testLiveEncoder(t *testing.T, enable, tone bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	args := []string{"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=20"}
-	if tone {
-		args = append(args, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-c:a", "aac")
-	}
-	args = append(args, "-t", "4", "-threads", "1", "-c:v", "libx264", "-tune", "zerolatency", "-g", "20", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1")
-	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", args...)
-	cmd.Env = []string{}
-	data, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := syntheticCameraAV(t, ctx, tone, "4")
 	cfg, repo, _ := liveTestConfig(t)
 	cfg.Audio = enable
 	h, in, err := NewWithLiveWebRTC("", repo, AuthConfig{}, MediaConfig{}, cfg)
@@ -124,6 +114,37 @@ func testLiveEncoder(t *testing.T, enable, tone bool) {
 		})
 	}()
 	tracks := answerWebRTCFixture(t, ctx, conn, offer.SDP, enable)
+	checkLiveTracks(t, tracks, deadline, enable, tone)
+	cfg.Producer.Hub.Reset(nil)
+	select {
+	case err := <-done:
+		if err == nil || cfg.Producer.Hub.Viewers() != 0 || in.source.valid() {
+			t.Fatalf("worker survived reset: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("encoder not reaped")
+	}
+}
+
+func syntheticCameraAV(t *testing.T, ctx context.Context, tone bool, duration string) []byte {
+	t.Helper()
+	args := []string{"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=20"}
+	if tone {
+		args = append(args, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-c:a", "aac")
+	}
+	// Model live fMP4: the trailing mfra index is not a replayable GOP.
+	args = append(args, "-t", duration, "-threads", "1", "-c:v", "libx264", "-tune", "zerolatency", "-g", "20", "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1")
+	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", args...)
+	cmd.Env = []string{}
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func checkLiveTracks(t *testing.T, tracks map[webrtc.RTPCodecType]*webrtc.TrackRemote, deadline time.Time, enable, tone bool) {
+	t.Helper()
 	video := tracks[webrtc.RTPCodecTypeVideo]
 	_ = video.SetReadDeadline(deadline)
 	pkt, _, err := video.ReadRTP()
@@ -140,7 +161,10 @@ func testLiveEncoder(t *testing.T, enable, tone bool) {
 		_ = a.SetReadDeadline(deadline)
 		var prev uint32
 		encoded := 0
-		for i := 0; i < 10; i++ {
+		// Peer.Play may supply silence while FFmpeg starts. Check ten
+		// packets from the first tone, allowing up to one second of preroll.
+		sampled := 0
+		for i := 0; i < 60 && sampled < 10; i++ {
 			p, _, err := a.ReadRTP()
 			if err != nil {
 				t.Fatal(err)
@@ -155,18 +179,12 @@ func testLiveEncoder(t *testing.T, enable, tone bool) {
 				}
 				encoded++
 			}
+			if !tone || encoded > 0 {
+				sampled++
+			}
 		}
-		if tone && encoded < 6 {
+		if sampled != 10 || tone && encoded < 6 {
 			t.Fatalf("only %d encoded audio packets", encoded)
 		}
-	}
-	cfg.Producer.Hub.Reset(nil)
-	select {
-	case err := <-done:
-		if err == nil || cfg.Producer.Hub.Viewers() != 0 || in.source.valid() {
-			t.Fatalf("worker survived reset: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("encoder not reaped")
 	}
 }
