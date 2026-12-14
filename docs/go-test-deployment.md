@@ -28,6 +28,14 @@ Expect `data.status` to be `ok` and `data.version.app` to default to `5.5.2`. Th
 
 The `local-test` image was built and smoke-tested in an isolated `--network none` container: UID 10001, both service routes, and normal exit after SIGTERM. This does not verify the optional media image target or a production rollout.
 
+## Standalone worker image
+
+Build separately with BuildKit: `docker build --target media-worker -t zerohome-go:media-worker .` This scratch image runs only `zerohome-media-worker` as `10001:10001` with the same digest-pinned FFmpeg 8.0.1 at `/usr/bin/ffmpeg`. It has no shell, server or listening port. The default `local-test` build needs neither the worker build nor the FFmpeg image.
+
+This is **not a Compose service**. Neither the local Compose stack nor plain `docker run` supplies the three distinct anonymous pipes required at exec: fd 3 for fragmented MP4 input, fd 4 for the sensitive source descriptor and fd 5 for binary output. A trusted supervisor and FD-preserving runtime must arrange them. Do not substitute mounts, arguments or environment variables.
+
+Enforce network isolation (`--network none` or equivalent) at launch; the image cannot enforce it. Use a read-only root and mount a fresh, size-limited tmpfs at `/tmp` owned by `10001:10001` with mode `0700`. Permit `close_range(CLOSE_RANGE_CLOEXEC)`, isolate and reap the process tree, and discard scratch on exit. Follow the [worker pipe and lifecycle contract](media-worker.md) before launching.
+
 ## Fallback when base images are unavailable
 
 With Go 1.26.8, the module dependencies available, and `curl`, run the same binary without Docker:
