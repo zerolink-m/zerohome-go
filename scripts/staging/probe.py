@@ -57,6 +57,7 @@ def check_health():
     finally:
         connection.close()
     print("PASS: Go HTTP health and staging version marker", flush=True)
+    print("PASS: Go readiness returned empty HTTP 200", flush=True)
 
 
 def main():

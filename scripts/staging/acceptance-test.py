@@ -33,6 +33,15 @@ def events(gate, omit=None, action='pass'):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_readiness_evidence_is_mandatory(self):
+        marker = 'PASS: Go readiness returned empty HTTP 200'
+        for gate in ('cli-smoke', 'socket-smoke'):
+            with self.subTest(gate=gate):
+                output = '\n'.join(runner.MARKERS[gate])
+                runner.verify_output(gate, output)
+                with self.assertRaises(runner.Failed):
+                    runner.verify_output(gate, output.replace(marker, ''))
+
     def test_inventory_covers_embedded_onnx_worker(self):
         path = 'internal/motion/onnx_worker.py'
         self.assertEqual(runner.source_inventory().get(path), runner.digest(runner.REPO / path))

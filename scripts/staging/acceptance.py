@@ -64,6 +64,7 @@ DOCKER_GATES = {'cli-smoke', 'restore', 'react-session', 'turn-allocation', 'bro
 PRIVILEGED = {'react-session', 'rtsp-media', 'browser-vp8', 'browser-opus', 'browser-turn'}
 PROBE = (
     'PASS: Go HTTP health and staging version marker',
+    'PASS: Go readiness returned empty HTTP 200',
     'PASS: Go registration, login and protected MySQL-backed session read',
     'PASS: authenticated ICE config and fixture HMAC (no STUN/TURN traffic)',
     'PASS: logout revoked only the login session',
