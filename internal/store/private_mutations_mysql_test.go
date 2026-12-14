@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/zerolink-m/zerohome-go/internal/providers/tuya"
 )
 
 func privateMutationSchema(t *testing.T, db *sql.DB) Principal {
@@ -124,12 +126,20 @@ func testConnectionDeleteMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	checkRows("5,6,7,8,9,10", "5,6,7,8,9,10")
 }
 
-func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+type tuyaInventoryFixture struct {
+	calls  int
+	status string
+}
+
+func setupTuyaSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB, provider *tuyaInventoryFixture) (Principal, int64, ConnectionSync) {
+	t.Helper()
 	owner := privateMutationSchema(t, db)
 	t.Setenv(connectionKeyEnv, strings.Repeat("ab", 32))
-	input, err := NewDisabledConnection("tuya_cloud", "Home", map[string]any{
-		"access_id": "project", "endpoint": "eu", "access_secret": "hidden-value", "tuya_uid": "linked",
-	})
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(tuyaMeta), &meta); err != nil {
+		t.Fatal(err)
+	}
+	input, err := NewDisabledConnection("tuya_cloud", "Home", meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,58 +149,66 @@ func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 		t.Fatal(err)
 	}
 	mysqlWant(t, db, `SELECT COUNT(*) FROM connection_credentials WHERE JSON_LENGTH(credentials)=1
-		AND credentials->>'$.aes256gcm_v1' IS NOT NULL AND credentials NOT LIKE '%hidden-value%'`, "1")
+		AND credentials->>'$.aes256gcm_v1' IS NOT NULL AND credentials NOT LIKE '%fixture-0123456789abcdef-extra%'`, "1")
 	mysqlExec(t, db, `INSERT INTO invitations (email,invited_by,status,device_type,device_id,invited_at,recipient_id)
 		VALUES ('guest@example.test',7,'accepted','connections',?,1,8)`, created.ID)
-	calls := 0
-	status := `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
 	transport := syncTransport(func(r *http.Request) (*http.Response, error) {
-		calls++
-		if r.URL.Host != "openapi.tuyaeu.com" || r.Method != "GET" || r.Header.Get("client_id") != "project" || r.Header.Get("sign") == "" {
+		provider.calls++
+		if r.URL.Host != "openapi.tuyaeu.com" || r.Method != "GET" || r.Header.Get("client_id") != "account" || r.Header.Get("sign") == "" {
 			t.Fatal("unexpected provider request")
 		}
 		var body string
 		switch r.URL.Path {
 		case "/v1.0/token":
 			body = `{"access_token":"synthetic"}`
-		case "/v1.0/users/linked/devices":
-			body = `[{"id":"lamp","uid":"linked","category":"kg","name":"Lamp"}]`
-		case "/v1.0/devices/lamp/specifications":
+		case "/v1.0/users/user/devices":
+			body = `[{"id":"Dev","uid":"user","category":"kg","name":"Lamp"}]`
+		case "/v1.0/devices/Dev/specifications":
 			body = `{"functions":[{"code":"switch_1","type":"Boolean"},{"code":"switch_2","type":"Boolean"}]}`
-		case "/v1.0/devices/lamp/status":
-			body = status
+		case "/v1.0/devices/Dev/status":
+			body = provider.status
 		default:
 			t.Fatal("unexpected provider path")
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"success":true,"result":` + body + `}`))}, nil
 	})
-	repo := ConnectionSync{Store: s, Transport: transport}
+	return owner, created.ID, ConnectionSync{Store: s, Transport: transport}
+}
+
+func checkTuyaInventory(t *testing.T, db *sql.DB) {
+	t.Helper()
+	mysqlWant(t, db, `SELECT COUNT(*) FROM switches m JOIN switches c ON c.parent=m.id JOIN connections a ON a.id=m.connection_id
+		WHERE m.owner=7 AND c.owner=7 AND c.connection_id=a.id AND m.external_id='Dev' AND c.external_id='Dev'
+		AND m.is_main=1 AND m.control_metadata=JSON_OBJECT('device_id','Dev','dp_codes',JSON_ARRAY('switch_1','switch_2'))
+		AND c.control_metadata=JSON_OBJECT('device_id','Dev','dp_code',c.external_switch_channel)
+		AND a.last_sync_error IS NULL AND a.meta NOT LIKE '%fixture-0123456789abcdef-extra%'`, "2")
+}
+
+func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	provider := tuyaInventoryFixture{status: `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`}
+	owner, id, repo := setupTuyaSyncMySQL(t, ctx, db, &provider)
 	check := func(p Principal, at int64, want error) {
 		t.Helper()
-		row, err := repo.syncConnection(ctx, p, created.ID, func() time.Time { return time.Unix(at, 0) })
+		row, err := repo.syncConnection(ctx, p, id, func() time.Time { return time.Unix(at, 0) })
 		if err != want || err != nil && row.ID != 0 {
 			t.Fatalf("sync at %d: got %v, want %v", at, err, want)
 		}
-		if err == nil && (row.ID != created.ID || row.Status != "online" || row.LastSyncedAt == nil || *row.LastSyncedAt != at || row.Meta["access_secret"] != nil) {
+		if err == nil && (row.ID != id || row.Status != "online" || row.LastSyncedAt == nil || *row.LastSyncedAt != at || row.Meta["access_secret"] != nil) {
 			t.Fatal("invalid sync projection")
 		}
 	}
 	check(owner, 101, ErrConnectionDisabled)
-	mysqlExec(t, db, `UPDATE connections SET enabled=1, last_sync_error='old' WHERE id=?`, created.ID)
+	mysqlExec(t, db, `UPDATE connections SET enabled=1, last_sync_error='old' WHERE id=?`, id)
 	check(Principal{UserID: 8, Role: "user"}, 102, ErrConnectionNotFound)
 	check(Principal{UserID: 9, Role: "admin"}, 103, ErrConnectionNotFound)
 	t.Setenv(connectionKeyEnv, strings.Repeat("cd", 32))
 	check(owner, 104, ErrConnectionSync)
 	t.Setenv(connectionKeyEnv, strings.Repeat("ab", 32))
-	if calls != 0 {
+	if provider.calls != 0 {
 		t.Fatal("provider called before authorization and decryption")
 	}
 	check(owner, 110, nil)
-	mysqlWant(t, db, `SELECT COUNT(*) FROM switches m JOIN switches c ON c.parent=m.id JOIN connections a ON a.id=m.connection_id
-		WHERE m.owner=7 AND c.owner=7 AND c.connection_id=a.id AND m.external_id='lamp' AND c.external_id='lamp'
-		AND m.is_main=1 AND m.control_metadata=JSON_OBJECT('device_id','lamp','dp_codes',JSON_ARRAY('switch_1','switch_2'))
-		AND c.control_metadata=JSON_OBJECT('device_id','lamp','dp_code',c.external_switch_channel)
-		AND a.last_sync_error IS NULL AND a.meta NOT LIKE '%hidden-value%'`, "2")
+	checkTuyaInventory(t, db)
 	mysqlExec(t, db, `UPDATE switches SET name='Mine',enabled=0,notify=1 WHERE external_switch_channel='switch_1'`)
 	check(owner, 120, nil)
 	mysqlWant(t, db, `SELECT COUNT(*) FROM switches`, "3")
@@ -198,7 +216,7 @@ func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	const revision = `SELECT CONCAT(sync_revision,':',last_synced_at) FROM connections`
 	mysqlWant(t, db, channels, "switch_1:1:110,switch_2:0:110")
 	mysqlWant(t, db, revision, "2:120")
-	status = `[{"code":"switch_1","value":false},{"code":"switch_2","value":true}]`
+	provider.status = `[{"code":"switch_1","value":false},{"code":"switch_2","value":true}]`
 	mysqlExec(t, db, `CREATE TRIGGER reject_finish BEFORE UPDATE ON connections FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'`)
 	check(owner, 130, ErrConnectionSync)
 	mysqlWant(t, db, channels, "switch_1:1:110,switch_2:0:110")
@@ -210,11 +228,78 @@ func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	// The second channel's newer report must fence the entire older discovery,
 	// including the first channel update already attempted in this transaction.
 	mysqlExec(t, db, `UPDATE switches SET state_updated_at=151 WHERE external_switch_channel='switch_2'`)
-	status = `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
+	provider.status = `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
 	check(owner, 150, ErrConnectionChanged)
 	mysqlWant(t, db, channels, "switch_1:0:140,switch_2:1:151")
 	mysqlWant(t, db, revision, "3:140")
 	mysqlWant(t, db, `SELECT COUNT(*) FROM switches WHERE external_switch_channel='switch_1' AND name='Mine' AND enabled=0 AND notify=1`, "1")
+}
+
+func testTuyaSyncEventsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	provider := tuyaInventoryFixture{status: `[{"code":"switch_1","value":false},{"code":"switch_2","value":false}]`}
+	owner, id, repo := setupTuyaSyncMySQL(t, ctx, db, &provider)
+	mysqlExec(t, db, `UPDATE connections SET enabled=1 WHERE id=?`, id)
+	if _, err := repo.syncConnection(ctx, owner, id, func() time.Time { return time.Unix(110, 0) }); err != nil {
+		t.Fatal(err)
+	}
+	calls := provider.calls
+	checkTuyaInventory(t, db)
+	// Only opt into notifications; retain the exact inventory written by sync.
+	mysqlExec(t, db, `UPDATE switches SET notify=1`)
+	check := func(states, jobs string) {
+		t.Helper()
+		mysqlWant(t, db, `SELECT GROUP_CONCAT(CONCAT(state,':',state_updated_at) ORDER BY is_main DESC, external_switch_channel) FROM switches`, states)
+		mysqlWant(t, db, `SELECT COUNT(*) FROM notification_jobs`, jobs)
+	}
+	source := tuya.EventSource{AccessID: "account", AccessSecret: "fixture-0123456789abcdef-extra", Endpoint: "eu", TuyaUID: "user"}
+	apply := func(uid int64, src tuya.EventSource, raw string, want int, wantErr error) {
+		t.Helper()
+		got, err := repo.Store.ApplyTuyaEvent(ctx, id, uid, src, []byte(raw), time.Unix(200, 0).UTC())
+		if got != want || err != wantErr {
+			t.Fatalf("changes %d, error %v; want %d, %v", got, err, want, wantErr)
+		}
+	}
+	apply(8, source, tuyaOn, 0, nil) // Accepted invitation is not ownership.
+	mysqlExec(t, db, `UPDATE connections SET enabled=0 WHERE id=?`, id)
+	apply(owner.UserID, source, tuyaOn, 0, nil)
+	mysqlExec(t, db, `UPDATE connections SET enabled=1 WHERE id=?`, id)
+	other := source
+	other.AccessID = "Account"
+	apply(owner.UserID, other, tuyaOn, 0, nil)
+	other = source
+	other.Endpoint = "us"
+	apply(owner.UserID, other, tuyaOn, 0, nil)
+	other = source
+	other.TuyaUID = "User"
+	apply(owner.UserID, other, tuyaOn, 0, nil)
+	t.Setenv(connectionKeyEnv, strings.Repeat("cd", 32))
+	apply(owner.UserID, source, tuyaOn, 0, ErrTuyaEventDB)
+	t.Setenv(connectionKeyEnv, strings.Repeat("ab", 32))
+	check("0:110,0:110,0:110", "0")
+
+	apply(owner.UserID, source, tuyaOn, 2, nil)
+	apply(owner.UserID, source, tuyaOn, 0, nil)
+	check("1:120,1:120,0:110", "2")
+
+	// Rotate outside the event AES key slice: both sources can decode the same
+	// fresh report, but only the current full secret may authorize it.
+	rotated := source
+	rotated.AccessSecret = strings.Replace(source.AccessSecret, "extra", "rotated", 1)
+	sealed := syncEnvelope(t, owner.UserID, id, "tuya_cloud", strings.Replace(tuyaMeta, source.AccessSecret, rotated.AccessSecret, 1))
+	mysqlExec(t, db, `UPDATE connection_credentials SET credentials=?, updated_at=130 WHERE connection_id=?`, sealed, id)
+	apply(owner.UserID, source, tuyaOff, 0, nil)
+	check("1:120,1:120,0:110", "2")
+	apply(owner.UserID, rotated, tuyaOff, 2, nil)
+	apply(owner.UserID, rotated, tuyaOn, 0, nil)
+	check("0:140,0:140,0:110", "4")
+	mysqlWant(t, db, `SELECT GROUP_CONCAT(COALESCE(s.external_switch_channel,'master') ORDER BY j.id)
+ FROM notification_jobs j JOIN switches s ON s.id=j.device_id WHERE j.kind='tuya' AND j.device_type='switches'
+ AND j.state='pending' AND j.payload->>'$.filter'='notify_state_change'`, "switch_1,master,switch_1,master")
+	checkTuyaInventory(t, db)
+	mysqlWant(t, db, `SELECT CONCAT(sync_revision,':',last_synced_at) FROM connections WHERE meta->>'$.access_secret' IS NULL`, "1:110")
+	if provider.calls != calls {
+		t.Fatal("events contacted inventory provider")
+	}
 }
 
 func testSwitchCreateMySQL(t *testing.T, ctx context.Context, db *sql.DB) {

@@ -106,6 +106,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"switch_read", testSwitchReadsMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
 		{"tuya_events", testTuyaEventsMySQL},
+		{"tuya_sync_events", testTuyaSyncEventsMySQL},
 		{"connection_sync", testConnectionSyncMySQL},
 		{"switch_create", testSwitchCreateMySQL},
 		{"camera_delete_bulk", testCameraDeleteBulkMySQL},
