@@ -43,7 +43,23 @@ func WithRecording(primary Consumer, nodeID, root string, hubs map[int64]*ingest
 	if primary == nil {
 		return nil, recorder.ErrBinding
 	}
-	return factory(primary, nodeID, root, hubs, enabled, limits, stopTimeout)
+	return factory(func(context.Context, store.ClusterLease, *ingest.Hub, uint64) (Consumer, error) {
+		return primary, nil
+	}, nodeID, root, hubs, enabled, limits, stopTimeout)
+}
+
+// PrimaryFactory builds a consumer for the generation captured at acquisition.
+// Calls are serialized with consumer execution per camera, but may overlap for
+// different cameras. Do not start work here: recorder admission can still fail.
+type PrimaryFactory func(context.Context, store.ClusterLease, *ingest.Hub, uint64) (Consumer, error)
+
+// WithRecordingFactory is WithRecording for acquisition-scoped consumers.
+// The holder, per-camera exclusion and recorder workers persist across builds.
+func WithRecordingFactory(build PrimaryFactory, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
+	if build == nil {
+		return nil, recorder.ErrBinding
+	}
+	return factory(build, nodeID, root, hubs, enabled, limits, stopTimeout)
 }
 
 type camera struct {
@@ -53,7 +69,7 @@ type camera struct {
 	worker *recorder.CameraWorker // accessed only while busy
 }
 
-func factory(primary Consumer, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
+func factory(build PrimaryFactory, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
 	if strings.TrimSpace(nodeID) == "" || len(hubs) == 0 || stopTimeout <= 0 {
 		return nil, recorder.ErrBinding
 	}
@@ -103,6 +119,17 @@ func factory(primary Consumer, nodeID, root string, hubs map[int64]*ingest.Hub, 
 			defer c.busy.Store(false)
 			if generation == 0 || generation != c.hub.Generation().ID {
 				return ingest.ErrStaleProducer
+			}
+			var primary Consumer
+			if build != nil {
+				var err error
+				primary, err = build(ctx, lease, c.hub, generation)
+				if err != nil {
+					return err
+				}
+				if primary == nil {
+					return recorder.ErrBinding
+				}
 			}
 			if !c.record {
 				return primary(ctx, lease, c.hub)

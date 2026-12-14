@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,13 +23,21 @@ import (
 )
 
 type repository struct {
+	mu                 sync.Mutex
+	advance            bool
 	acquired, released int
 	lose               bool
 }
 
 func (r *repository) TryAcquireClusterLease(_ context.Context, fn string, id int64, node, holder string, ttl int64) (*store.ClusterLease, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	generation := int64(42)
+	if r.advance {
+		generation += int64(r.acquired)
+	}
 	r.acquired++
-	return &store.ClusterLease{Function: fn, ResourceID: id, OwnerNodeID: node, Holder: holder, Generation: 42, ExpiresAt: time.Now().Unix() + ttl}, nil
+	return &store.ClusterLease{Function: fn, ResourceID: id, OwnerNodeID: node, Holder: holder, Generation: generation, ExpiresAt: time.Now().Unix() + ttl}, nil
 }
 func (r *repository) RenewClusterLease(_ context.Context, l store.ClusterLease, ttl int64, _ *bool) (*store.ClusterLease, error) {
 	if r.lose {
@@ -38,6 +47,8 @@ func (r *repository) RenewClusterLease(_ context.Context, l store.ClusterLease, 
 	return &l, nil
 }
 func (r *repository) ReleaseClusterLease(context.Context, store.ClusterLease) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.released++
 	return true, nil
 }
@@ -93,6 +104,116 @@ func TestRejectMismatchesBeforeEitherAdapterStarts(t *testing.T) {
 	}
 	if err := runner(t, &repository{}).Run(ctx, key, runtime.TaskHooks(factory, cancel)); !errors.Is(err, checked) {
 		t.Fatal(err)
+	}
+}
+
+func TestFactoryReacquisition(t *testing.T) {
+	for _, mode := range []string{"fresh", "same hub generation", "same lease generation", "reset before task"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "7"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				repo := &repository{advance: mode != "same lease generation"}
+				r := runner(t, repo)
+				type probe struct {
+					hub            *ingest.Hub
+					accepts, binds int
+					producer       relay.Producer
+				}
+				probes := map[int64]*probe{7: {hub: ingest.New(0, 0)}, 8: {hub: ingest.New(0, 0)}}
+				configs := make(map[int64]camera.Config)
+				for id, p := range probes {
+					configs[id] = camera.Config{Hub: p.hub, Record: id == 7, Secret: "secret",
+						Accept: func(ctx context.Context, got uint32) (net.Conn, error) {
+							if int64(got) != id {
+								t.Errorf("camera %d accepted %d", id, got)
+							}
+							p.accepts++
+							<-ctx.Done()
+							return nil, ctx.Err()
+						},
+						Bind: func(got relay.Producer) (webrtc.Input, error) {
+							p.binds++
+							p.producer = got
+							return input(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }), nil
+						},
+					}
+				}
+				limits := recorder.Rotation{TargetDuration: time.Second, MaxBytes: 4096, MaxClips: 1}
+				factory, err := camera.NewFactory("node", root, configs, limits, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				configs[8] = configs[7]
+				if _, err := camera.NewFactory("node", root, configs, limits, time.Second); !errors.Is(err, recorder.ErrBinding) {
+					t.Fatal("duplicate hub", err)
+				}
+				for round := 1; round <= 2; round++ {
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+					done := make(chan error, 2)
+					for id, p := range probes {
+						if round == 1 || mode != "same hub generation" {
+							p.hub.Reset(nil)
+						}
+						f := factory
+						if round == 2 && mode == "reset before task" {
+							f = func(ctx context.Context, l store.ClusterLease) (func(context.Context) error, error) {
+								task, err := factory(ctx, l)
+								p.hub.Reset(nil)
+								return task, err
+							}
+						}
+						// Exercise each rejection in isolation so sibling cancellation
+						// cannot mask a missing fence on the unrecorded camera.
+						if round == 2 && mode != "fresh" {
+							if (mode == "same lease generation") != (id == 7) {
+								continue
+							}
+						}
+						go func() {
+							done <- r.Run(ctx, worker.Key{Function: "ingest", ResourceID: id}, runtime.TaskHooks(f, cancel))
+						}()
+					}
+					synctest.Wait()
+					if round == 2 && mode != "fresh" {
+						want := ingest.ErrStaleProducer
+						if mode == "same lease generation" {
+							want = recorder.ErrBinding
+						}
+						if !errors.Is(context.Cause(ctx), want) {
+							t.Fatalf("cause %v, want %v", context.Cause(ctx), want)
+						}
+						for _, p := range probes {
+							if p.accepts != 1 || p.binds != 1 || p.hub.Viewers() != 0 {
+								t.Fatal("fenced acquisition started work")
+							}
+						}
+						return
+					}
+					for id, p := range probes {
+						got := p.producer
+						if p.accepts != round || p.binds != round || got.Hub != p.hub || got.Generation != p.hub.Generation().ID || got.Lease.ResourceID != id || got.LeaseContext.Err() != nil {
+							t.Fatalf("camera %d round %d: unexpected binding, cause %v", id, round, context.Cause(ctx))
+						}
+					}
+					if probes[7].hub.Viewers() != 1 || probes[8].hub.Viewers() != 0 {
+						t.Fatal("wrong recorder subscription")
+					}
+					cancel(nil)
+					for range probes {
+						if err := <-done; !errors.Is(err, context.Canceled) {
+							t.Fatal(err)
+						}
+					}
+					if repo.released != round*2 || probes[7].hub.Viewers() != 0 {
+						t.Fatal("incomplete drain")
+					}
+				}
+			})
+		})
 	}
 }
 
