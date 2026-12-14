@@ -336,6 +336,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")
 			return
 		}
+		if r.URL.Path == "/v1/docs" {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		}
 		w.Header().Set("Content-Type", doc.contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(doc.body)

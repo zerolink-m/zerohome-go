@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -38,6 +39,9 @@ func TestPublicDocuments(t *testing.T) {
 				if w.Code != 200 || w.Header().Get("Content-Type") != mime || w.Header().Get("Cursed-Request-Id") == "" {
 					t.Fatalf("%s: %d %v", path, w.Code, w.Header())
 				}
+				if path == "/v1/docs" && (!strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") || w.Header().Get("Referrer-Policy") != "no-referrer") {
+					t.Fatal("missing offline documentation policy")
+				}
 				body := w.Body.String()
 				for _, bad := range []string{host, testSecret, "private-", "opaque-token", "new-refresh", "logout", "/v1/sessions", "/v1/stats", "supported_streams"} {
 					if strings.Contains(body, bad) {
@@ -50,7 +54,7 @@ func TestPublicDocuments(t *testing.T) {
 				return body
 			}
 			docs := map[string]string{}
-			for path, mime := range map[string]string{"/v1/openapi.json": "application/json", "/v1/cursedapi.md": "text/markdown; charset=utf-8"} {
+			for path, mime := range map[string]string{"/v1/docs": "text/html; charset=utf-8", "/v1/openapi.json": "application/json", "/v1/cursedapi.md": "text/markdown; charset=utf-8"} {
 				docs[path] = fetch(h, path, "untrusted.invalid", mime)
 				if docs[path] != fetch(newHandler(), path, "other.invalid", mime) {
 					t.Errorf("unstable %s", path)
@@ -69,6 +73,10 @@ func TestPublicDocuments(t *testing.T) {
 				t.Fatalf("invalid document: %v", err)
 			}
 			md := docs["/v1/cursedapi.md"]
+			page := docs["/v1/docs"]
+			if !strings.Contains(page, html.EscapeString(md)) || strings.Contains(page, "<script") || !strings.Contains(page, `href="/v1/openapi.json"`) {
+				t.Fatal("HTML must show escaped public documentation and link to local OpenAPI")
+			}
 			want := map[string]string{"/v1/health": "GET", "/v1/version": "GET", "/v1/config": "GET", "/v1/config/time": "GET", "/v1/config/frontend": "GET"}
 			if mode == "accounts" {
 				want["/v1/auth/login"], want["/v1/auth/register"] = "POST", "POST"

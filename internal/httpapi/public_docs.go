@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"maps"
 	"net/http"
 	"slices"
@@ -100,7 +101,10 @@ func ordinaryServer(s *server, err error) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Keep the browser view self-contained: no CDN, scripts, or live API calls.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZeroHome public API</title></head><body><nav><a href="/v1/openapi.json">OpenAPI 3.1</a> · <a href="/v1/cursedapi.md">Markdown</a></nav><main><pre><code>` + html.EscapeString(md.String()) + `</code></pre></main></body></html>`
 	s.publicDocs = map[string]publicDocument{
+		"/v1/docs":         {"text/html; charset=utf-8", []byte(page)},
 		"/v1/openapi.json": {"application/json", body},
 		"/v1/cursedapi.md": {"text/markdown; charset=utf-8", []byte(md.String())},
 	}
