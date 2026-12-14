@@ -3,8 +3,10 @@ package motion
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/jpeg"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/cluster/worker"
 	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
@@ -32,6 +34,62 @@ func LocalPhotoWriter(db store.Store, photos *motionstore.Local) (motion.FrameWr
 	if db.DB == nil || photos == nil {
 		return nil, motion.ErrInvalidPhotoUpload
 	}
+	return photoWriter(db, func(ctx context.Context, repo leasedPhotoStore, id int64, d store.MotionDetection, data []byte) (store.MotionWriteResult, error) {
+		out, _, err := motion.SavePhoto(ctx, repo, photos, id, d, data)
+		return out, err
+	}), nil
+}
+
+// S3PhotoWriter is an opt-in Config.WriteFrame for leased motion workers.
+// As with LocalPhotoWriter, upload failure alone leaves a failed photo, not
+// a failed detection. Never replay a detection with committed IDs on error.
+func S3PhotoWriter(db store.Store, photos *motionstore.S3) (motion.FrameWriter, error) {
+	if db.DB == nil || photos == nil {
+		return nil, motion.ErrInvalidPhotoUpload
+	}
+	return photoWriter(db, func(ctx context.Context, repo leasedPhotoStore, id int64, d store.MotionDetection, data []byte) (store.MotionWriteResult, error) {
+		upload := &s3Upload{ctx: ctx, cameraID: id, photos: photos}
+		out, state, err := motion.SavePhoto(ctx, repo, upload, id, d, data)
+		// SavePhoto already handles cleanup for acknowledged PUTs. A lost
+		// response on every attempt can also leave bytes at this fresh key.
+		if upload.ambiguous {
+			discard := state == store.MotionPhotoFailed
+			if !discard {
+				recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				ok, checkErr := repo.CanDiscardMotionPhoto(recovery, id, out)
+				discard = ok && checkErr == nil
+				err = errors.Join(err, checkErr)
+			}
+			if discard && upload.Delete(out.PhotoKey) != nil {
+				err = errors.Join(err, motion.ErrPhotoCleanup)
+			}
+		}
+		return out, err
+	}), nil
+}
+
+// One adapter per detection, shared only by its two same-key attempts.
+type s3Upload struct {
+	ctx       context.Context
+	cameraID  int64
+	photos    *motionstore.S3
+	ambiguous bool
+}
+
+func (u *s3Upload) Put(key string, data []byte) error {
+	err := u.photos.PutScopedContext(u.ctx, u.cameraID, key, data)
+	u.ambiguous = err != nil && !errors.Is(err, motionstore.ErrTooLarge) && !errors.Is(err, motionstore.ErrInvalidKey)
+	return err
+}
+
+func (u *s3Upload) Delete(key string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(u.ctx), 5*time.Second)
+	defer cancel()
+	return u.photos.DeleteScopedContext(ctx, u.cameraID, key)
+}
+
+func photoWriter(db store.Store, save func(context.Context, leasedPhotoStore, int64, store.MotionDetection, []byte) (store.MotionWriteResult, error)) motion.FrameWriter {
 	return func(ctx context.Context, id int64, d store.MotionDetection, f motion.Frame) (store.MotionWriteResult, error) {
 		if err := ctx.Err(); err != nil {
 			return store.MotionWriteResult{}, err
@@ -54,7 +112,6 @@ func LocalPhotoWriter(db store.Store, photos *motionstore.Local) (motion.FrameWr
 		if err := checkGrant(ctx, lease); err != nil {
 			return store.MotionWriteResult{}, err
 		}
-		out, _, err := motion.SavePhoto(ctx, leasedPhotoStore{db, lease}, photos, id, d, buf.Bytes())
-		return out, err
-	}, nil
+		return save(ctx, leasedPhotoStore{db, lease}, id, d, buf.Bytes())
+	}
 }

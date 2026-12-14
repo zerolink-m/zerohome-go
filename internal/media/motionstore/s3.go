@@ -113,15 +113,32 @@ func (s *S3) GetScoped(cameraID int64, key string) ([]byte, error) {
 	return s.GetScopedContext(context.Background(), cameraID, key)
 }
 
+// PutScopedContext writes only within cameraID's namespace. Even cancellation
+// can leave a complete object if the response was lost.
+func (s *S3) PutScopedContext(ctx context.Context, cameraID int64, key string, data []byte) error {
+	_, err := s.scopedRequest(ctx, cameraID, http.MethodPut, key, data)
+	return err
+}
+
+// DeleteScopedContext removes a camera-scoped object idempotently.
+func (s *S3) DeleteScopedContext(ctx context.Context, cameraID int64, key string) error {
+	_, err := s.scopedRequest(ctx, cameraID, http.MethodDelete, key, nil)
+	return err
+}
+
 // GetScopedContext bounds the camera-scoped GET by both ctx and the store timeout.
 func (s *S3) GetScopedContext(ctx context.Context, cameraID int64, key string) ([]byte, error) {
+	return s.scopedRequest(ctx, cameraID, http.MethodGet, key, nil)
+}
+
+func (s *S3) scopedRequest(ctx context.Context, cameraID int64, method, key string, data []byte) ([]byte, error) {
 	if _, err := scopedFilename(cameraID, key); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	photo, err := s.requestContext(ctx, http.MethodGet, key, nil)
+	photo, err := s.requestContext(ctx, method, key, data)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
