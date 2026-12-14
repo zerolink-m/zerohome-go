@@ -72,7 +72,8 @@ class MediaGateTest(unittest.TestCase):
             self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true', '--worker-kill']), 0)
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
-                            'TestLiveMotionPhotosMySQL/opt_out',
+                            'TestLiveMotionPhotosMySQL/opt_out', 'TestS3PhotoWriterMySQL/stale',
+                            'TestS3PhotoTelegramMySQL/opt_out', 'TestS3PhotoTelegramMySQL/cancel_get',
                             'TestTelegramWorkerMySQL/claim_expires_between_recipients'):
                 with self.subTest(missing=missing):
                     self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
