@@ -23,7 +23,7 @@ type NewUser struct {
 	LocalConnectionsAllowed              bool
 }
 
-// UserEmailConflict records which normalized email violated the unique index.
+// UserEmailConflict records which normalized email was unavailable.
 // Error deliberately omits the email, so logging the error does not expose it.
 type UserEmailConflict struct{ Email string }
 
@@ -109,6 +109,12 @@ func (s Store) insertUsers(ctx context.Context, inputs []NewUser, results []User
 		if id <= 0 {
 			return errors.New("insert created user: invalid generated ID")
 		}
+		if err := guardDirectGrantEmail(ctx, tx, nil, email); err != nil {
+			if errors.Is(err, ErrEmailTaken) {
+				return &UserEmailConflict{Email: email}
+			}
+			return err
+		}
 		results[i].User = UserProfile{
 			ID: id, Name: u.Name, Surname: u.Surname, Email: email, Role: role,
 			LocalConnectionsAllowed: u.LocalConnectionsAllowed, AddedAt: ts, UpdatedAt: ts,
@@ -118,4 +124,41 @@ func (s Store) insertUsers(ctx context.Context, inputs []NewUser, results []User
 		return fmt.Errorf("commit created users: %w", err)
 	}
 	return nil
+}
+
+// Direct camera and switch readers still authorize by email, even when an
+// invitation has a recipient_id. Neither release nor claim such an address;
+// a legacy NULL cannot safely be attributed to the next account. Connection
+// grants follow recipient_id instead. Never rewrite an existing invitation.
+//
+// Run after the user write, before commit. Acceptance locks the recipient
+// user too. A locking read sees current grants even in a repeatable-read
+// batch; a deadlock with an invitation writer must abort, never skip the check.
+// Use the schema's case-insensitive email index (conservatively reserving
+// collation equivalents too), not a locking scan of every invitation.
+const directGrantEmailQuery = `SELECT 1 FROM invitations
+ WHERE status = 'accepted' AND device_type IN ('cams','switches')
+ AND email IN (CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci,
+               CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci)
+ AND (? OR CAST(LOWER(?) AS BINARY) <> CAST(LOWER(?) AS BINARY))
+ LIMIT 1 LOCK IN SHARE MODE`
+
+func guardDirectGrantEmail(ctx context.Context, tx *sql.Tx, previous *string, email string) error {
+	old := email
+	if previous != nil {
+		old = *previous
+	}
+	// Some readers lowercase in Go, others in SQL. Allow a case-only
+	// edit only if both agree the address is unchanged.
+	check := previous == nil || invitationLowerEmail(old) != invitationLowerEmail(email)
+	var one int
+	err := tx.QueryRowContext(ctx, directGrantEmailQuery, old, email, check, old, email).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return fmt.Errorf("check direct invitation email: %w", err)
+	default:
+		return ErrEmailTaken
+	}
 }

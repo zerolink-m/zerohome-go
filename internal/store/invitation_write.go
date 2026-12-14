@@ -389,14 +389,18 @@ func (s Store) AcceptInvitation(ctx context.Context, p Principal, id int64, now 
 			if err := invitationWriteCheckCoverage(ctx, tx, target.connection, recipientID); err != nil {
 				return err
 			}
-			if connection {
-				if recipientID == 0 {
+			// Even an admin must not activate a direct grant for an absent
+			// account or for a bound account whose email no longer matches.
+			if changed {
+				if recipientID == 0 || (!connection && invitationLowerEmail(email) != invitationLowerEmail(row.Email)) {
 					return ErrInvitationWriteRecipientAbsent
 				}
+				row.recipient = sql.NullInt64{Int64: recipientID, Valid: true}
+			}
+			if connection {
 				if recipientID == target.owner {
 					return ErrInvitationWriteOwner
 				}
-				row.recipient = sql.NullInt64{Int64: recipientID, Valid: true}
 				if _, err := tx.ExecContext(ctx, consumeCoveredDeviceInvitations, invitationLowerEmail(email),
 					target.connection, target.owner, target.connection, target.owner); err != nil {
 					return err
