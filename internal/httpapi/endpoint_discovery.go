@@ -15,6 +15,13 @@ import (
 // Register discovery alongside the real action, so a disabled route never
 // gains a schema or an advertised method. See Python 2d9667f, app/core/cursed_api.py.
 func (s *server) registerEndpointDiscovery(path, method string, contract endpointContract) error {
+	// Keep an explicit allowlist even if another contract defaults to public.
+	if contract.access == discoveryPublic {
+		switch path {
+		case clientConfigPath, clientConfigFrontendPath, clientConfigTimePath, authPrefix + "login", authPrefix + "register":
+			s.publicOperations = append(s.publicOperations, publicOperation{path, method, contract.shape})
+		}
+	}
 	auth := "off"
 	methods := []string{method, http.MethodOptions}
 	if method == http.MethodPost {
