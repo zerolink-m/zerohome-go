@@ -18,6 +18,18 @@ For additional checks on a disposable Linux host, run `GOMAXPROCS=2 python3 -I s
 
 These checks exercise generated media and simulated detector outputs. They cannot establish trained-model accuracy or prove that the ordinary CLI starts against a migrated database. For that startup and playback check, see [the socket runner's `--media` mode](staging-socket-smoke.md). Never substitute a partial test schema for its reviewed export.
 
+### Disposable binary upgrade and rollback (public-only)
+
+```bash
+GOMAXPROCS=2 GOPROXY=off python3 -I scripts/staging/binary-rollback-smoke.py
+```
+
+Run independently on trusted Linux with `/proc`, executable `/tmp`, Python 3.12+, Git, local Go 1.26.8 and modules already cached in `~/go/pkg/mod`. Use a disposable host with outbound traffic blocked. The script accepts no deployment inputs. It archives committed `24b5aaf` and `HEAD` from local Git (not working-tree edits), then builds both ordinary CLIs offline before launching either. Sources, build cache, releases, logs and the `current` symlink live in one private temporary directory. No checkout switch, installed binary, service manager, Docker, DSN or application environment is used.
+
+Each restart atomically replaces `current`, runs its binary on `127.0.0.1:0`, checks the child executable, empty HTTP 200 `/readyz`, `/v1/health` and `/v1/version`, then requires clean SIGTERM exit. After upgrading from the older revision to HEAD, a copy of HEAD with a deliberately wrong version marker must fail specifically that check. The smoke reselects and verifies the last good release (HEAD), then switches back to the older binary and verifies it again. Success is reported only after cleanup.
+
+Version markers are synthetic configuration, not embedded build provenance. The two revisions may have identical Go sources. Only release selection is atomic, not service availability. This is **public-only** process evidence, not a DB migration or data rollback test, authenticated coverage, a staging acceptance gate or production acceptance.
+
 ## Running it
 
 From the Go checkout:
