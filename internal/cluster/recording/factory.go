@@ -43,7 +43,7 @@ func WithRecording(primary Consumer, nodeID, root string, hubs map[int64]*ingest
 	if primary == nil {
 		return nil, recorder.ErrBinding
 	}
-	return factory(func(context.Context, store.ClusterLease, *ingest.Hub, uint64) (Consumer, error) {
+	return WithRecordingFactory(func(context.Context, store.ClusterLease, *ingest.Hub, uint64) (Consumer, error) {
 		return primary, nil
 	}, nodeID, root, hubs, enabled, limits, stopTimeout)
 }
@@ -59,6 +59,26 @@ func WithRecordingFactory(build PrimaryFactory, nodeID, root string, hubs map[in
 	if build == nil {
 		return nil, recorder.ErrBinding
 	}
+	return factory(func(ctx context.Context, l store.ClusterLease, h *ingest.Hub, gen uint64) (Consumer, uint64, error) {
+		if gen == 0 {
+			return nil, 0, ingest.ErrStaleProducer
+		}
+		primary, err := build(ctx, l, h, gen)
+		return primary, gen, err
+	}, nodeID, root, hubs, enabled, limits, stopTimeout)
+}
+
+// GenerationFactory runs under the per-camera guard, after validating the
+// acquisition snapshot. It may reserve a fresh generation on an exclusively
+// owned hub. Return that exact ID; start producers only inside the consumer,
+// after synchronous recorder subscription (if enabled).
+type GenerationFactory func(context.Context, store.ClusterLease, *ingest.Hub, uint64) (Consumer, uint64, error)
+
+// WithGenerationFactory is WithRecordingFactory for tasks owning their source.
+func WithGenerationFactory(build GenerationFactory, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
+	if build == nil {
+		return nil, recorder.ErrBinding
+	}
 	return factory(build, nodeID, root, hubs, enabled, limits, stopTimeout)
 }
 
@@ -69,7 +89,7 @@ type camera struct {
 	worker *recorder.CameraWorker // accessed only while busy
 }
 
-func factory(build PrimaryFactory, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
+func factory(build GenerationFactory, nodeID, root string, hubs map[int64]*ingest.Hub, enabled map[int64]bool, limits recorder.Rotation, stopTimeout time.Duration) (runtime.Factory, error) {
 	if strings.TrimSpace(nodeID) == "" || len(hubs) == 0 || stopTimeout <= 0 {
 		return nil, recorder.ErrBinding
 	}
@@ -105,7 +125,7 @@ func factory(build PrimaryFactory, nodeID, root string, hubs map[int64]*ingest.H
 		if holder != lease.Holder {
 			return nil, recorder.ErrBinding
 		}
-		generation := c.hub.Generation().ID
+		snapshot := c.hub.Generation().ID
 		return func(work context.Context) error {
 			if work == nil || work.Done() != ctx.Done() || lease.ExpiresAt <= time.Now().Unix() {
 				return recorder.ErrBinding
@@ -117,19 +137,23 @@ func factory(build PrimaryFactory, nodeID, root string, hubs map[int64]*ingest.H
 				return recorder.ErrBusy
 			}
 			defer c.busy.Store(false)
-			if generation == 0 || generation != c.hub.Generation().ID {
+			generation := snapshot
+			if generation != c.hub.Generation().ID {
 				return ingest.ErrStaleProducer
 			}
 			var primary Consumer
 			if build != nil {
 				var err error
-				primary, err = build(ctx, lease, c.hub, generation)
+				primary, generation, err = build(ctx, lease, c.hub, generation)
 				if err != nil {
 					return err
 				}
 				if primary == nil {
 					return recorder.ErrBinding
 				}
+			}
+			if generation == 0 || generation != c.hub.Generation().ID {
+				return ingest.ErrStaleProducer
 			}
 			if !c.record {
 				return primary(ctx, lease, c.hub)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -377,6 +378,206 @@ func TestCameraLifecycle(t *testing.T) {
 				}
 				if _, err := peer.Read(make([]byte, 1)); err == nil {
 					t.Fatal("peer still open")
+				}
+			})
+		})
+	}
+}
+
+func TestOwnedSource(t *testing.T) {
+	for _, mode := range []string{"reacquire", "duplicate lease", "admission", "loss", "source", "relay", "input", "recording", "replacement", "timeout", "input timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "7"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				h := ingest.New(0, 0)
+				repo := &repository{advance: mode != "duplicate lease", lose: mode == "loss"}
+				r := runner(t, repo)
+				failure := errors.New("synthetic failure")
+				fail := make(chan struct{})
+				unblock := make(chan struct{})
+				var starts, stops int
+				var generation uint64
+				var bound relay.Producer
+				var accepting, encoding atomic.Bool
+				timeout := mode == "timeout" || mode == "input timeout"
+				record := mode != "duplicate lease" && mode != "replacement"
+				cfg := camera.Config{Hub: h, Secret: "secret", Record: record,
+					Source: func(ctx context.Context, got *ingest.Hub, gen uint64) error {
+						grant, ok := worker.CurrentLease(ctx)
+						if !ok || grant.ResourceID != 7 || got != h || gen != h.Generation().ID || gen <= generation || record && h.Viewers() == 0 {
+							t.Error("source started without pinned grant, hub or recorder")
+						}
+						starts++
+						generation = gen
+						defer func() { stops++ }()
+						if !record {
+							if err := got.FeedRemote(gen, []byte("init"), []byte("fragment")); err != nil {
+								return err
+							}
+						}
+						select {
+						case <-fail:
+							if mode == "source" {
+								return failure
+							}
+							if mode == "recording" {
+								if err := got.FeedRemote(gen, []byte("invalid init"), nil); err != nil {
+									return err
+								}
+							}
+						case <-ctx.Done():
+						}
+						<-ctx.Done()
+						if got.FeedRemote(gen, []byte("cleanup"), nil) != ingest.ErrStaleProducer {
+							t.Error("source could publish during cleanup")
+						}
+						if mode == "loss" || mode == "timeout" {
+							<-unblock
+						}
+						return ctx.Err()
+					},
+					Accept: func(ctx context.Context, id uint32) (net.Conn, error) {
+						accepting.Store(true)
+						defer accepting.Store(false)
+						if mode == "relay" {
+							select {
+							case <-fail:
+								return nil, failure
+							case <-ctx.Done():
+							}
+						}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					},
+					Bind: func(p relay.Producer) (webrtc.Input, error) {
+						bound = p
+						return input(func(ctx context.Context) error {
+							encoding.Store(true)
+							defer encoding.Store(false)
+							if mode == "input timeout" {
+								<-ctx.Done()
+								<-unblock
+								return ctx.Err()
+							}
+							if !record {
+								sub, ok := p.Hub.SubscribeGeneration(p.Generation)
+								if !ok {
+									return ingest.ErrStaleProducer
+								}
+								defer sub.Close()
+								for _, want := range []string{"init", "fragment"} {
+									data, err := sub.Next(ctx)
+									if err != nil || string(data) != want {
+										t.Error("missing source data", err)
+										return failure
+									}
+								}
+							}
+							if mode == "input" {
+								select {
+								case <-fail:
+									return failure
+								case <-ctx.Done():
+								}
+							}
+							<-ctx.Done()
+							return ctx.Err()
+						}), nil
+					},
+				}
+				limits := recorder.Rotation{TargetDuration: time.Second, MaxBytes: 4096, MaxClips: 1}
+				if mode == "admission" {
+					limits.MaxBytes = 0
+				}
+				factory, err := camera.NewFactory("node", root, map[int64]camera.Config{7: cfg}, limits, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for round := 1; round <= 2; round++ {
+					before := h.Generation().ID
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+					done := make(chan error, 1)
+					go func() { done <- r.Run(ctx, key, runtime.TaskHooks(factory, cancel)) }()
+					synctest.Wait()
+					if mode == "admission" || round == 2 && mode == "duplicate lease" {
+						want := recorder.ErrInput
+						if round == 2 {
+							want = recorder.ErrBinding
+							if h.Generation().ID != before {
+								t.Fatal("duplicate reset")
+							}
+						}
+						if err := <-done; !errors.Is(err, want) || starts != round-1 || accepting.Load() || encoding.Load() || h.Viewers() != 0 {
+							t.Fatal("unexpected admission", err)
+						}
+						return
+					}
+					if starts != round || !accepting.Load() || !encoding.Load() || bound.Hub != h || bound.Generation != generation || generation != before+1 {
+						t.Fatal("incoherent acquisition", context.Cause(ctx))
+					}
+					duplicate, err := factory(bound.LeaseContext, bound.Lease)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := duplicate(bound.LeaseContext); !errors.Is(err, recorder.ErrBusy) || h.Generation().ID != generation {
+						t.Fatal("duplicate task", err)
+					}
+					want := failure
+					switch mode {
+					case "loss":
+						time.Sleep(time.Second)
+						want = worker.ErrLeaseLost
+					case "replacement":
+						h.Reset(nil)
+						want = ingest.ErrStaleProducer
+					case "recording":
+						close(fail)
+						want = recorder.ErrInput
+					case "reacquire", "duplicate lease", "timeout", "input timeout":
+						cancel(nil)
+						want = context.Canceled
+					default:
+						close(fail)
+					}
+					synctest.Wait()
+					if h.FeedRemote(generation, []byte("late"), nil) != ingest.ErrStaleProducer || h.Viewers() != 0 || accepting.Load() || encoding.Load() != (mode == "input timeout") || bound.LeaseContext.Err() == nil {
+						t.Fatal("uncanceled work or stale publisher")
+					}
+					if mode == "replacement" && h.Generation().ID != generation+1 {
+						t.Fatal("replacement reset")
+					}
+					if mode == "loss" || timeout {
+						if len(done) != 0 || repo.released != 0 {
+							t.Fatal("did not await cleanup")
+						}
+						if timeout {
+							time.Sleep(time.Second)
+							synctest.Wait()
+							if len(done) == 0 {
+								t.Fatal("task stop unbounded")
+							}
+							want = context.DeadlineExceeded
+						}
+						close(unblock)
+						synctest.Wait()
+					}
+					err = <-done
+					if !errors.Is(err, want) || stops != round || repo.acquired != round {
+						t.Fatalf("round %d: %v, want %v; stops %d", round, err, want, stops)
+					}
+					if mode != "reacquire" && mode != "duplicate lease" {
+						if repo.released != 0 {
+							t.Fatal("released failed task")
+						}
+						return
+					}
+					if repo.released != round {
+						t.Fatal("missing release")
+					}
 				}
 			})
 		})
