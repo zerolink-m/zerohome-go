@@ -277,6 +277,16 @@ func (s Store) mutateClusterLease(ctx context.Context, op, function string, reso
 	return false, fmt.Errorf("%s cluster lease: %w", op, err)
 }
 
+func lockClusterLeaseRow(ctx context.Context, tx *sql.Tx, function string, resourceID int64) (*clusterLeaseRow, error) {
+	r := new(clusterLeaseRow)
+	err := tx.QueryRowContext(ctx, lockClusterLease, function, resourceID).Scan(&r.id, &r.function,
+		&r.owner, &r.generation, &r.expiresAt, &r.holder, &r.recipient, &r.transferExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
 func (s Store) clusterLeaseTransaction(ctx context.Context, function string, resourceID int64, mutate func(*sql.Tx, *clusterLeaseRow) (bool, error)) (bool, error) {
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -284,12 +294,8 @@ func (s Store) clusterLeaseTransaction(ctx context.Context, function string, res
 	}
 	defer tx.Rollback()
 
-	r := new(clusterLeaseRow)
-	err = tx.QueryRowContext(ctx, lockClusterLease, function, resourceID).Scan(&r.id, &r.function,
-		&r.owner, &r.generation, &r.expiresAt, &r.holder, &r.recipient, &r.transferExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		r = nil
-	} else if err != nil {
+	r, err := lockClusterLeaseRow(ctx, tx, function, resourceID)
+	if err != nil {
 		return false, err
 	}
 	ok, err := mutate(tx, r)

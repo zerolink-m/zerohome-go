@@ -184,7 +184,7 @@ func runLiveMotionWorker(t *testing.T, writer motion.FrameWriter, stopBeforeWrit
 				t.Fatal(err)
 			}
 			repo := &controlledLease{lost: make(chan struct{})}
-			runner, err := worker.New(repo, worker.Config{NodeID: "node", TTL: 6 * time.Second, RenewInterval: time.Second, StopTimeout: 3 * time.Second})
+			runner, err := worker.New(repo, worker.Config{NodeID: "node", Holder: "live-probe", TTL: 6 * time.Second, RenewInterval: time.Second, StopTimeout: 3 * time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
