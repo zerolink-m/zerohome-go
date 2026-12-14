@@ -19,14 +19,16 @@ import (
 const secret = "synthetic-pipe-secret"
 
 type repository struct {
-	mode      string
-	releases  int
-	hub       *ingest.Hub
-	accepting bool
+	mode         string
+	acquisitions int64
+	releases     int
+	hub          *ingest.Hub
+	accepting    bool
 }
 
 func (r *repository) TryAcquireClusterLease(_ context.Context, fn string, id int64, node, holder string, ttl int64) (*store.ClusterLease, error) {
-	return &store.ClusterLease{Function: fn, ResourceID: id, OwnerNodeID: node, Holder: holder, Generation: 42, ExpiresAt: time.Now().Unix() + ttl}, nil
+	r.acquisitions++
+	return &store.ClusterLease{Function: fn, ResourceID: id, OwnerNodeID: node, Holder: holder, Generation: r.acquisitions, ExpiresAt: time.Now().Unix() + ttl}, nil
 }
 
 func (r *repository) RenewClusterLease(_ context.Context, l store.ClusterLease, ttl int64, _ *bool) (*store.ClusterLease, error) {
@@ -121,6 +123,32 @@ func TestRequiresAuthenticatedWorker(t *testing.T) {
 	}
 }
 
+func pipeAdapter(t *testing.T, r *repository) (*relay.Adapter, chan net.Conn, error) {
+	t.Helper()
+	incoming := make(chan net.Conn)
+	failure := errors.New("accept failed")
+	a, err := relay.New("node", secret, func(ctx context.Context, id uint32) (net.Conn, error) {
+		if id != 7 {
+			return nil, errors.New("wrong camera")
+		}
+		r.accepting = true
+		defer func() { r.accepting = false }()
+		select {
+		case c := <-incoming:
+			if c == nil {
+				return nil, failure
+			}
+			return c, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a, incoming, failure
+}
+
 func TestRelayWorkerLifecycle(t *testing.T) {
 	for _, mode := range []string{"renewed", "expired", "replaced", "owner", "holder", "transport"} {
 		t.Run(mode, func(t *testing.T) {
@@ -133,27 +161,7 @@ func TestRelayWorkerLifecycle(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				incoming := make(chan net.Conn)
-				failure := errors.New("accept failed")
-				a, err := relay.New("node", secret, func(ctx context.Context, id uint32) (net.Conn, error) {
-					if id != 7 {
-						return nil, errors.New("wrong camera")
-					}
-					r.accepting = true
-					defer func() { r.accepting = false }()
-					select {
-					case c := <-incoming:
-						if c == nil {
-							return nil, failure
-						}
-						return c, nil
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
+				a, incoming, failure := pipeAdapter(t, r)
 				var work context.Context
 				factory := a.Factory(func(ctx context.Context, l store.ClusterLease) (*ingest.Hub, error) {
 					work = ctx
