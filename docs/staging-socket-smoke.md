@@ -24,7 +24,17 @@ scripts/staging/socket-smoke.sh --startup-only "$REVIEWED_SHA256" \
 
 This mode requires the independent digest, sidecar and private import copy to agree. Before inserting the verified revision row, it requires the ordinary binary to exit 1 with the expected missing-revision diagnostic and no listener announcement. With the row restored it checks `/v1/health`, `/v1/version`, and a live CLI database connection via MySQL `performance_schema.threads` (keep instrumentation enabled). It requires a zero exit on SIGTERM within 20 seconds and no remaining CLI connection. This is not the full socket smoke, Compose validation or staging acceptance.
 
-If the verified files are unavailable, stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
+For **ordinary CLI media playback**, use the same reviewed inputs and independent digest, with a trusted local FFmpeg supporting lavfi, libx264, HLS and H.264 decoding. Run unprivileged in a private network namespace with only loopback up:
+
+```sh
+scripts/staging/socket-smoke.sh --media "$REVIEWED_SHA256" \
+  --disposable-dump /absolute/path/schema.sql \
+  --provenance /absolute/path/schema.provenance
+```
+
+This runs the startup gate first, then inserts a synthetic owner, session and camera into the imported tables. A test driver launches the same untagged executable with `ZEROHOME_MEDIA_WORKER=isolated-v1`, camera 42 and an anonymous pipe on fd 3. It reuses `TestMediaProcess`’s synthetic producer and offline decoder, requires authenticated fMP4 and HLS playback and anonymous 401s, then checks clean SIGTERM and SQL disconnect. The camera address is metadata only; no RTSP connection is made. Neither the fixture tests alone nor this gate establishes real camera ingestion, tagged staging, or production readiness.
+
+If the verified files are unavailable, the gate is **BLOCKED**. Stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
 
 ## Keep a reviewed export across reboots
 
