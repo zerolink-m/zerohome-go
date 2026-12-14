@@ -16,6 +16,8 @@ class MediaGateTest(unittest.TestCase):
         def simulate(args, **kwargs):
             package = 'github.com/zerolink-m/zerohome-go/' + args[-1].removeprefix('./')
             names = args[args.index('-run') + 1][2:-2].split('|')
+            if 'TestWorkerProcess' in names:
+                names.extend('TestWorkerProcess/' + mode for mode in ('signal', 'eof', 'consumer-closed', 'invalid-source'))
             if 'TestLiveMotionWorker' in names:
                 names = ['TestLiveMotionWorker/cancel', 'TestLiveMotionWorker/lease_loss', *names]
             events = [dict(Package=package, Action='pass', Test=name) for name in names]
@@ -43,7 +45,8 @@ class MediaGateTest(unittest.TestCase):
 
         def simulate(args, **kwargs):
             env = kwargs['env']
-            self.assertNotIn('ZEROHOME_MYSQL_DSN', env)
+            for key in ('ZEROHOME_MYSQL_DSN', 'WORKER_TEST_BIN', 'WORKER_TEST_CHILD', 'ZH_TEST_MEDIA_CHILD'):
+                self.assertNotIn(key, env)
             package = args[-1].removeprefix('./')
             private = 'ZEROHOME_STORE_TEST_MYSQLD' in env
             if private:
@@ -57,7 +60,9 @@ class MediaGateTest(unittest.TestCase):
             events.append(dict(Package=path, Action='pass'))
             return subprocess.CompletedProcess(args, 0, stdout=b'\n'.join(json.dumps(e).encode() for e in events))
 
-        with patch.dict('os.environ', {'ZEROHOME_MYSQL_DSN': 'must-not-inherit'}), \
+        inherited = {'ZEROHOME_MYSQL_DSN': 'must-not-inherit', 'WORKER_TEST_BIN': 'fixture',
+                     'WORKER_TEST_CHILD': '1', 'ZH_TEST_MEDIA_CHILD': 'worker'}
+        with patch.dict('os.environ', inherited), \
                 patch.object(subprocess, 'run', side_effect=simulate), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             missing = None

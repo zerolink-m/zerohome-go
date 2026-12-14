@@ -9,6 +9,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    'cmd/zerohome-media-worker': ('TestDescriptorRejects', 'TestPipeRestrictions', 'TestChildIsolation',
+                                  'TestWorkerProcess', 'TestWorkerProcess/signal', 'TestWorkerProcess/eof',
+                                  'TestWorkerProcess/consumer-closed', 'TestWorkerProcess/invalid-source'),
     'internal/httpapi': ('TestCameraSnapshotFFmpeg', 'TestWebRTCLiveFFmpegLoopback',
                          'TestMediaWorkerWire', 'TestMediaWorkerDelivery',
                          'TestMediaWorkerIdentity', 'TestMediaWorkerWriteFailures'),
@@ -40,7 +43,9 @@ def main(argv=()):
     binary = parser.parse_args(argv).private_mysqld
     if binary is not None and not (binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)):
         parser.error('expected an executable absolute mysqld path')
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ZEROHOME_')}
+    # The test binaries set child-mode selectors themselves. Never inherit them.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('ZEROHOME_', 'WORKER_TEST_', 'ZH_TEST_MEDIA_'))}
     env.update(GOWORK='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local',
                ZEROHOME_TEST_FFMPEG='1')
     if run_cases(CASES, env, ['-tags=webrtc_fixture']):
