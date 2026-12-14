@@ -2,6 +2,20 @@
 
 **Full Go migration remains blocked.** [`scripts/staging/acceptance.sh`](../scripts/staging/acceptance.sh) sequences the existing staging entry points without merging their networks. A green run means the selected, isolated gates passed against the recorded inputs. It does not mean those components work together through `cmd/zerohome`, or that production cutover is approved. The current [`run.sh full`](../scripts/staging/run.sh) refusal stays in place.
 
+## Offline checks without a migrated export
+
+From the Go checkout, run these checks independently of `acceptance.sh`:
+
+```bash
+python3 -I scripts/staging/test_socket_inputs.py
+python3 -I scripts/staging/test_local_media_regression.py
+GOMAXPROCS=2 python3 -I scripts/staging/local-media-regression.py
+```
+
+The first two commands test rejection of invalid staging inputs and incomplete test evidence. They do not start a database or decode media. The third runs selected Go race tests on Linux with cached modules, trusted local FFmpeg and loopback WebRTC. It clears inherited `ZEROHOME_*` settings and enables synthetic FFmpeg input. A missing test, skipped case, or missing package pass fails the check. The result includes named subtests, not a count of independent end-to-end scenarios.
+
+These checks exercise generated media and simulated detector outputs. They cannot establish trained-model accuracy or prove that the ordinary CLI starts against a migrated database. For that startup and playback check, see [the socket runner's `--media` mode](staging-socket-smoke.md). Never substitute a partial test schema for its reviewed export.
+
 ## Running it
 
 From the Go checkout:
