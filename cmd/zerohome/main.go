@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/zerolink-m/zerohome-go/internal/httpapi"
+	"github.com/zerolink-m/zerohome-go/internal/notify"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
@@ -230,12 +231,23 @@ func main() {
 }
 
 func run() error {
+	return runWithNotifications(nil)
+}
+
+// Only an explicit caller can supply a worker bound to the service pool.
+type notificationFactory func(*sql.DB) (*notify.Worker, error)
+
+func runWithNotifications(factory notificationFactory) error {
 	env := os.Environ()
 	workerID, err := mediaWorkerCamera(env)
 	if err != nil {
 		return err
 	}
-	if stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1" {
+	stagingRequested := stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1"
+	if factory != nil && (workerID != 0 || stagingRequested) {
+		return errors.New("notifications require ordinary mode")
+	}
+	if stagingRequested {
 		if os.Getenv(cameraMotionControlEnv) == "1" {
 			return errors.New("staging disallows camera motion control")
 		}
@@ -337,13 +349,68 @@ func run() error {
 			return err
 		}
 	}
+	return runReadyService(ctx, db, factory, func(ctx context.Context) error {
+		if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
+			stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
+			defer stopCleanup()
+		}
+		return serveHTTP(ctx, srv, ln, pipe, errCLIPipeStopped)
+	})
+}
+
+// The listener and service are ready. Either side stopping cancels the other;
+// both must finish before the caller's deferred closeService releases the DB.
+func runReadyService(parent context.Context, db *sql.DB, factory notificationFactory, serve func(context.Context) error) (result error) {
+	if factory == nil {
+		return serve(parent)
+	}
+	if db == nil {
+		return errors.New("notifications require a database")
+	}
+	if parent.Err() != nil {
+		return nil
+	}
+	worker, err := factory(db)
+	if err != nil || worker == nil {
+		return notify.ErrInvalidWorker
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan error, 1)
+	go func() {
+		err := worker.Run(ctx)
+		cancel()
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		if workerErr := <-done; !onlyCancellation(workerErr, ctx.Err()) {
+			result = errors.Join(result, workerErr)
+		}
+	}()
+	return serve(ctx)
+}
+
+// Run may join cancellation with a failed final progress write. Don't hide it.
+func onlyCancellation(err, canceled error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range joined.Unwrap() {
+			if !onlyCancellation(part, canceled) {
+				return false
+			}
+		}
+		return true
+	}
+	return err == canceled
+}
+
+func serveHTTP(ctx context.Context, srv *http.Server, ln net.Listener, pipe stagingCLIRuntime, errCLIPipeStopped error) error {
+	var pipeDone <-chan struct{}
+	if pipe != nil {
+		pipeDone = pipe.Done()
+	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
 	log.Printf("zerohome listening on %s", ln.Addr())
-	if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
-		stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
-		defer stopCleanup()
-	}
 	var mediaErr error
 	select {
 	case err := <-done:
