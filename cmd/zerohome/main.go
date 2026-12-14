@@ -31,6 +31,10 @@ func configure(version, dsn string) (http.Handler, func(), error) {
 }
 
 func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, notify.ScopedPhotoReader, func(), error) {
+	return configureWithTuyaTransport(parent, version, dsn, staging, pipe, newTuyaTransport)
+}
+
+func configureWithTuyaTransport(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, transport func() tuyaTransport) (http.Handler, *sql.DB, notify.ScopedPhotoReader, func(), error) {
 	enabled, err := tuyaSyncRequested(os.Environ(), dsn, staging != nil || pipe != nil)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -45,7 +49,7 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 	}
 	var cloud tuyaTransport
 	if enabled {
-		cloud = newTuyaTransport()
+		cloud = transport()
 	}
 	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media, cloud)
 	closeService := func() {
