@@ -31,7 +31,11 @@ CASES = {
 MYSQL_CASES = {
     'internal/httpapi': ('TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
                          'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL'),
-    'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
+    'internal/cluster/connections': ('TestRunNodeMySQL',),
+    'cmd/zerohome': ('TestReadinessMySQL', 'TestConnectionClusterMySQL', 'TestConnectionClusterTakeoverMySQL',
+                     'TestTuyaManualSyncMySQL', 'TestTuyaManualSyncMySQL/default', 'TestTuyaManualSyncMySQL/missing',
+                     'TestTuyaManualSyncMySQL/invalid', 'TestTuyaManualSyncMySQL/wrong', 'TestTuyaManualSyncMySQL/enabled',
+                     'TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
                      'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker',
                      'TestStandaloneTelegramMySQL', 'TestStandaloneTelegramMySQL/drain',
                      'TestStandaloneTelegramMySQL/opt_out_before_poll', 'TestStandaloneTelegramMySQL/cluster_before_poll',

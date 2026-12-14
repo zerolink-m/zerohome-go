@@ -80,7 +80,8 @@ class MediaGateTest(unittest.TestCase):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             self.assertEqual(seen, {'cmd/zerohome', 'internal/httpapi', 'internal/cluster/motion',
-                                    'internal/cluster/runtime', 'internal/cluster/camera', 'internal/notify'})
+                                    'internal/cluster/runtime', 'internal/cluster/camera',
+                                    'internal/cluster/connections', 'internal/notify'})
             isolated = ['--private-mysqld', '/bin/true', '--worker-kill']
             self.assertEqual(gate['main'](isolated), 0)
             for missing in ('TestMediaProcess/worker-kill', 'TestOrdinaryWorker', 'TestSupervisedOrdinaryWorker'):
@@ -90,6 +91,8 @@ class MediaGateTest(unittest.TestCase):
                             'TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
                             'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL',
                             'TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff',
+                            'TestReadinessMySQL', 'TestConnectionClusterTakeoverMySQL',
+                            'TestRunNodeMySQL', 'TestTuyaManualSyncMySQL/wrong',
                             'TestRunNodeRecordingOnlyMySQL/lease_loss',
                             'TestRunNodeRecordingPublicationFence/replacement',
                             'TestRunNodeRecordingPublicationFence/expiry_after_lock_wait',
