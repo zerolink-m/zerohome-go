@@ -63,7 +63,9 @@ class Session:
         return [y]
 sys.modules['onnxruntime'] = types.SimpleNamespace(SessionOptions=types.SimpleNamespace, InferenceSession=Session)
 ` + worker
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// This budget covers several interpreter starts and cold NumPy imports.
+	// The cancellation check below uses the worker's own readiness signal.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	model := filepath.Join(t.TempDir(), "dynamic")
 	if err := os.WriteFile(model, nil, 0600); err != nil {
