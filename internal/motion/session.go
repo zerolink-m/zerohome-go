@@ -93,6 +93,14 @@ type Config struct {
 	RestartLimit int           // zero uses the pinned 5 consecutive empty attempts
 }
 
+func (cfg Config) validate(cameraID int64) error {
+	if cameraID <= 0 || cameraID > math.MaxInt32 || cfg.Detector == nil || cfg.Store == nil ||
+		cfg.OpenFrames == nil || cfg.LoadPreferences == nil || cfg.MaxFrameAge < 0 || cfg.RestartLimit < 0 {
+		return errors.New("invalid motion session configuration")
+	}
+	return nil
+}
+
 // Run processes a single camera until canceled, ineligible, or the source
 // stops retrying. Call only from the trusted owner of an activated camera
 // worker. The caller must prevent overlapping runs for that camera and cancel
@@ -102,9 +110,8 @@ func Run(ctx context.Context, cameraID int64, cfg Config) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if cameraID <= 0 || cameraID > math.MaxInt32 || cfg.Detector == nil || cfg.Store == nil ||
-		cfg.OpenFrames == nil || cfg.LoadPreferences == nil || cfg.MaxFrameAge < 0 || cfg.RestartLimit < 0 {
-		return errors.New("invalid motion session configuration")
+	if err := cfg.validate(cameraID); err != nil {
+		return err
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = systemClock{}
