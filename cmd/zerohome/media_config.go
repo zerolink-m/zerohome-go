@@ -33,7 +33,8 @@ func mediaWorkerCamera(env []string) (int64, error) {
 				_, err := strconv.ParseUint(value, 10, 16)
 				incompatible = incompatible || err != nil
 			}
-		case "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv, cameraMotionControlEnv, "ZEROHOME_TRUST_PROXY_REAL_IP", "ZEROHOME_ENABLE_ICE_CONFIG":
+		case "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv, cameraMotionControlEnv,
+			"ZEROHOME_ENABLE_SESSION_CLEANUP", "ZEROHOME_TRUST_PROXY_REAL_IP", "ZEROHOME_ENABLE_ICE_CONFIG":
 			incompatible = incompatible || value != "" && value != "0"
 		case recordingRootEnv, motionRootEnv:
 			incompatible = incompatible || value != ""

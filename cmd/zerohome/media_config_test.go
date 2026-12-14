@@ -19,7 +19,7 @@ func TestMediaWorkerConfig(t *testing.T) {
 	if id, err := mediaWorkerCamera(workerEnv); err != nil || id != 42 {
 		t.Fatal("worker configuration rejected")
 	}
-	for _, entry := range []string{"ZEROHOME_MEDIA_URL=rtsp://never-echo", "ZEROHOME_MEDIA_FFMPEG=never-echo", "HOST=0.0.0.0", "PORT=http", stagingCLIScratchEnv + "=", stagingClusterEnableEnv + "=1", stagingCLIEnableEnv + "=1", motionS3Prefix + "BUCKET=x", motionRootEnv + "=/tmp", recordingRootEnv + "=/tmp", "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE=1", connectionDeleteEnv + "=1", motionEventDeleteEnv + "=1", cameraMotionControlEnv + "=1", "ZEROHOME_TRUST_PROXY_REAL_IP=1"} {
+	for _, entry := range []string{"ZEROHOME_MEDIA_URL=rtsp://never-echo", "ZEROHOME_MEDIA_FFMPEG=never-echo", "HOST=0.0.0.0", "PORT=http", stagingCLIScratchEnv + "=", stagingClusterEnableEnv + "=1", stagingCLIEnableEnv + "=1", motionS3Prefix + "BUCKET=x", motionRootEnv + "=/tmp", recordingRootEnv + "=/tmp", "ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE=1", connectionDeleteEnv + "=1", motionEventDeleteEnv + "=1", cameraMotionControlEnv + "=1", "ZEROHOME_ENABLE_SESSION_CLEANUP=1", "ZEROHOME_TRUST_PROXY_REAL_IP=1"} {
 		if _, err := mediaWorkerCamera(append(workerEnv, entry)); err == nil || strings.Contains(err.Error(), "never-echo") {
 			t.Fatalf("unsafe config handling for %s", strings.Split(entry, "=")[0])
 		}
