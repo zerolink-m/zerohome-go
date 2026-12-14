@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
+	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
@@ -70,7 +72,11 @@ func cliPipeWait(t *testing.T, m *CLIMediaPipe) {
 	}
 }
 
-// Independently encoded header vector for camera 42 and workerRepo.source.
+func workerTestSource() store.CameraStreamSource {
+	return store.CameraStreamSource{Address: "camera.invalid", Port: 554, Path: "/live", Username: "user", Password: "never-echo"}
+}
+
+// Independently encoded header vector for camera 42 and workerTestSource.
 const workerHeaderHex = "5a484d4544494131000000000000002a5dfec6209611f1c0c2bc547c0389c97d8e09eacbeaba6e60bc97ca445990cabd"
 
 type workerRepo struct {
@@ -99,6 +105,84 @@ func workerFixture(t *testing.T) (*CLIMediaPipe, *os.File) {
 	m := receiveMediaWorker(t.Context(), 42, r)
 	t.Cleanup(func() { m.Close(); w.Close() })
 	return m, w
+}
+
+type workerOutput struct {
+	bytes.Buffer
+	deadline time.Time
+	short    bool
+}
+
+func (w *workerOutput) SetWriteDeadline(d time.Time) error { w.deadline = d; return nil }
+func (w *workerOutput) Write(b []byte) (int, error) {
+	if w.deadline.IsZero() {
+		return 0, os.ErrNoDeadline
+	}
+	if w.short {
+		b = b[:1]
+	}
+	return w.Buffer.Write(b)
+}
+
+func TestMediaWorkerWire(t *testing.T) {
+	var got workerOutput
+	var want bytes.Buffer
+	prefix, err := hex.DecodeString(workerHeaderHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Write(prefix)
+	frames := stagingpipe.NewWriter(&want)
+	writer, err := workerpipe.NewPipeWriter(t.Context(), &got, time.Second, 42, workerTestSource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []stagingpipe.Record{cliPipeInit(), cliPipeFragment(1), cliPipeSnapshot(0, 1), cliPipeFragment(2)} {
+		if err := frames.Write(rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Write(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Fatal("worker wire format changed")
+	}
+}
+
+func TestMediaWorkerWriteFailures(t *testing.T) {
+	var out workerOutput
+	for _, id := range []int64{0, -1} {
+		if _, err := workerpipe.NewPipeWriter(t.Context(), &out, time.Second, id, workerTestSource()); err == nil {
+			t.Fatal("accepted invalid ID")
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		first stagingpipe.Record
+		want  error
+		size  int
+	}{
+		{"canceled", cliPipeInit(), context.Canceled, 0},
+		{"invalid first record", cliPipeFragment(1), stagingpipe.ErrFrame, 0},
+		{"short header", cliPipeInit(), io.ErrShortWrite, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			out := &workerOutput{short: tc.want == io.ErrShortWrite}
+			writer, err := workerpipe.NewPipeWriter(ctx, out, time.Second, 42, workerTestSource())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == context.Canceled {
+				cancel()
+			}
+			if writer.Write(tc.first) != tc.want || writer.Write(cliPipeInit()) != tc.want || out.Len() != tc.size {
+				t.Fatal("writer failed to stop at first error")
+			}
+		})
+	}
 }
 
 func TestMediaWorkerIdentity(t *testing.T) {
@@ -133,18 +217,17 @@ func TestMediaWorkerDelivery(t *testing.T) {
 	for _, failure := range []string{"EOF", "malformed", stream, playlist, segment} {
 		t.Run(failure, func(t *testing.T) {
 			m, w := workerFixture(t)
-			header, _ := hex.DecodeString(workerHeaderHex)
-			if _, err := w.Write(header); err != nil {
+			repo := &workerRepo{source: workerTestSource()}
+			writer, err := workerpipe.NewPipeWriter(t.Context(), w, time.Second, 42, repo.source)
+			if err != nil {
 				t.Fatal(err)
 			}
-			writer := stagingpipe.NewWriter(w)
 			for _, rec := range []stagingpipe.Record{init, frag, snap} {
 				if err := writer.Write(rec); err != nil {
 					t.Fatal(err)
 				}
 			}
 			cliPipeWait(t, m)
-			repo := &workerRepo{source: store.CameraStreamSource{Address: "camera.invalid", Port: 554, Path: "/live", Username: "user", Password: "never-echo"}}
 			h, err := NewWithAccountsAndMediaWorker("", repo, AuthConfig{}, MediaConfig{}, m)
 			if err != nil {
 				t.Fatal(err)
