@@ -53,15 +53,7 @@ func TestCameraCapabilities(t *testing.T) {
 		_, err := w.Write(img)
 		return err
 	}
-	live := LiveWebRTC{NodeID: "test", Holder: "worker", Producer: relay.Producer{
-		Hub: m.stream.hub, Generation: m.stream.hub.Generation().ID, LeaseContext: ctx,
-		Lease: store.ClusterLease{OwnerNodeID: "test", Holder: "worker", Function: "ingest", ResourceID: 42, Generation: 9, ExpiresAt: time.Now().Unix() + 60},
-	}, Authorize: func(_ context.Context, id int64, a WebRTCAccess) error {
-		if id != 42 || a.Principal != repo.p {
-			return store.ErrForbidden
-		}
-		return nil
-	}}
+	live := cameraCapabilitiesLive(ctx, m, repo)
 	bind := func(cfg LiveWebRTC) (http.Handler, *WebRTCEncoderInput, error) {
 		return NewWithCameraCapabilities("", repo, AuthConfig{}, MediaConfig{}, m, extract, &cfg)
 	}
@@ -85,8 +77,57 @@ func TestCameraCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Keep an authorized signaling session open while reading the same generation.
+	cameraCapabilitiesOffer(t, ctx, h)
+	get := cameraCapabilitiesGET(t, ctx, h)
+	playlist := string(get(cameraMediaPlaylist))
+	if string(get(localHLSTestBase+scratchHLSSegmentName(t, playlist))) != "generation-1" || string(get(cameraMediaStream)) != boxes {
+		t.Fatal("wrong HLS or fMP4 source")
+	}
+	if !bytes.Equal(get(snapshotPath), img) || repo.checks != 2 {
+		t.Fatal("expected authorized JPEG and access recheck")
+	}
+	cancel()
+	if err := in.WriteVP8([]byte{2}, time.Second); err == nil {
+		t.Fatal("published after lease cancellation")
+	}
+}
+
+func cameraCapabilitiesLive(ctx context.Context, m *CameraMedia, repo *snapshotRepo) LiveWebRTC {
+	return LiveWebRTC{NodeID: "test", Holder: "worker", Producer: relay.Producer{
+		Hub: m.stream.hub, Generation: m.stream.hub.Generation().ID, LeaseContext: ctx,
+		Lease: store.ClusterLease{OwnerNodeID: "test", Holder: "worker", Function: "ingest", ResourceID: 42, Generation: 9, ExpiresAt: time.Now().Unix() + 60},
+	}, Authorize: func(_ context.Context, id int64, a WebRTCAccess) error {
+		if id != 42 || a.Principal != repo.p {
+			return store.ErrForbidden
+		}
+		return nil
+	}}
+}
+
+func cameraCapabilitiesGET(t *testing.T, ctx context.Context, h http.Handler) func(string) []byte {
+	t.Helper()
+	return func(path string) []byte {
+		t.Helper()
+		rctx, stop := context.WithCancel(ctx)
+		defer stop()
+		w := &cameraStreamRecorder{ResponseRecorder: httptest.NewRecorder()}
+		w.onFlush = func() {
+			if w.flushes == 2 {
+				stop()
+			}
+		}
+		h.ServeHTTP(w, localHLSTestRequest(http.MethodGet, path, localHLSTestSession).WithContext(rctx))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %q", path, w.Code, w.Body)
+		}
+		return w.Body.Bytes()
+	}
+}
+
+func cameraCapabilitiesOffer(t *testing.T, ctx context.Context, h http.Handler) (*websocket.Conn, string) {
+	t.Helper()
 	srv := httptest.NewServer(h)
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/cams/"
 	dialer := websocket.Dialer{}
 	wrong, res, err := dialer.DialContext(ctx, base+"43/webrtc?token="+localHLSTestSession, nil)
@@ -103,38 +144,12 @@ func TestCameraCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetReadDeadline(deadline)
 	var offer webrtcsignal.Message
 	if err := conn.ReadJSON(&offer); err != nil || offer.Type != webrtcsignal.Offer || !strings.Contains(offer.SDP, "m=video ") {
 		t.Fatalf("expected video offer: %v", err)
 	}
-	get := func(path string) []byte {
-		t.Helper()
-		rctx, stop := context.WithCancel(ctx)
-		defer stop()
-		w := &cameraStreamRecorder{ResponseRecorder: httptest.NewRecorder()}
-		w.onFlush = func() {
-			if w.flushes == 2 {
-				stop()
-			}
-		}
-		h.ServeHTTP(w, localHLSTestRequest(http.MethodGet, path, localHLSTestSession).WithContext(rctx))
-		if w.Code != http.StatusOK {
-			t.Fatalf("%s: %d %q", path, w.Code, w.Body)
-		}
-		return w.Body.Bytes()
-	}
-	playlist := string(get(cameraMediaPlaylist))
-	if string(get(localHLSTestBase+scratchHLSSegmentName(t, playlist))) != "generation-1" || string(get(cameraMediaStream)) != boxes {
-		t.Fatal("wrong HLS or fMP4 source")
-	}
-	if !bytes.Equal(get(snapshotPath), img) || repo.checks != 2 {
-		t.Fatal("expected authorized JPEG and access recheck")
-	}
-	cancel()
-	if err := in.WriteVP8([]byte{2}, time.Second); err == nil {
-		t.Fatal("published after lease cancellation")
-	}
+	return conn, offer.SDP
 }
