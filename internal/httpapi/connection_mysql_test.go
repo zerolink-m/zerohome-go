@@ -6,10 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
 // ZEROHOME_STORE_TEST_MYSQLD=/absolute/path/to/mysqld go test -count=1 -run '^TestDisabledConnectionMySQL$' ./internal/httpapi
@@ -40,7 +44,7 @@ func TestDisabledConnectionMySQL(t *testing.T) {
 		r.RemoteAddr = map[string]string{owner: "192.0.2.1:1234", foreign: "192.0.2.2:1234", "": "192.0.2.3:1234"}[token]
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		for _, marker := range []string{"hidden-value", "fixture-password", "access_secret", "password", "aes256gcm_v1", "fixture-failure", owner, foreign} {
+		for _, marker := range []string{"hidden-value", "fixture-password", "access_secret", "password", "aes256gcm_v1", "fixture-failure", "fixture-tuya-token", "access_token", owner, foreign} {
 			if strings.Contains(w.Body.String(), marker) || strings.Contains(fmt.Sprint(w.Header()), marker) {
 				t.Fatalf("%s %s exposed private data", method, path)
 			}
@@ -175,4 +179,90 @@ func TestDisabledConnectionMySQL(t *testing.T) {
 	assertSessionItemJSON(t, deleted, fmt.Sprintf(`{"connection":{"id":%d}}`, id))
 	counts(0)
 	request("GET", path, owner, "", 404, "215")
+
+	// Provision fresh credentials through HTTP; activation is deliberately SQL-only.
+	t.Setenv("ZEROHOME_CONNECTION_KEY_HEX", hex.EncodeToString(key))
+	created = request("POST", "", owner, single, 201, "039")["connection"].(object)
+	id = verify(created, "tuya_cloud", "Home", tuyaPublic, tuyaPrivate)
+	path = fmt.Sprintf("/%d", id)
+	syncPath := path + "/sync"
+	plain := h
+	provider := &connectionTuyaTransport{t: t}
+	syncAPI := func(transport http.RoundTripper) http.Handler {
+		t.Helper()
+		repo := store.ConnectionSync{Store: f.repo, Transport: transport}
+		handler, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, MediaConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handler
+	}
+	h = syncAPI(provider)
+	request("POST", syncPath, owner, "", 400, "398")
+	f.exec(`UPDATE connections SET enabled=1 WHERE id=?`, id)
+	request("POST", syncPath, "", "", 401, "177")
+	request("POST", syncPath, foreign, "", 404, "215")
+	h = plain
+	request("POST", syncPath, owner, "", 404, "217")
+	h = syncAPI(nil)
+	request("POST", syncPath, owner, "", 503, "373")
+	h = syncAPI(provider)
+	t.Setenv("ZEROHOME_CONNECTION_KEY_HEX", strings.Repeat("ab", 32))
+	request("POST", syncPath, owner, "", 503, "373")
+	if provider.calls != 0 {
+		t.Fatal("sync contacted provider before authorization, activation and decryption")
+	}
+	f.check(`SELECT COUNT(*)=0 FROM switches`)
+	f.check(`SELECT COUNT(*)=1 FROM connections WHERE id=? AND status='unknown' AND sync_revision=0 AND last_synced_at IS NULL`, id)
+
+	t.Setenv("ZEROHOME_CONNECTION_KEY_HEX", hex.EncodeToString(key))
+	synced := request("POST", syncPath, owner, "", 200, "000")["connection"].(object)
+	if provider.calls != 4 || synced["id"] != float64(id) || synced["status"] != "online" || synced["last_synced_at"] == nil || synced["last_sync_error"] != nil {
+		t.Fatal("unexpected sync result")
+	}
+	assertSessionItemJSON(t, synced["meta"], tuyaPublic)
+	h = plain
+	if !reflect.DeepEqual(request("GET", path, owner, "", 200, "000")["connection"], synced) {
+		t.Fatal("plain store did not read back the synchronized connection")
+	}
+	f.check(`SELECT COUNT(*)=1 FROM connections c JOIN connection_credentials k ON k.connection_id=c.id
+	 WHERE c.id=? AND c.enabled=1 AND c.sync_revision=1 AND c.last_checked_at=c.last_synced_at AND c.last_synced_at=?
+	 AND c.meta=CAST(? AS JSON) AND k.credentials=CAST(? AS JSON)`, id, synced["last_synced_at"], tuyaPublic, sealed[id])
+	f.check(`SELECT COUNT(*)=3 FROM switches`)
+	f.check(`SELECT COUNT(*)=2 AND SUM(c.external_switch_channel='switch_1' AND c.state=1)=1
+	 AND SUM(c.external_switch_channel='switch_2' AND c.state=0)=1
+	 FROM switches m JOIN switches c ON c.parent=m.id WHERE m.connection_id=? AND c.connection_id=m.connection_id
+	 AND m.owner=7 AND c.owner=7 AND m.external_id='Dev' AND c.external_id='Dev' AND m.is_main=1
+	 AND m.control_metadata=JSON_OBJECT('device_id','Dev','dp_codes',JSON_ARRAY('switch_1','switch_2'))
+	 AND c.control_metadata=JSON_OBJECT('device_id','Dev','dp_code',c.external_switch_channel)`, id)
+}
+
+// No fallback transport: every Tuya exchange is answered in process.
+type connectionTuyaTransport struct {
+	t     *testing.T
+	calls int
+}
+
+func (p *connectionTuyaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	p.calls++
+	if r.Method != "GET" || r.URL.Scheme != "https" || r.URL.Host != "openapi.tuyaeu.com" || r.Header.Get("client_id") != "aid" || r.Header.Get("sign") == "" {
+		p.t.Fatal("unexpected Tuya request")
+	}
+	var result string
+	switch r.URL.Path {
+	case "/v1.0/token":
+		result = `{"access_token":"fixture-tuya-token"}`
+	case "/v1.0/users/user/devices":
+		result = `[{"id":"Dev","uid":"user","category":"kg","name":"Lamp"}]`
+	case "/v1.0/devices/Dev/specifications":
+		result = `{"functions":[{"code":"switch_1","type":"Boolean"},{"code":"switch_2","type":"Boolean"}]}`
+	case "/v1.0/devices/Dev/status":
+		result = `[{"code":"switch_1","value":true},{"code":"switch_2","value":false}]`
+	default:
+		p.t.Fatal("unexpected Tuya path")
+	}
+	if r.URL.Path != "/v1.0/token" && r.Header.Get("access_token") != "fixture-tuya-token" {
+		p.t.Fatal("missing fixture token")
+	}
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"success":true,"result":` + result + `}`))}, nil
 }
