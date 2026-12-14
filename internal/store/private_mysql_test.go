@@ -3,94 +3,19 @@ package store
 import (
 	"context"
 	"database/sql"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
+	"github.com/zerolink-m/zerohome-go/internal/testmysql"
 )
 
 // ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test ./internal/store -run '^TestPrivateMySQL$' -count=1
 // No DSNs: all fixtures live in a new, socket-only server under TMPDIR.
 func TestPrivateMySQL(t *testing.T) {
-	binary := os.Getenv("ZEROHOME_STORE_TEST_MYSQLD")
-	if binary == "" {
-		t.Skip("set ZEROHOME_STORE_TEST_MYSQLD to the absolute path of a local MySQL 8 server")
-	}
-	if !filepath.IsAbs(binary) {
-		t.Fatal("expected an absolute mysqld path")
-	}
-	dir := t.TempDir()
-	socket := filepath.Join(dir, "s")
-	args := []string{"--no-defaults", "--skip-networking", "--mysqlx=OFF", "--skip-log-bin", "--secure-file-priv=NULL",
-		"--datadir=" + filepath.Join(dir, "data"), "--tmpdir=" + dir, "--socket=" + socket, "--pid-file=" + filepath.Join(dir, "mysql.pid")}
-	if os.Geteuid() == 0 {
-		args = append(args, "--user=root")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	init := exec.CommandContext(ctx, binary, append(args, "--initialize-insecure")...)
-	init.Dir = dir
-	if output, err := init.CombinedOutput(); err != nil {
-		t.Fatalf("initialize mysqld: %v\n%s", err, output)
-	}
-	cmd := exec.Command(binary, args...)
-	cmd.Dir, cmd.Stderr = dir, os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	var exitErr error
-	go func() {
-		exitErr = cmd.Wait()
-		close(done)
-	}()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-done:
-			if exitErr != nil {
-				t.Errorf("mysqld: %v", exitErr)
-			}
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-			t.Error("mysqld shutdown timed out")
-		}
-	})
-	open := func(t *testing.T, schema string) *sql.DB {
-		cfg := mysql.NewConfig()
-		cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "unix", socket, schema
-		connector, err := mysql.NewConnector(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		db := sql.OpenDB(connector)
-		t.Cleanup(func() { db.Close() })
-		return db
-	}
-	admin := open(t, "")
-	for admin.PingContext(ctx) != nil {
-		select {
-		case <-done:
-			t.Fatalf("mysqld exited during startup: %v", exitErr)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	var isolated bool
-	if err := admin.QueryRowContext(ctx, `SELECT @@skip_networking AND @@socket = ? AND @@datadir = ?`, socket, filepath.Join(dir, "data")+"/").Scan(&isolated); err != nil || !isolated {
-		t.Fatalf("cannot verify private server: %v", err)
-	}
+	server := testmysql.Start(t)
 	t.Run("cluster_lease", func(t *testing.T) {
-		cfg := mysql.NewConfig()
-		cfg.User, cfg.Net, cfg.Addr = "root", "unix", socket
-		t.Setenv("ZEROHOME_LEASE_TEST_MYSQL_DSN", cfg.FormatDSN())
+		t.Setenv("ZEROHOME_LEASE_TEST_MYSQL_DSN", server.DSN)
 		TestClusterLeaseMySQL(t)
 	})
 	for _, tc := range []struct {
@@ -115,10 +40,10 @@ func TestPrivateMySQL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+tc.name+` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`); err != nil {
+			if _, err := server.Admin.ExecContext(ctx, `CREATE DATABASE `+tc.name+` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`); err != nil {
 				t.Fatal(err)
 			}
-			tc.run(t, ctx, open(t, tc.name))
+			tc.run(t, ctx, server.Open(t, tc.name))
 		})
 	}
 }
