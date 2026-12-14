@@ -110,20 +110,36 @@ func (s *S3) Get(key string) ([]byte, error) {
 }
 
 func (s *S3) GetScoped(cameraID int64, key string) ([]byte, error) {
+	return s.GetScopedContext(context.Background(), cameraID, key)
+}
+
+// GetScopedContext bounds the camera-scoped GET by both ctx and the store timeout.
+func (s *S3) GetScopedContext(ctx context.Context, cameraID int64, key string) ([]byte, error) {
 	if _, err := scopedFilename(cameraID, key); err != nil {
 		return nil, err
 	}
-	return s.Get(key)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	photo, err := s.requestContext(ctx, http.MethodGet, key, nil)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return photo, err
 }
 
 func (s *S3) request(method, key string, data []byte) ([]byte, error) {
+	return s.requestContext(context.Background(), method, key, data)
+}
+
+func (s *S3) requestContext(ctx context.Context, method, key string, data []byte) ([]byte, error) {
 	if _, _, err := splitKey(key); err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > s.maxObjectBytes {
 		return nil, ErrTooLarge
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, s.base+key, bytes.NewReader(data))
 	if err != nil {
