@@ -41,6 +41,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"user_grant_email", testUserGrantEmailMySQL},
 		{"invitation_write", testInvitationWriteMySQL},
 		{"camera_read", testCameraReadMySQL},
+		{"standalone_media", testStandaloneMediaMySQL},
 		{"motion_read", testMotionReadMySQL},
 		{"push_settings", testPushSettingsMySQL},
 		{"invitation_read", testInvitationReadMySQL},
