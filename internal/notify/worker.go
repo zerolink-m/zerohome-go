@@ -75,7 +75,7 @@ type Sink interface {
 	Deliver(context.Context, store.NotificationClaim, Message, int64) (bool, error)
 }
 
-// Worker is constructed for explicit batch calls only. Do not copy it.
+// Worker supports explicit single batches or continuous polling. Do not copy it.
 type Worker struct {
 	queue       Queue
 	source      Source
@@ -87,13 +87,63 @@ type Worker struct {
 
 // NewWorker accepts a concurrency of 1 through 20. Dependencies must allow
 // concurrent calls when concurrency exceeds one (and concurrent renewal even
-// at one). No work starts until DeliverBatch is called.
+// at one). No work starts until DeliverBatch or Run is called.
 func NewWorker(queue Queue, source Source, sink Sink, nodeID string, concurrency int) (*Worker, error) {
 	if queue == nil || source == nil || sink == nil || concurrency < 1 || concurrency > batchLimit ||
 		nodeID == "" || !utf8.ValidString(nodeID) || utf8.RuneCountInString(nodeID) > 64 {
 		return nil, ErrInvalidWorker
 	}
 	return &Worker{queue: queue, source: source, sink: sink, nodeID: nodeID, concurrency: concurrency}, nil
+}
+
+// Run polls synchronously and exclusively until cancellation, ownership loss,
+// or retry exhaustion. The caller must cancel ctx on loss of external rights
+// and wait for Run to return before releasing dependencies. Run joins the
+// active batch (including any final progress write) and returns redacted errors.
+// Retries poll the queue again; they never replay claims or bypass job backoff.
+func (w *Worker) Run(ctx context.Context) error {
+	if w == nil || ctx == nil {
+		return ErrInvalidWorker
+	}
+	if !w.running.CompareAndSwap(false, true) {
+		return ErrBatchRunning
+	}
+	defer w.running.Store(false)
+
+	// Reserve w even during waits. Give DeliverBatch its own running guard
+	// without copying the atomic or constructing any new dependencies.
+	batch, err := NewWorker(w.queue, w.source, w.sink, w.nodeID, w.concurrency)
+	if err != nil {
+		return err
+	}
+	const idle = time.Second
+	retries := [...]time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
+	failures := 0
+	for ctx.Err() == nil {
+		n, err := batch.DeliverBatch(ctx)
+		wait := idle
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, ErrClaimLost) || errors.Is(err, ErrRenew) ||
+				errors.Is(err, ErrBatchRunning) || failures == len(retries) {
+				return err
+			}
+			wait = retries[failures]
+			failures++
+		} else {
+			failures = 0
+			if n == batchLimit {
+				continue
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return ctx.Err()
 }
 
 // DeliverBatch handles at most 20 jobs, with one active recipient per job.
