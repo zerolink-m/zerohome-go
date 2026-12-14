@@ -12,6 +12,8 @@ CASES = {
                          'TestMediaWorkerWire', 'TestMediaWorkerDelivery',
                          'TestMediaWorkerIdentity', 'TestMediaWorkerWriteFailures'),
     'internal/cluster/relay': ('TestRecordingRelayWorkerLifecycle',),
+    'internal/media/motionframes': ('TestSyntheticGenerationLoss', 'TestIdleShutdown',
+                                    'TestLiveSubscriptionSkipsCachedVideo'),
     'internal/media/workerpipe': ('TestRejectStaleGeneration',
                                   'TestResetFencesQueuedWriteBeforeCancellation',
                                   'TestProduceSynthetic'),
