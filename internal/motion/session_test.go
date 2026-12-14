@@ -162,7 +162,10 @@ func TestNoCommitDoesNotStartCooldown(t *testing.T) {
 	var frameErrors []error
 	cfg.OnFrameError = func(err error) { frameErrors = append(frameErrors, err) }
 	var ys []int64
-	cfg.Store = persistFunc(func(_ context.Context, _ int64, d store.MotionDetection) (store.MotionWriteResult, error) {
+	cfg.WriteFrame = func(_ context.Context, _ int64, d store.MotionDetection, f Frame) (store.MotionWriteResult, error) {
+		if f.CapturedAt.Unix() != d.DetectedAt || f.Pixels[0] != byte(d.X/60) {
+			t.Fatalf("wrong event frame: %v, %v", f, d)
+		}
 		ys = append(ys, d.Y)
 		switch len(ys) {
 		case 1:
@@ -170,13 +173,17 @@ func TestNoCommitDoesNotStartCooldown(t *testing.T) {
 		case 2, 3:
 			return store.MotionWriteResult{}, nil // transactional recheck found no matching preference
 		default:
-			return store.MotionWriteResult{EventID: 1}, nil
+			return store.MotionWriteResult{EventID: 1}, ErrPhotoFinalizeFence // committed: start cooldown
 		}
-	})
+	}
+	if cfg.Validate(cameraID) == nil {
+		t.Fatal("accepted two persistence paths")
+	}
+	cfg.Store = nil
 	if err := Run(context.Background(), cameraID, cfg); !errors.Is(err, ErrSourceExhausted) {
 		t.Fatal(err)
 	}
-	if !slices.Equal(ys, []int64{0, 250, 500, 0}) || !slices.Equal(frameErrors, []error{store.ErrMotionWriteDB}) {
+	if !slices.Equal(ys, []int64{0, 250, 500, 0}) || !slices.Equal(frameErrors, []error{store.ErrMotionWriteDB, ErrPhotoFinalizeFence}) {
 		t.Fatalf("writes = %v, errors = %v", ys, frameErrors)
 	}
 }

@@ -71,9 +71,15 @@ type Preference struct {
 	MinConfidence, MinObjectSize    float64
 }
 
+// FrameWriter persists a matched event synchronously. The frame is borrowed
+// only for the duration of the call; never retain its pixels.
+type FrameWriter func(context.Context, int64, store.MotionDetection, Frame) (store.MotionWriteResult, error)
+
 type Config struct {
 	Detector Detector
-	Store    Store
+	// Set exactly one of Store (metadata only) or WriteFrame (e.g. local JPEG).
+	Store      Store
+	WriteFrame FrameWriter
 	// OpenFrames opens one source attempt. The adapter owns source selection,
 	// sampling (1 fps in Python), timestamp estimation and read timeouts.
 	OpenFrames func(context.Context, int64) (FrameSource, error)
@@ -108,7 +114,8 @@ func missingDependency(dep any) bool {
 
 // Validate checks session configuration without opening a source or starting work.
 func (cfg Config) Validate(cameraID int64) error {
-	if cameraID <= 0 || cameraID > math.MaxInt32 || missingDependency(cfg.Detector) || missingDependency(cfg.Store) ||
+	if cameraID <= 0 || cameraID > math.MaxInt32 || missingDependency(cfg.Detector) ||
+		(cfg.Store == nil) == (cfg.WriteFrame == nil) || (cfg.Store != nil && missingDependency(cfg.Store)) ||
 		(cfg.Clock != nil && missingDependency(cfg.Clock)) ||
 		cfg.OpenFrames == nil || cfg.LoadPreferences == nil || cfg.MaxFrameAge < 0 || cfg.RestartLimit < 0 {
 		return errors.New("invalid motion session configuration")
@@ -288,10 +295,16 @@ func (s *session) process(ctx context.Context, frame Frame) bool {
 		if ctx.Err() != nil {
 			break
 		}
-		out, err := s.cfg.Store.PersistMotionDetection(ctx, s.cameraID, store.MotionDetection{
+		d := store.MotionDetection{
 			DetectedAt: frame.CapturedAt.Unix(), ObjectType: obj.kind, Confidence: confidence, ObjectSize: size,
 			X: box.X, Y: box.Y, Width: box.Width, Height: box.Height, LicensePlate: plate,
-		})
+		}
+		var out store.MotionWriteResult
+		if s.cfg.WriteFrame != nil {
+			out, err = s.cfg.WriteFrame(ctx, s.cameraID, d, frame)
+		} else {
+			out, err = s.cfg.Store.PersistMotionDetection(ctx, s.cameraID, d)
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -300,8 +313,8 @@ func (s *session) process(ctx context.Context, frame Frame) bool {
 		}
 		if err != nil {
 			s.frameError(err)
-			continue
 		}
+		// Photo finalization can fail after the event was committed.
 		if out.EventID > 0 {
 			s.lastCommit, s.committed = s.cfg.Clock.Now(), true
 			if s.coolingDown() {

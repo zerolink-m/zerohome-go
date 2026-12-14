@@ -66,6 +66,8 @@ type liveProbe struct {
 	start                   time.Time
 	writes                  int
 	event                   store.MotionDetection
+	writer                  motion.FrameWriter
+	stopBeforeWrite         bool
 }
 
 func (p *liveProbe) Detect(ctx context.Context, f motion.Frame) ([]motion.Detection, error) {
@@ -95,20 +97,44 @@ func (p *liveProbe) Detect(ctx context.Context, f motion.Frame) ([]motion.Detect
 	return []motion.Detection{{ObjectType: "person", Confidence: .9, Box: motion.Box{X: x, Y: 20, Width: 200, Height: 200}}}, nil
 }
 
-func (p *liveProbe) PersistMotionDetection(ctx context.Context, id int64, d store.MotionDetection) (store.MotionWriteResult, error) {
+func (p *liveProbe) writeFrame(ctx context.Context, id int64, d store.MotionDetection, f motion.Frame) (store.MotionWriteResult, error) {
 	lease, ok := worker.CurrentLease(ctx)
 	if !ok || id != 7 || lease.ResourceID != id || lease.Generation != 42 {
 		p.t.Error("missing live lease at event sink")
+	}
+	out := store.MotionWriteResult{EventID: 1}
+	var err error
+	if p.writer != nil {
+		if p.stopBeforeWrite {
+			close(p.pending)
+			<-ctx.Done() // release the matched frame only after the worker stops
+		}
+		out, err = p.writer(ctx, id, d, f)
+		if p.stopBeforeWrite {
+			if !errors.Is(err, context.Canceled) || out != (store.MotionWriteResult{}) {
+				p.t.Errorf("late write: %+v, %v", out, err)
+			}
+			return out, err
+		}
+		if err != nil || out.EventID <= 0 || out.JobID <= 0 {
+			p.t.Errorf("photo write: %+v, %v", out, err)
+		}
 	}
 	p.writes++
 	p.event = d
 	if p.writes == 1 {
 		close(p.written)
 	}
-	return store.MotionWriteResult{EventID: 1}, nil
+	return out, err
 }
 
 func TestLiveMotionWorker(t *testing.T) {
+	runLiveMotionWorker(t, nil, false)
+}
+
+func runLiveMotionWorker(t *testing.T, writer motion.FrameWriter, stopBeforeWrite bool) []string {
+	t.Helper()
+	var colors []string
 	hub := ingest.New(0, 0)
 	var manager motion.Manager
 	for _, tc := range []struct {
@@ -132,8 +158,10 @@ func TestLiveMotionWorker(t *testing.T) {
 			feed(init)
 			feed(gops[0])
 			opened := make(chan struct{}, 1)
-			probe := &liveProbe{t: t, channel: tc.channel, first: make(chan struct{}), written: make(chan struct{}), pending: make(chan struct{})}
-			cfg := motion.Config{Detector: probe, Store: probe, RestartLimit: 1,
+			probe := &liveProbe{t: t, channel: tc.channel, writer: writer, stopBeforeWrite: stopBeforeWrite,
+				first: make(chan struct{}), written: make(chan struct{}), pending: make(chan struct{})}
+			cfg := motion.Config{Detector: probe, WriteFrame: probe.writeFrame, RestartLimit: 1,
+				OnFrameError: func(err error) { t.Errorf("frame error: %v", err) },
 				LoadPreferences: func(context.Context, int64) ([]motion.Preference, error) {
 					return []motion.Preference{{Person: true}}, nil
 				},
@@ -192,9 +220,11 @@ func TestLiveMotionWorker(t *testing.T) {
 			// doesn't advance the estimated capture clock by the media duration.
 			time.Sleep(650 * time.Millisecond)
 			feed(gops[2])
-			wait("event", probe.written)
-			feed(gops[3])
-			wait("detection after event", probe.pending)
+			if !stopBeforeWrite {
+				wait("event", probe.written)
+				feed(gops[3])
+			}
+			wait("stop boundary", probe.pending)
 			if tc.want == context.Canceled {
 				cancel(nil)
 			} else {
@@ -209,12 +239,14 @@ func TestLiveMotionWorker(t *testing.T) {
 			if result != tc.want || repo.releases != tc.releases || !ok || status.Running || status.Err != context.Canceled || hub.Viewers() != 0 {
 				t.Fatalf("result=%v releases=%d status=%+v viewers=%d", result, repo.releases, status, hub.Viewers())
 			}
-			if probe.writes != 1 || probe.event.X != 160 || probe.event.ObjectType != "person" {
+			if !stopBeforeWrite && (probe.writes != 1 || probe.event.X != 160 || probe.event.ObjectType != "person") {
 				t.Fatalf("writes=%d event=%+v", probe.writes, probe.event)
 			}
 			if next := hub.Reset(nil); !errors.Is(hub.Feed(gen, gops[3]), ingest.ErrStaleProducer) || next == gen {
 				t.Fatal("old generation still accepted")
 			}
+			colors = append(colors, tc.live)
 		})
 	}
+	return colors
 }
