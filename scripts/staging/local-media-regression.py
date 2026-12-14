@@ -13,7 +13,7 @@ CASES = {
                                   'TestWorkerProcess', 'TestWorkerProcess/signal', 'TestWorkerProcess/eof',
                                   'TestWorkerProcess/consumer-closed', 'TestWorkerProcess/invalid-source'),
     'internal/httpapi': ('TestCameraCapabilitiesFFmpeg', 'TestCameraSnapshotFFmpeg',
-                         'TestWebRTCLiveFFmpegLoopback',
+                         'TestWebRTCLiveFFmpegLoopback', 'TestFFmpegRotatedRecordingHTTP',
                          'TestMediaWorkerWire', 'TestMediaWorkerDelivery',
                          'TestMediaWorkerIdentity', 'TestMediaWorkerWriteFailures'),
     'internal/cluster/relay': ('TestRecordingRelayWorkerLifecycle',),

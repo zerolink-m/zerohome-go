@@ -30,6 +30,20 @@ func (r *rolloverSnapshotRepo) CheckCameraSnapshot(ctx context.Context, p store.
 	return err
 }
 
+func syntheticCameraFMP4(t *testing.T, ctx context.Context, ffmpeg, duration string) []byte {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10",
+		"-t", duration, "-c:v", "libx264", "-threads", "1", "-g", "10", "-preset", "ultrafast",
+		"-movflags", "empty_moov+frag_keyframe+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1")
+	cmd.Env = []string{"LC_ALL=C"}
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("generate synthetic fMP4: %v", err)
+	}
+
+	return data
+}
+
 func TestCameraSnapshotFFmpeg(t *testing.T) {
 	const ffmpeg = "/usr/bin/ffmpeg"
 	for _, path := range []string{ffmpeg, "/usr/bin/prlimit"} {
@@ -39,15 +53,7 @@ func TestCameraSnapshotFFmpeg(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10",
-		"-t", "8", "-c:v", "libx264", "-threads", "1", "-g", "10", "-preset", "ultrafast",
-		"-movflags", "empty_moov+frag_keyframe+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1")
-	cmd.Env = []string{"LC_ALL=C"}
-	data, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("generate synthetic fMP4: %v", err)
-	}
-
+	data := syntheticCameraFMP4(t, ctx, ffmpeg, "8")
 	loss := make(chan struct{}, 1)
 	fed := make(chan uint64, 1)
 	run := func(ctx context.Context, hub *ingest.Hub, gen uint64) error {
