@@ -26,7 +26,7 @@ func syntheticGOPs(t *testing.T, cached, live string) ([]byte, [][]byte) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
-		"color="+cached+":size=160x90:rate=10:d=6[a];color="+live+":size=160x90:rate=10:d=18[b];[a][b]concat=n=2:v=1:a=0",
+		"color="+cached+":size=160x90:rate=10:d=6[a];color="+live+":size=160x90:rate=10:d=24[b];[a][b]concat=n=2:v=1:a=0",
 		"-c:v", "libx264", "-threads", "1", "-g", "60", "-sc_threshold", "0", "-bf", "0",
 		"-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1")
 	cmd.Env = []string{}
@@ -37,7 +37,7 @@ func syntheticGOPs(t *testing.T, cached, live string) ([]byte, [][]byte) {
 	var splitter fmp4.Splitter
 	gops, err := splitter.Feed(data)
 	init, ok := splitter.Init()
-	if err != nil || !ok || len(gops) != 4 {
+	if err != nil || !ok || len(gops) != 5 {
 		t.Fatalf("split synthetic stream: init=%v gops=%d err=%v", ok, len(gops), err)
 	}
 	return init, gops

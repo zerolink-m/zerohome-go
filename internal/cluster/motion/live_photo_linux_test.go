@@ -2,6 +2,8 @@ package motion
 
 import (
 	"context"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +20,8 @@ func TestPhotoFactoryMySQL(t *testing.T) {
 	init, gops := syntheticGOPs(t, "blue", "red")
 	db, exec := privateMotionMySQL(t)
 	repo := store.Store{DB: db}
-	photos, err := motionstore.Open(t.TempDir(), 1<<20)
+	root := t.TempDir()
+	photos, err := motionstore.Open(root, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +40,9 @@ func TestPhotoFactoryMySQL(t *testing.T) {
 	sources := map[int64]PinnedSource{7: {Hub: hub, Generation: gen}}
 	probe := &liveProbe{t: t, channel: 2, first: make(chan struct{})}
 	firstPlate := make(chan struct{})
+	revoked := make(chan struct{})
+	continued := make(chan struct{})
+	pause := make(chan struct{})
 	reads := 0
 	cfg := PhotoConfig{Engine: probe.infer, RestartLimit: 1,
 		OnFrameError: func(err error) { t.Errorf("frame error: %v", err) },
@@ -46,7 +52,20 @@ func TestPhotoFactoryMySQL(t *testing.T) {
 				close(firstPlate)
 				return "FIRST", nil
 			}
-			// Revoke between the cached preference match and the SQL commit.
+			if reads == 2 {
+				// Only the guest loses access, after matching but before commit.
+				_, err := db.ExecContext(ctx, `UPDATE invitations SET status='pending' WHERE device_type='cams' AND device_id=7 AND recipient_id=2`)
+				close(revoked)
+				return "REVOKED", err
+			}
+			// A subsequent match proves the rejected write did not kill the
+			// session. Keep the camera eligible until the test checks the result.
+			close(continued)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-pause:
+			}
 			_, err := db.ExecContext(ctx, `UPDATE cams SET motion_paused=1 WHERE id=7`)
 			return "STALE", err
 		},
@@ -120,24 +139,62 @@ func TestPhotoFactoryMySQL(t *testing.T) {
 	}
 	feed(gops[3])
 	select {
+	case <-revoked:
+	case <-done:
+		t.Fatalf("before revocation: %v", result)
+	case <-deadline:
+		t.Fatal("revocation timeout")
+	}
+	feed(gops[4])
+	select {
+	case <-continued:
+	case <-done:
+		t.Fatalf("guest revocation stopped the camera: %v", result)
+	case <-deadline:
+		t.Fatal("no frame processed after guest revocation")
+	}
+	var enabled bool
+	if err := db.QueryRowContext(t.Context(), `SELECT enabled=1 AND motion_paused IS FALSE FROM cams WHERE id=7`).Scan(&enabled); err != nil || !enabled {
+		t.Fatalf("camera eligibility changed: %v, %v", enabled, err)
+	}
+	if prefs, err := repo.LoadMotionPreferences(t.Context(), 7); err != nil || len(prefs) != 0 {
+		t.Fatalf("revoked guest still eligible: %+v, %v", prefs, err)
+	}
+	checkOnlyFirst := func() {
+		t.Helper()
+		var key string
+		var events, jobs int
+		err := db.QueryRowContext(t.Context(), `SELECT e.photo_key,(SELECT COUNT(*) FROM motion_events),(SELECT COUNT(*) FROM notification_jobs)
+ FROM motion_events e JOIN notification_jobs j ON j.photo_key=e.photo_key
+ WHERE e.cam_id=7 AND e.object_type='car' AND e.license_plate='FIRST' AND e.photo_state='ready' AND e.notified_user_ids='[2]'`).Scan(&key, &events, &jobs)
+		if err != nil || events != 1 || jobs != 1 {
+			t.Fatalf("events=%d jobs=%d err=%v", events, jobs, err)
+		}
+		if data, err := photos.GetScoped(7, key); err != nil || len(data) == 0 {
+			t.Fatalf("photo: %v bytes=%d", err, len(data))
+		}
+		files := 0
+		err = filepath.WalkDir(root, func(_ string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				files++
+			}
+			return err
+		})
+		if err != nil || files != 1 {
+			t.Fatalf("photo files=%d err=%v", files, err)
+		}
+	}
+	checkOnlyFirst()
+	close(pause)
+	select {
 	case <-done:
 	case <-deadline:
 		t.Fatal("worker continued after pause")
 	}
 	// TaskHooks fences the node on an unrequested clean session exit.
 	status, ok := manager.Status(7)
-	if !ok || status.Running || status.Err != nil || reads != 2 || hub.Viewers() != 0 || result == nil || !strings.Contains(result.Error(), "unexpected task exit") {
+	if !ok || status.Running || status.Err != nil || reads != 3 || hub.Viewers() != 0 || result == nil || !strings.Contains(result.Error(), "unexpected task exit") {
 		t.Fatalf("status=%+v reads=%d viewers=%d result=%v", status, reads, hub.Viewers(), result)
 	}
-	var key string
-	var events, jobs int
-	err = db.QueryRowContext(t.Context(), `SELECT e.photo_key,(SELECT COUNT(*) FROM motion_events),(SELECT COUNT(*) FROM notification_jobs)
- FROM motion_events e JOIN notification_jobs j ON j.photo_key=e.photo_key
- WHERE e.cam_id=7 AND e.object_type='car' AND e.license_plate='FIRST' AND e.photo_state='ready' AND e.notified_user_ids='[2]'`).Scan(&key, &events, &jobs)
-	if err != nil || events != 1 || jobs != 1 {
-		t.Fatalf("events=%d jobs=%d err=%v", events, jobs, err)
-	}
-	if data, err := photos.GetScoped(7, key); err != nil || len(data) == 0 {
-		t.Fatalf("photo: %v bytes=%d", err, len(data))
-	}
+	checkOnlyFirst()
 }
