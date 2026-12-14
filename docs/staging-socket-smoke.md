@@ -26,6 +26,24 @@ This mode requires the independent digest, sidecar and private import copy to ag
 
 If the verified files are unavailable, stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
 
+## Keep a reviewed export across reboots
+
+On a **dedicated disposable non-production** Docker Engine 28+ host with trusted cached `mysql:8.4.8` and `ghcr.io/zerolink-m/zerohome:stable` images (revision below), use the exporter. It runs migrations from the image, not a Python checkout under `/tmp`. Use Bash, GNU coreutils, OpenSSL and Python 3.10+. Set `DISPOSABLE_SOCKET` to the absolute socket of that daemon only.
+
+```sh
+mkdir -m 700 -- "$HOME/private-schema-runs"
+scripts/staging/export-schema.sh --disposable-docker-socket "$DISPOSABLE_SOCKET" \
+  --output-parent "$HOME/private-schema-runs"
+```
+
+Create the parent once on persistent private storage outside any Git checkout. Use an owned mode `0700` directory, a canonical absolute path without symlinks, and trusted ancestors owned by you or root without group/other write access (sticky directories excepted). Each invocation creates a **new** private `zerohome-schema.XXXXXXXX` child, never reuses a run, and prints its diagnostic path. Omitting `--output-parent` keeps the temporary `/tmp` default. Keep the entire run private: diagnostics can contain credentials. Never commit the inputs or logs.
+
+After successful cleanup, record the printed run path and candidate SHA-256 separately. Review the producer log and **all** of `schema.sql.pending` against step 3 below. Only then run the printed `scripts/staging/export-schema.sh --approve "$RUN" "$REVIEWED_SHA256"` command with those recorded values. Approval publishes `schema.sql` and `schema.provenance` without replacing existing outputs. Retain `producer.log` with them and keep the independently recorded digest.
+
+**After reboot:** Restore the approved pair and log together from trusted private storage, verify the producer checks and compare the SQL hash and sidecar with the independently recorded digest before use. If only a successful pending run remains, require the original review marker, log and separately recorded digest, then repeat the full review before approval. For missing, partial, mismatched or untrusted inputs, stop and obtain another trusted set or start a fresh disposable export. Never reconstruct a marker, sidecar or digest from surviving files. A missing Python checkout for other gates must be restored separately from a trusted pinned source; the schema does not replace it.
+
+Run `scripts/staging/export-schema-test.sh` from a Git checkout for offline destination checks only. It does not produce or approve any schema.
+
 ## Produce and verify the input on a separate working host
 
 1. On a disposable host, provision a **fresh** MySQL **8.4.8** instance with a new datadir, private networking, no published ports or reused volumes, and the empty `staging_go` database. Run no application servers. On a working Docker host, use the isolation and image checks in [the Docker staging procedure](staging-e2e.md) as the reference; the socket runner never contacts that host.
