@@ -188,6 +188,7 @@ func TestS3PhotoTelegramMySQL(t *testing.T) {
 			defer cancel()
 			var path string
 			var jpegBytes []byte
+			var stale store.NotificationClaim
 			gets := 0
 			photos, err := motionstore.OpenS3("https://store.invalid", "photos", "fixture", "secret", "", 1<<20, photoTransport(func(r *http.Request) (*http.Response, error) {
 				if r.Body != nil {
@@ -214,12 +215,19 @@ func TestS3PhotoTelegramMySQL(t *testing.T) {
 					if r.URL.Path != path || r.Context().Err() != nil {
 						t.Error("unexpected GET")
 					}
-					if name == "cancel_get" {
+					if name == "cancel_get" && gets == 1 {
 						cancel()
 						if r.Context().Err() != context.Canceled {
 							t.Error("delivery cancellation did not reach S3 GET")
 						}
 						return nil, errors.New("interrupted GET")
+					}
+					if stale.ID != 0 {
+						// Try the old completion while the replacement is still sending,
+						// not after its terminal state would independently reject the write.
+						if ok, err := repo.CompleteNotificationJob(r.Context(), stale, time.Now().Unix()); err != nil || ok {
+							t.Errorf("stale completion: ok=%v err=%v", ok, err)
+						}
 					}
 					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(jpegBytes)), ContentLength: int64(len(jpegBytes))}, nil
 				default:
@@ -267,10 +275,14 @@ func TestS3PhotoTelegramMySQL(t *testing.T) {
 			} else if n != 1 || err != nil {
 				t.Fatalf("batch: %d, %v", n, err)
 			}
-			if name == "deliver" {
+			assertUpload := func() {
+				t.Helper()
 				if capture.calls != 1 || len(capture.uploads) != 1 || capture.uploads[0].caption != caption || !bytes.Equal(capture.uploads[0].photo, jpegBytes) {
 					t.Fatal("expected exactly the persisted caption and S3 JPEG")
 				}
+			}
+			if name == "deliver" {
+				assertUpload()
 			} else if capture.calls != 0 {
 				t.Fatal("unexpected Telegram request")
 			}
@@ -282,6 +294,37 @@ func TestS3PhotoTelegramMySQL(t *testing.T) {
 			if err != nil || state != wantState {
 				t.Fatalf("job state=%q: %v", state, err)
 			}
+			if name != "cancel_get" {
+				return
+			}
+			recovery, err := notify.NewTelegramWorker(repo, photos, capture, "s3-recovery", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := recovery.DeliverBatch(t.Context()); err != nil || n != 0 || gets != 1 || capture.calls != 0 {
+				t.Fatalf("premature reclaim: settled=%d gets=%d sends=%d err=%v", n, gets, capture.calls, err)
+			}
+			// Expire only this claim without sleeping or changing its owner/generation.
+			stale = store.NotificationClaim{ID: out.JobID, NodeID: "s3-test", Generation: 1}
+			if _, err := db.ExecContext(t.Context(), `UPDATE notification_jobs SET available_at=1 WHERE id=? AND state='sending' AND claimed_by=? AND claimed_generation=?`, stale.ID, stale.NodeID, stale.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := recovery.DeliverBatch(t.Context()); err != nil || n != 1 {
+				t.Fatalf("recovery: settled=%d err=%v", n, err)
+			}
+			err = db.QueryRowContext(t.Context(), `SELECT state FROM notification_jobs WHERE id=? AND attempts=2 AND claimed_generation=2 AND claimed_by='s3-recovery'`, out.JobID).Scan(&state)
+			if err != nil || state != "sent" {
+				t.Fatalf("recovered job state=%q: %v", state, err)
+			}
+			for _, w := range []*notify.Worker{sender, recovery} {
+				if n, err := w.DeliverBatch(t.Context()); err != nil || n != 0 {
+					t.Fatalf("replayed batch: settled=%d err=%v", n, err)
+				}
+			}
+			if gets != 2 {
+				t.Fatalf("GET count after recovery: %d", gets)
+			}
+			assertUpload()
 		})
 	}
 }
