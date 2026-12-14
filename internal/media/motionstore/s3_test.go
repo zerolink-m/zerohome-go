@@ -35,6 +35,31 @@ func openFake(t *testing.T, fn transportFunc) *motionstore.S3 {
 	return s
 }
 
+func TestS3ScopedMutations(t *testing.T) {
+	s := openFake(t, func(*http.Request) (*http.Response, error) { t.Fatal("unexpected transport call"); return nil, nil })
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, mutate := range []func(context.Context, int64, string) error{
+		func(ctx context.Context, id int64, key string) error {
+			return s.PutScopedContext(ctx, id, key, []byte("jpeg"))
+		},
+		s.DeleteScopedContext,
+	} {
+		if err := mutate(t.Context(), 8, photoKey); err != motionstore.ErrInvalidKey {
+			t.Fatalf("cross-camera mutation: %v", err)
+		}
+		if err := mutate(t.Context(), 7, "motion/7/../8/snap.jpg"); err != motionstore.ErrInvalidKey {
+			t.Fatalf("traversal: %v", err)
+		}
+		if err := mutate(canceled, 7, photoKey); err != context.Canceled {
+			t.Fatalf("canceled mutation: %v", err)
+		}
+	}
+	if err := s.PutScopedContext(t.Context(), 7, photoKey, []byte("large")); err != motionstore.ErrTooLarge {
+		t.Fatalf("oversized mutation: %v", err)
+	}
+}
+
 func TestS3ScopedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
