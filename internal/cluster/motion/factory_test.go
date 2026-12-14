@@ -37,10 +37,11 @@ type fixture struct {
 	frames, opens, closes int
 	written               chan store.MotionDetection
 	cleanup               chan struct{}
+	frameLimit            int
 }
 
 func (f *fixture) Next(ctx context.Context) (session.Frame, error) {
-	if f.frames == 2 {
+	if f.frames == max(2, f.frameLimit) {
 		<-ctx.Done()
 		return session.Frame{}, ctx.Err()
 	}
