@@ -34,6 +34,13 @@ class MediaGateTest(unittest.TestCase):
     def test_complete(self):
         self.assertEqual(self.run_gate(), 0)
 
+    def test_missing_camera_isolation_evidence(self):
+        for missing in ('TestSupervisedMediaWorkersRouting', 'TestSupervisedMediaWorkersShutdown'):
+            def omit(events):
+                events[:] = [e for e in events if e.get('Test') != missing]
+            with self.subTest(missing=missing):
+                self.assertNotEqual(self.run_gate(omit), 0)
+
     def test_parent_pass_without_lease_loss(self):
         def omit_lease_loss(events):
             events[:] = [e for e in events if e.get('Test') != 'TestLiveMotionWorker/lease_loss']
