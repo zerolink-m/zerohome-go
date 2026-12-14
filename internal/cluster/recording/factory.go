@@ -167,7 +167,7 @@ func factory(build GenerationFactory, nodeID, root string, hubs map[int64]*inges
 			}
 			shared, cancel := context.WithCancel(ctx)
 			defer cancel()
-			run, err := c.worker.Start(shared, lease, generation)
+			run, err := c.worker.StartWithFence(shared, lease, generation, runtime.IngestFence(ctx))
 			if err != nil {
 				return err
 			}

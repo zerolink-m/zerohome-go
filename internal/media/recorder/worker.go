@@ -62,6 +62,15 @@ type Run struct {
 // Stop is required even after a terminal error or MaxClips. Start again only
 // with a new hub generation: resubscribing would replay the last GOP.
 func (w *CameraWorker) Start(leaseCtx context.Context, lease store.ClusterLease, generation uint64) (*Run, error) {
+	return w.StartWithFence(leaseCtx, lease, generation, nil)
+}
+
+// PublicationFence must synchronously call link exactly once on acceptance,
+// never on rejection. Only the final link, not FFmpeg, runs under the fence.
+type PublicationFence func(ctx context.Context, lease store.ClusterLease, link func() error) error
+
+// StartWithFence adds an authoritative per-clip fence to Start's local checks.
+func (w *CameraWorker) StartWithFence(leaseCtx context.Context, lease store.ClusterLease, generation uint64, fence PublicationFence) (*Run, error) {
 	if leaseCtx == nil || leaseCtx.Done() == nil || lease.Function != "ingest" || lease.ResourceID != w.cameraID ||
 		lease.OwnerNodeID != w.node || lease.Holder != w.holder || lease.Generation <= 0 {
 		return nil, ErrBinding
@@ -90,11 +99,11 @@ func (w *CameraWorker) Start(leaseCtx context.Context, lease store.ClusterLease,
 	r := &Run{worker: w, cancel: cancel, done: make(chan struct{})}
 	w.active, w.lastGeneration = r, generation
 	w.lastLease, w.leaseDone = lease, leaseCtx.Done()
-	go r.record(ctx, gen, sub)
+	go r.record(ctx, gen, sub, lease, fence)
 	return r, nil
 }
 
-func (r *Run) record(ctx context.Context, gen ingest.Generation, sub *ingest.Subscription) {
+func (r *Run) record(ctx context.Context, gen ingest.Generation, sub *ingest.Subscription, lease store.ClusterLease, fence PublicationFence) {
 	defer close(r.done)
 	defer sub.Close()
 	// Reset can leave old fragments queued or a remux in flight. Interrupt
@@ -125,7 +134,18 @@ func (r *Run) record(ctx context.Context, gen ingest.Generation, sub *ingest.Sub
 		if err := guard(); err != nil {
 			return "", err
 		}
-		return recordGuarded(ctx, w.root, w.cameraID, clip, "ffmpeg", runTimeout, guard)
+		return recordGuarded(ctx, w.root, w.cameraID, clip, "ffmpeg", runTimeout, func(runCtx context.Context, link func() error) error {
+			publish := func() error {
+				if err := guard(); err != nil {
+					return err
+				}
+				return link()
+			}
+			if fence != nil {
+				return fence(runCtx, lease, publish)
+			}
+			return publish()
+		})
 	})
 	r.cancel()
 	<-watched

@@ -32,6 +32,44 @@ const clusterLeaseAttempts = 5
 // Use it for runtime ownership; its expirations are Unix seconds from MySQL.
 type ClusterLeaseDBClock struct{ Store Store }
 
+// PublishIngest holds the exact assignment lock only around a completed
+// recording's final no-replace link. Never run a remux or retry publication
+// here. The SQL lock serializes cooperating ownership changes, not wall time:
+// expiry, cancellation or connection loss can race the syscall. SQL and the
+// filesystem are not one transaction. A successful link survives rollback;
+// never attempt to undo it by deleting a pathname.
+func (s Store) PublishIngest(ctx context.Context, lease ClusterLease, link func() error) error {
+	if lease.Function != "ingest" || lease.ResourceID <= 0 || !validClusterLeaseToken(lease) || link == nil {
+		return ErrInvalidClusterLease
+	}
+	if s.DB == nil {
+		return ErrNoDB
+	}
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // Lock only; no SQL writes to commit.
+	row, err := lockClusterLeaseRow(ctx, tx, lease.Function, lease.ResourceID)
+	if err != nil {
+		return err
+	}
+	if !row.matches(lease) {
+		return ErrInvalidClusterLease
+	}
+	now, err := readClusterLeaseDBTime(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if row.expiresAt <= now {
+		return ErrInvalidClusterLease
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return link()
+}
+
 type clusterLeaseClock func(context.Context, *sql.Tx) (int64, error)
 
 func fixedClusterLeaseTime(now int64) clusterLeaseClock {

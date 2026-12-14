@@ -125,7 +125,7 @@ func TestPublicationGuardRejectsCompletedRemux(t *testing.T) {
 	if err := os.WriteFile(program, []byte(syntheticRemux), 0700); err != nil {
 		t.Fatal(err)
 	}
-	id, err := recordGuarded(t.Context(), root, 42, framingFixture(), program, 3*time.Second, func() error {
+	id, err := recordGuarded(t.Context(), root, 42, framingFixture(), program, 3*time.Second, func(context.Context, func() error) error {
 		assertEmpty(t, dir)
 		return ingest.ErrStaleProducer
 	})
