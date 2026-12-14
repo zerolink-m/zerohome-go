@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -47,7 +48,7 @@ func TestTelegramWorkerMySQL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.Run(pollCtx); err != context.Canceled || queue.polls != 2 {
+		if err := w.Run(pollCtx); !errors.Is(err, context.Canceled) || queue.polls != 2 {
 			t.Fatalf("polling ended after %d polls: %v", queue.polls, err)
 		}
 		stagingSettled(t, ctx, db, jobID, 1)
