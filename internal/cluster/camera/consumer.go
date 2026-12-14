@@ -1,4 +1,4 @@
-// Package camera shares one ingest worker between relay and WebRTC.
+// Package camera shares one ingest worker across recording, relay and WebRTC.
 package camera
 
 import (
@@ -26,7 +26,10 @@ func New(nodeID string, camera int64, hub *ingest.Hub, generation uint64, secret
 	return b.consumer(nodeID, camera, generation)
 }
 
-func (b *binding) consumer(nodeID string, camera int64, generation uint64) (recording.Consumer, error) {
+func (b *binding) adapters(nodeID string, camera int64, generation uint64) ([]recording.Consumer, error) {
+	if b.recordingOnly() {
+		return nil, nil
+	}
 	hub := b.Hub
 	if camera > math.MaxUint32 || b.Accept == nil {
 		return nil, errors.New("invalid camera relay configuration")
@@ -51,6 +54,15 @@ func (b *binding) consumer(nodeID string, camera int64, generation uint64) (reco
 	if err != nil {
 		return nil, err
 	}
+	return []recording.Consumer{r.Run, rtc.Run}, nil
+}
+
+func (b *binding) consumer(nodeID string, camera int64, generation uint64) (recording.Consumer, error) {
+	adapters, err := b.adapters(nodeID, camera, generation)
+	if err != nil {
+		return nil, err
+	}
+	hub := b.Hub
 	var started atomic.Bool
 	return func(ctx context.Context, lease store.ClusterLease, h *ingest.Hub) error {
 		if ctx == nil || ctx.Done() == nil || h != hub || lease.Function != "ingest" || lease.ResourceID != camera || lease.OwnerNodeID != nodeID {
@@ -70,11 +82,11 @@ func (b *binding) consumer(nodeID string, camera int64, generation uint64) (reco
 			return worker.ErrBusy
 		}
 
-		return b.run(ctx, lease, gen, r.Run, rtc.Run)
+		return b.run(ctx, lease, gen, adapters)
 	}, nil
 }
 
-func (b *binding) run(ctx context.Context, lease store.ClusterLease, gen ingest.Generation, serve, encode recording.Consumer) error {
+func (b *binding) run(ctx context.Context, lease store.ClusterLease, gen ingest.Generation, adapters []recording.Consumer) error {
 	hub := b.Hub
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -82,7 +94,7 @@ func (b *binding) run(ctx context.Context, lease store.ClusterLease, gen ingest.
 		index int
 		err   error
 	}
-	results := make(chan result, 3)
+	results := make(chan result, len(adapters)+1)
 	pending := 0
 	start := func(task recording.Consumer) {
 		index := pending
@@ -93,8 +105,9 @@ func (b *binding) run(ctx context.Context, lease store.ClusterLease, gen ingest.
 			results <- result{index, err}
 		}()
 	}
-	start(serve)
-	start(encode)
+	for _, adapter := range adapters {
+		start(adapter)
+	}
 	var stopSource context.CancelFunc
 	if b.Source != nil {
 		// Forward cancellation explicitly below: revoke the generation
@@ -156,10 +169,11 @@ func (b *binding) run(ctx context.Context, lease store.ClusterLease, gen ingest.
 			return errors.Join(append(errs, errors.New("camera stop unconfirmed"), context.DeadlineExceeded)...)
 		}
 	}
-	if stale && ctx.Err() == nil && errs[0] != ingest.ErrStaleProducer && errs[1] != ingest.ErrStaleProducer {
-		errs = append(errs, ingest.ErrStaleProducer)
+	err := errors.Join(errs...)
+	if stale && ctx.Err() == nil && !errors.Is(err, ingest.ErrStaleProducer) {
+		return errors.Join(err, ingest.ErrStaleProducer)
 	}
-	if err := errors.Join(errs...); err != nil {
+	if err != nil {
 		return err
 	}
 	return ctx.Err()

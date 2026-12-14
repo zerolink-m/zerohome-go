@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -581,5 +582,171 @@ func TestOwnedSource(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestRecordingOnlyValidation(t *testing.T) {
+	h := ingest.New(0, 0)
+	source := func(context.Context, *ingest.Hub, uint64) error { t.Error("unexpected start"); return nil }
+	accept := func(context.Context, uint32) (net.Conn, error) { return nil, nil }
+	bind := func(relay.Producer) (webrtc.Input, error) { return nil, nil }
+	valid := camera.Config{Hub: h, Record: true, Source: source}
+	root := t.TempDir()
+	limits := recorder.Rotation{TargetDuration: time.Second, MaxBytes: 4096, MaxClips: 1}
+	for name, configs := range map[string]map[int64]camera.Config{
+		"empty":          nil,
+		"no outputs":     {7: {Hub: h, Source: source}},
+		"no source":      {7: {Hub: h, Record: true}},
+		"no hub":         {7: {Record: true, Source: source}},
+		"shared hub":     {7: valid, 8: valid},
+		"invalid id":     {0: valid},
+		"overflow":       {1 << 32: valid},
+		"unused secret":  {7: {Hub: h, Record: true, Source: source, Secret: "secret"}},
+		"missing secret": {7: {Hub: h, Record: true, Source: source, Accept: accept, Bind: bind, Secret: " "}},
+		"missing accept": {7: {Hub: h, Record: true, Source: source, Secret: "secret", Bind: bind}},
+		"missing bind":   {7: {Hub: h, Record: true, Source: source, Secret: "secret", Accept: accept}},
+		"bind alone":     {7: {Hub: h, Record: true, Source: source, Bind: bind}},
+		"accept alone":   {7: {Hub: h, Record: true, Source: source, Accept: accept}},
+	} {
+		if _, err := camera.NewFactory("node", root, configs, limits, time.Second); !errors.Is(err, recorder.ErrBinding) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	factory, err := camera.NewFactory("node", root, map[int64]camera.Config{7: valid}, limits, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := h.Generation()
+	task, err := factory(t.Context(), store.ClusterLease{Function: "ingest", ResourceID: 7, OwnerNodeID: "node", Holder: "fake", Generation: 1, ExpiresAt: time.Now().Unix() + 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task(t.Context()); !errors.Is(err, worker.ErrFenced) || h.Generation() != before {
+		t.Fatal("untrusted acquisition", err)
+	}
+}
+
+func TestRecordingOnlyTaskHooks(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "7"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		h := ingest.New(0, 0)
+		repo := &repository{advance: true}
+		r := runner(t, repo)
+		var starts, stops int
+		var unblock chan struct{}
+		var factory runtime.Factory
+		cfg := camera.Config{Hub: h, Record: true, Source: func(ctx context.Context, got *ingest.Hub, gen uint64) error {
+			starts++
+			lease, ok := worker.CurrentLease(ctx)
+			if !ok || got != h || gen != h.Generation().ID || h.Viewers() != 1 {
+				t.Error("source not pinned to subscribed generation")
+			}
+			duplicate, err := factory(ctx, lease)
+			if err != nil || !errors.Is(duplicate(ctx), recorder.ErrBusy) {
+				t.Error("duplicate task not fenced", err)
+			}
+			<-ctx.Done()
+			if got.FeedRemote(gen, []byte("late"), nil) != ingest.ErrStaleProducer {
+				t.Error("generation not revoked")
+			}
+			<-unblock
+			stops++
+			return ctx.Err()
+		}}
+		var err error
+		factory, err = camera.NewFactory("node", root, map[int64]camera.Config{7: cfg}, recorder.Rotation{TargetDuration: time.Second, MaxBytes: 4096, MaxClips: 1}, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for round := 1; round <= 3; round++ {
+			before := h.Generation().ID
+			unblock = make(chan struct{})
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			done := make(chan error, 1)
+			go func() { done <- r.Run(ctx, key, runtime.TaskHooks(factory, cancel)) }()
+			synctest.Wait()
+			if starts != round || h.Generation().ID != before+1 || h.Viewers() != 1 {
+				t.Fatal("unexpected start", context.Cause(ctx))
+			}
+			want := context.Canceled
+			if round == 3 {
+				// A failed recorder must stop the source and prevent release.
+				if err := h.FeedRemote(h.Generation().ID, []byte("invalid init"), nil); err != nil {
+					t.Fatal(err)
+				}
+				want = recorder.ErrInput
+			} else {
+				cancel(nil)
+			}
+			synctest.Wait()
+			if h.Viewers() != 0 || repo.released != round-1 || len(done) != 0 {
+				t.Fatal("incomplete drain or premature release")
+			}
+			close(unblock)
+			if err := <-done; !errors.Is(err, want) || repo.released != min(round, 2) || stops != round {
+				t.Fatal("failed drain", err)
+			}
+		}
+	})
+}
+
+func TestRecordingOnlyFFmpeg(t *testing.T) {
+	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
+		t.Skip("set ZEROHOME_TEST_FFMPEG=1")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "7")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	h := ingest.New(0, 0)
+	cfg := camera.Config{Hub: h, Record: true, Source: func(ctx context.Context, h *ingest.Hub, gen uint64) error {
+		media, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10", "-t", "2", "-c:v", "libx264", "-threads:v", "1", "-g", "10", "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1").Output()
+		if err != nil {
+			return err
+		}
+		if err := h.Feed(gen, media); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	factory, err := camera.NewFactory("node", root, map[int64]camera.Config{7: cfg}, recorder.Rotation{TargetDuration: time.Second, MaxBytes: recorder.MaxInputBytes, MaxClips: 2}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &repository{}
+	r := runner(t, repo)
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	done := make(chan error, 1)
+	go func() { done <- r.Run(work, key, runtime.TaskHooks(factory, cancel)) }()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("early exit: %v (%v)", err, context.Cause(work))
+		case <-time.After(20 * time.Millisecond):
+			paths, err := filepath.Glob(filepath.Join(dir, "*.mp4"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(paths) == 0 {
+				continue
+			}
+			cancel(nil)
+			if err := <-done; !errors.Is(err, context.Canceled) || repo.released != 1 || h.Viewers() != 0 {
+				t.Fatal("drain", err)
+			}
+			if err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-show_streams", paths[0]).Run(); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 	}
 }
