@@ -14,6 +14,8 @@ GOMAXPROCS=2 python3 -I scripts/staging/local-media-regression.py
 
 The first two commands test rejection of invalid staging inputs and incomplete test evidence. They do not start a database or decode media. The third runs selected Go race tests on Linux with cached modules, trusted local FFmpeg and loopback WebRTC. It clears inherited `ZEROHOME_*` settings and enables synthetic FFmpeg input. A missing test, skipped case, or missing package pass fails the check. The result includes named subtests, not a count of independent end-to-end scenarios.
 
+For additional checks on a disposable Linux host, run `GOMAXPROCS=2 python3 -I scripts/staging/local-media-regression.py --private-mysqld /usr/sbin/mysqld` with a trusted MySQL 8.4 executable. This repeats the media checks, then runs untagged subprocess, motion-photo and notification tests sequentially with private socket-only databases and a capture-only Telegram transport. The startup case expects rejection of an incomplete schema, not successful startup on migrated data.
+
 These checks exercise generated media and simulated detector outputs. They cannot establish trained-model accuracy or prove that the ordinary CLI starts against a migrated database. For that startup and playback check, see [the socket runner's `--media` mode](staging-socket-smoke.md). Never substitute a partial test schema for its reviewed export.
 
 ## Running it

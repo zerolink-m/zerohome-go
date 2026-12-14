@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline component gate, not a migrated-schema or full-stack acceptance test."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -22,15 +23,40 @@ CASES = {
 }
 
 
-def main():
+# Run separately without fixture build tags: the ordinary CLI must be exercised.
+MYSQL_CASES = {
+    'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
+                     'TestMediaProcess/source', 'TestMediaProcess/produce'),
+    'internal/cluster/motion': ('TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
+                                'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out'),
+    'internal/notify': ('TestTelegramWorkerMySQL', 'TestTelegramWorkerMySQL/revoke_and_retry',
+                        'TestTelegramWorkerMySQL/claim_expires_between_recipients'),
+}
+
+
+def main(argv=()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--private-mysqld', type=Path, help='absolute path to trusted local MySQL 8.4 server')
+    binary = parser.parse_args(argv).private_mysqld
+    if binary is not None and not (binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)):
+        parser.error('expected an executable absolute mysqld path')
     env = {k: v for k, v in os.environ.items() if not k.startswith('ZEROHOME_')}
     env.update(GOWORK='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local',
                ZEROHOME_TEST_FFMPEG='1')
-    for package, names in CASES.items():
+    if run_cases(CASES, env, ['-tags=webrtc_fixture']):
+        return 1
+    if binary is None:
+        return 0
+    env.update(ZEROHOME_STORE_TEST_MYSQLD=str(binary), ZEROHOME_NOTIFY_TEST_MYSQLD=str(binary))
+    return run_cases(MYSQL_CASES, env, [])
+
+
+def run_cases(cases, env, flags):
+    for package, names in cases.items():
         # Go splits -run at slashes. Select parents and verify subtests in the event stream.
         parents = [name for name in names if '/' not in name]
         run = subprocess.run(['go', 'test', '-mod=readonly', '-race', '-json', '-count=1',
-                              '-tags=webrtc_fixture', '-timeout=180s', '-run', '^(' + '|'.join(parents) + ')$', './' + package],
+                              *flags, '-timeout=180s', '-run', '^(' + '|'.join(parents) + ')$', './' + package],
                              cwd=ROOT, env=env, stdout=subprocess.PIPE, check=False)
         passed = set()
         package_passed = False
@@ -56,4 +82,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
