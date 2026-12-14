@@ -2,6 +2,7 @@ package motion
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"image/jpeg"
 	"io"
@@ -18,11 +19,8 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/testmysql"
 )
 
-// ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -count=1 -run TestLiveMotionPhotosMySQL ./internal/cluster/motion
-func TestLiveMotionPhotosMySQL(t *testing.T) {
-	if _, err := os.Stat("/usr/bin/ffmpeg"); os.IsNotExist(err) {
-		t.Skip(err)
-	}
+func privateMotionMySQL(t *testing.T) (*sql.DB, func(string)) {
+	t.Helper()
 	server := testmysql.Start(t)
 	if _, err := server.Admin.ExecContext(t.Context(), "CREATE DATABASE motion_test"); err != nil {
 		t.Fatal(err)
@@ -49,6 +47,15 @@ func TestLiveMotionPhotosMySQL(t *testing.T) {
 	exec(`INSERT INTO cams (id,owner,enabled,port,username,password,updated_at,added_at) VALUES (7,1,1,0,'','',1,1)`)
 	exec(`INSERT INTO push_settings (user_id,device_type,device_id,motion_detection_enabled,created_at,updated_at)
 		VALUES (1,'cams',7,1,1,1)`)
+	return db, exec
+}
+
+// ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -count=1 -run TestLiveMotionPhotosMySQL ./internal/cluster/motion
+func TestLiveMotionPhotosMySQL(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/ffmpeg"); os.IsNotExist(err) {
+		t.Skip(err)
+	}
+	db, _ := privateMotionMySQL(t)
 	root := t.TempDir()
 	local, err := motionstore.Open(root, 1<<20)
 	if err != nil {

@@ -1,0 +1,144 @@
+package motion
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/zerolink-m/zerohome-go/internal/cluster/runtime"
+	"github.com/zerolink-m/zerohome-go/internal/cluster/worker"
+	"github.com/zerolink-m/zerohome-go/internal/motion"
+	"github.com/zerolink-m/zerohome-go/internal/store"
+)
+
+// Return a successful third detection only after the worker is fenced. Like
+// the second frame, it would otherwise produce a moving person event.
+type pendingDetector struct {
+	motion.Detector
+	pending chan store.ClusterLease
+}
+
+func (d pendingDetector) Detect(ctx context.Context, frame motion.Frame) ([]motion.Detection, error) {
+	objects, err := d.Detector.Detect(ctx, frame)
+	if frame.CapturedAt.Unix() == 3 && err == nil && len(objects) == 1 {
+		lease, _ := worker.CurrentLease(ctx)
+		d.pending <- lease
+		<-ctx.Done()
+	}
+	return objects, err
+}
+
+func TestRunNodeMotionMySQL(t *testing.T) {
+	db, exec := privateMotionMySQL(t)
+	exec(`CREATE TABLE nodes (node_id VARCHAR(64) PRIMARY KEY, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, capabilities JSON, configuration JSON, version VARCHAR(64), address VARCHAR(255)) ENGINE=InnoDB`)
+	exec("CREATE TABLE camera_assignment_locks (`function` VARCHAR(32) PRIMARY KEY, sequence BIGINT NOT NULL) ENGINE=InnoDB")
+	exec("INSERT INTO camera_assignment_locks VALUES ('motion',0)")
+	exec(`CREATE TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT, PRIMARY KEY (node_id, capability)) ENGINE=InnoDB`)
+	// Camera 8 is eligible but already owned; 9 is paused and must not even be claimed.
+	exec(`INSERT INTO cams (id,owner,enabled,port,username,password,updated_at,added_at,motion_paused)
+		VALUES (8,1,1,0,'','',1,1,0),(9,1,1,0,'','',1,1,1)`)
+	exec(`INSERT INTO push_settings (user_id,device_type,device_id,motion_detection_enabled,created_at,updated_at)
+		VALUES (1,'cams',8,1,1,1),(1,'cams',9,1,1,1)`)
+	exec("INSERT INTO assignments (`function`,resource_id,owner_node_id,holder,generation,expires_at) VALUES ('motion',8,'peer','other',1,UNIX_TIMESTAMP()+120)")
+	node := runtime.NodeConfig{IdentityPath: filepath.Join(t.TempDir(), "identity"), NodeID: "node",
+		Advertisement:     store.ClusterNodeAdvertisement{Version: "test", Capabilities: map[string]bool{"motion": true}},
+		HeartbeatInterval: time.Second, WriteTimeout: time.Second, ReconcileInterval: 50 * time.Millisecond, SnapshotTimeout: time.Second,
+		TTL: 8 * time.Second, RenewInterval: time.Second, StopTimeout: time.Second}
+	repo := store.Store{DB: db}
+	runs := 0
+	for _, tc := range []struct {
+		name string
+		want error
+	}{{"cancel", context.Canceled}, {"lease_loss", worker.ErrLeaseLost}} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs++ // Only count selected subtests sharing this database.
+			f := &fixture{frameLimit: 3}
+			cfg := f.config(t)
+			pending := make(chan store.ClusterLease, 1)
+			cfg.Detector = pendingDetector{cfg.Detector, pending}
+			cfg.Store = nil
+			writes := 0
+			cfg.WriteFrame = func(ctx context.Context, id int64, d store.MotionDetection, _ motion.Frame) (store.MotionWriteResult, error) {
+				writes++
+				return repo.PersistMotionDetection(ctx, id, d)
+			}
+			var manager motion.Manager
+			factory, err := NewFactory(node.NodeID, &manager, map[int64]motion.Config{7: cfg, 8: cfg, 9: cfg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			done := make(chan struct{})
+			var result error
+			go func() {
+				defer close(done)
+				result = runtime.RunNode(ctx, db, node, map[string]runtime.Factory{"motion": factory})
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(4 * time.Second):
+					t.Error("node did not exit")
+				}
+			}()
+			var lease store.ClusterLease
+			select {
+			case lease = <-pending:
+			case <-done:
+				t.Fatalf("early node exit: %v", result)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if lease.Function != "motion" || lease.ResourceID != 7 || lease.OwnerNodeID != node.NodeID || lease.Holder == "" || lease.Generation != int64(runs) {
+				t.Fatalf("unexpected worker lease: %+v", lease)
+			}
+			const key = " WHERE `function`='motion' AND resource_id=7"
+			var live bool
+			err = db.QueryRowContext(ctx, "SELECT owner_node_id=? AND holder=? AND generation=? AND expires_at>UNIX_TIMESTAMP() FROM assignments"+key, node.NodeID, lease.Holder, lease.Generation).Scan(&live)
+			if err != nil || !live {
+				t.Fatalf("lease not live: %+v %v", lease, err)
+			}
+			if tc.want == context.Canceled {
+				cancel()
+			} else {
+				if _, err := db.ExecContext(ctx, "UPDATE assignments SET owner_node_id='peer',holder='replacement',generation=generation+1"+key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("node did not join motion worker")
+			}
+			if !errors.Is(result, tc.want) {
+				t.Fatalf("node returned %v, want %v", result, tc.want)
+			}
+			status, ok := manager.Status(7)
+			if !ok || status.Running || status.Err != context.Canceled || f.opens != 1 || f.closes != 1 || writes != 1 {
+				t.Fatalf("status=%+v opens=%d closes=%d writes=%d", status, f.opens, f.closes, writes)
+			}
+			for _, id := range []int64{8, 9} {
+				if _, ok := manager.Status(id); ok {
+					t.Errorf("unexpected session for camera %d", id)
+				}
+			}
+			var intact bool
+			condition := "owner_node_id IS NULL AND holder IS NULL AND expires_at=0 AND generation=?"
+			if tc.want == worker.ErrLeaseLost {
+				condition = "owner_node_id='peer' AND holder='replacement' AND generation=?+1"
+			}
+			err = db.QueryRowContext(t.Context(), "SELECT "+condition+" FROM assignments"+key, lease.Generation).Scan(&intact)
+			if err != nil || !intact {
+				t.Fatalf("wrong assignment after stop: %v", err)
+			}
+			var events, assigned int
+			err = db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM motion_events WHERE cam_id=7 AND object_type='person'),(SELECT COUNT(*) FROM assignments)`).Scan(&events, &assigned)
+			if err != nil || events != runs || assigned != 2 {
+				t.Fatalf("events=%d assignments=%d err=%v", events, assigned, err)
+			}
+		})
+	}
+}
