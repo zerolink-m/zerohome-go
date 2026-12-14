@@ -26,18 +26,18 @@ const motionEventDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_MOTION_EVENT_DELETE"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
 func configure(version, dsn string) (http.Handler, func(), error) {
-	h, _, closeService, err := configureService(context.Background(), version, dsn, nil, nil)
+	h, _, _, closeService, err := configureService(context.Background(), version, dsn, nil, nil)
 	return h, closeService, err
 }
 
-func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, func(), error) {
+func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, notify.ScopedPhotoReader, func(), error) {
 	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	closeMotion, err := configureMotion(&media, dsn, staging != nil || pipe != nil)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media)
 	closeService := func() {
@@ -48,9 +48,9 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 	}
 	if err != nil {
 		closeService()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return h, db, closeService, nil
+	return h, db, media.MotionPhotoStore, closeService, nil
 }
 
 func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig) (http.Handler, *sql.DB, error) {
@@ -231,11 +231,22 @@ func main() {
 }
 
 func run() error {
-	return runWithNotifications(nil)
+	enabled, err := telegramRequested(os.Environ())
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return runWithNotifications(nil)
+	}
+	transport := telegramTransport()
+	defer transport.CloseIdleConnections()
+	return runWithNotifications(func(ctx context.Context, db *sql.DB, photos notify.ScopedPhotoReader) (*notify.Worker, error) {
+		return standaloneTelegram(ctx, store.Store{DB: db}, photos, transport)
+	})
 }
 
 // Only an explicit caller can supply a worker bound to the service pool.
-type notificationFactory func(*sql.DB) (*notify.Worker, error)
+type notificationFactory func(context.Context, *sql.DB, notify.ScopedPhotoReader) (*notify.Worker, error)
 
 func runWithNotifications(factory notificationFactory) error {
 	env := os.Environ()
@@ -246,6 +257,9 @@ func runWithNotifications(factory notificationFactory) error {
 	stagingRequested := stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1"
 	if factory != nil && (workerID != 0 || stagingRequested) {
 		return errors.New("notifications require ordinary mode")
+	}
+	if factory != nil && os.Getenv("ZEROHOME_MYSQL_DSN") == "" {
+		return errors.New("notifications require ZEROHOME_MYSQL_DSN")
 	}
 	if stagingRequested {
 		if os.Getenv(cameraMotionControlEnv) == "1" {
@@ -300,7 +314,7 @@ func runWithNotifications(factory notificationFactory) error {
 			return errors.New("CLI media did not become ready")
 		}
 	}
-	handler, db, closeService, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
+	handler, db, photos, closeService, err := configureService(startupCtx, os.Getenv("ZEROHOME_APP_VERSION"), dsn, staging, pipe)
 	if err != nil {
 		return err
 	}
@@ -349,7 +363,7 @@ func runWithNotifications(factory notificationFactory) error {
 			return err
 		}
 	}
-	return runReadyService(ctx, db, factory, func(ctx context.Context) error {
+	return runReadyService(ctx, db, photos, factory, func(ctx context.Context) error {
 		if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
 			stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
 			defer stopCleanup()
@@ -360,7 +374,7 @@ func runWithNotifications(factory notificationFactory) error {
 
 // The listener and service are ready. Either side stopping cancels the other;
 // both must finish before the caller's deferred closeService releases the DB.
-func runReadyService(parent context.Context, db *sql.DB, factory notificationFactory, serve func(context.Context) error) (result error) {
+func runReadyService(parent context.Context, db *sql.DB, photos notify.ScopedPhotoReader, factory notificationFactory, serve func(context.Context) error) (result error) {
 	if factory == nil {
 		return serve(parent)
 	}
@@ -370,7 +384,7 @@ func runReadyService(parent context.Context, db *sql.DB, factory notificationFac
 	if parent.Err() != nil {
 		return nil
 	}
-	worker, err := factory(db)
+	worker, err := factory(parent, db, photos)
 	if err != nil || worker == nil {
 		return notify.ErrInvalidWorker
 	}
