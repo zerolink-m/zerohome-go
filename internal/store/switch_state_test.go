@@ -9,15 +9,19 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/providers/tuya/local"
 )
 
+const fixtureOutletMetadata = `{"device_id":"fixture","ip":"192.0.2.1","local_key":"0123456789abcdef"}`
+
+// Synthetic Tuya 3.3 replies with opposite boolean values on DPS 1 and 2.
+const fixtureOutletOff = "000055aa000000010000000a0000003c00000000f24799fe0fff17cc9f964a40989b0d28f8c7f6557761be4dda1ad04f05c2166c70c32cfa4202f6b6a6aa0b39cabfa009129f40fc0000aa55"
+const fixtureOutletOn = "000055aa000000010000000a0000002c00000000c27ee03f8be481e63320de7dc6eb4296269e01c846b5008a2624582e5aecb02ce39490d10000aa55"
+
 func TestReadTuyaLocalSwitchState(t *testing.T) {
-	const meta = `{"device_id":"fixture","ip":"192.0.2.1","local_key":"0123456789abcdef"}`
-	// Synthetic Tuya 3.3 replies with opposite boolean values on DPS 1 and 2.
-	const off = "000055aa000000010000000a0000003c00000000f24799fe0fff17cc9f964a40989b0d28f8c7f6557761be4dda1ad04f05c2166c70c32cfa4202f6b6a6aa0b39cabfa009129f40fc0000aa55"
-	const on = "000055aa000000010000000a0000002c00000000c27ee03f8be481e63320de7dc6eb4296269e01c846b5008a2624582e5aecb02ce39490d10000aa55"
+	const meta, on, off = fixtureOutletMetadata, fixtureOutletOn, fixtureOutletOff
 	for _, required := range []string{
 		"u.id = sw.owner", "sw.id = ?", "sw.enabled = 1", "u.allow_tuya_local = 1",
 		"CAST(sw.control_protocol AS BINARY) = 'tuya_local'", "CAST(sw.added_by AS BINARY) = 'user'",
@@ -71,6 +75,91 @@ func TestReadTuyaLocalSwitchState(t *testing.T) {
 			}}
 			got, err := s.ReadTuyaLocalSwitchState(t.Context(), p, 42, tr)
 			if got != tc.want || err != tc.wantErr || called != (tc.reply != "") {
+				t.Fatalf("state=%d err=%v exchange=%t", got, err, called)
+			}
+		})
+	}
+}
+
+func TestRefreshTuyaLocalSwitchState(t *testing.T) {
+	for _, required := range []string{"sess.id = ? AND sess.uid = ? AND sess.token_hash IS NOT NULL", "actor.id = sess.uid", "CAST(actor.role AS BINARY) = ?", "actor.id = sw.owner OR CAST(actor.role AS BINARY) = 'admin'", localOutletWhere} {
+		if !strings.Contains(refreshOutlet, required) {
+			t.Fatalf("missing refresh restriction %q", required)
+		}
+	}
+	const id, at = int64(42), int64(3000000)
+	p := Principal{UserID: 7, SessionID: 8, Role: "user"}
+	admin := Principal{UserID: 9, SessionID: 10, Role: "admin"}
+	now := func() time.Time { return time.Unix(at, 0) }
+	lookup := func(p Principal, locked bool, values ...driver.Value) step {
+		q := refreshOutlet + `)`
+		if locked {
+			q = refreshOutlet + ` FOR UPDATE) FOR UPDATE`
+		}
+		s := step{kind: "query", query: q, args: []any{p.SessionID, p.UserID, p.Role, id}}
+		if len(values) > 0 {
+			s.data = [][]driver.Value{values}
+		}
+		return s
+	}
+	row := []driver.Value{int64(7), fixtureOutletMetadata, int64(1), int64(2), int64(0), at - 1, at}
+	changed := func(index int, v driver.Value) []driver.Value {
+		r := append([]driver.Value(nil), row...)
+		r[index] = v
+		return r
+	}
+	read, lock := lookup(p, false, row...), lookup(p, true, row...)
+	begin, commit, rollback := step{kind: "begin"}, step{kind: "commit"}, step{kind: "rollback"}
+	write := func(state, n int64) step {
+		return step{kind: "exec", query: writeTuyaState, args: []any{state, at, id, at - 1}, affected: n}
+	}
+	const on, off = fixtureOutletOn, fixtureOutletOff
+	failed := errors.New("commit failed")
+	for _, tc := range []struct {
+		name  string
+		actor Principal
+		reply string
+		steps []step
+		want  int64
+		err   error
+	}{
+		{"owner on", p, on, []step{read, begin, lock, write(1, 1), commit}, 1, nil},
+		{"admin unchanged advances timestamp", admin, off, []step{lookup(admin, false, row...), begin, lookup(admin, true, row...), write(0, 1), commit}, 0, nil},
+		{"missing session", Principal{UserID: 7, Role: "user"}, "", nil, 0, ErrTokenInvalid},
+		{"ineligible", p, "", []step{lookup(p, false)}, 0, ErrSwitchNotFound},
+		{"expired", p, "", []step{lookup(p, false, changed(6, idleCutoff(now()))...)}, 0, ErrTokenExpired},
+		{"invalid reply", p, "00", []step{read}, 0, local.ErrStatus},
+		{"cancelled", p, "cancel", []step{read}, 0, context.Canceled},
+		{"tie", p, on, []step{lookup(p, false, changed(5, at)...)}, 0, ErrSwitchObservationStale},
+		{"older", p, on, []step{lookup(p, false, changed(5, at+1)...)}, 0, ErrSwitchObservationStale},
+		{"revoked or disabled", p, on, []step{read, begin, lookup(p, true), rollback}, 0, ErrSwitchNotFound},
+		{"expired during query", p, on, []step{read, begin, lookup(p, true, changed(6, idleCutoff(now()))...), rollback}, 0, ErrTokenExpired},
+		{"admin owner changed", admin, on, []step{lookup(admin, false, row...), begin, lookup(admin, true, changed(0, int64(11))...), rollback}, 0, ErrSwitchObservationStale},
+		{"rotated key", p, on, []step{read, begin, lookup(p, true, changed(1, strings.Replace(fixtureOutletMetadata, "abcdef", "fedcba", 1))...), rollback}, 0, ErrSwitchObservationStale},
+		{"edited", p, on, []step{read, begin, lookup(p, true, changed(3, int64(3))...), rollback}, 0, ErrSwitchObservationStale},
+		{"concurrent observation", p, on, []step{read, begin, lookup(p, true, changed(5, at+1)...), rollback}, 0, ErrSwitchObservationStale},
+		{"lost update", p, on, []step{read, begin, lock, write(1, 0), rollback}, 0, ErrSwitchObservationStale},
+		{"commit failure", p, on, []step{read, begin, lock, write(1, 1), {kind: "commit", err: failed}}, 0, failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t, tc.steps...)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			called := false
+			tr := local.Transport{DeviceID: "fixture", IP: netip.MustParseAddr("192.0.2.1"), Exchange: func(ctx context.Context, req []byte) ([]byte, error) {
+				deadline, ok := ctx.Deadline()
+				if called || !ok || time.Until(deadline) > 10*time.Second || len(req) < 12 || binary.BigEndian.Uint32(req[8:]) != 10 || s.DB.Stats().InUse != 0 {
+					t.Fatal("expected one bounded status query outside transaction")
+				}
+				called = true
+				if tc.reply == "cancel" {
+					cancel()
+					return hex.DecodeString(on)
+				}
+				return hex.DecodeString(tc.reply)
+			}}
+			got, err := s.refreshTuyaLocalSwitchState(ctx, tc.actor, id, tr, now)
+			if got != tc.want || !errors.Is(err, tc.err) || called != (tc.reply != "") {
 				t.Fatalf("state=%d err=%v exchange=%t", got, err, called)
 			}
 		})
