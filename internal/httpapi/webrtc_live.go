@@ -111,6 +111,17 @@ func (s *liveWebRTCSource) Authorize(ctx context.Context, id int64, a WebRTCAcce
 // handlers. The encoder must honor ctx and join its pumps before returning.
 // Termination fences this source and all peers, not the shared ingest lease.
 func (in *WebRTCEncoderInput) RunVP8(ctx context.Context, encode func(context.Context, *ingest.Subscription, func([]byte, time.Duration) error) error) error {
+	if encode == nil {
+		return errLiveUnavailable
+	}
+	return in.RunAV(ctx, func(run context.Context, sub *ingest.Subscription, video func([]byte, time.Duration) error, _ func([]byte) error) error {
+		return encode(run, sub, video)
+	})
+}
+
+// RunAV has the same worker-only lifecycle as RunVP8. Pass vp8encoder.RunAV
+// to extract Opus when LiveWebRTC.Audio is enabled; otherwise audio is nil.
+func (in *WebRTCEncoderInput) RunAV(ctx context.Context, encode func(context.Context, *ingest.Subscription, func([]byte, time.Duration) error, func([]byte) error) error) error {
 	s := in.source
 	s.mu.Lock()
 	if encode == nil || s.encoding || !s.valid() || ctx.Err() != nil {
@@ -136,12 +147,21 @@ func (in *WebRTCEncoderInput) RunVP8(ctx context.Context, encode func(context.Co
 		case <-run.Done():
 		}
 	}()
+	var audio func([]byte) error
+	if s.audio {
+		audio = func(data []byte) error {
+			if err := run.Err(); err != nil {
+				return err
+			}
+			return in.WriteOpus(data)
+		}
+	}
 	return encode(run, sub, func(data []byte, duration time.Duration) error {
 		if err := run.Err(); err != nil {
 			return err
 		}
 		return in.WriteVP8(data, duration)
-	})
+	}, audio)
 }
 
 // WriteVP8 copies one complete frame. Each viewer starts at a keyframe;
