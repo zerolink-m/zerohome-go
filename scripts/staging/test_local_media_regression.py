@@ -91,6 +91,8 @@ class MediaGateTest(unittest.TestCase):
                             'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL',
                             'TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff',
                             'TestRunNodeRecordingOnlyMySQL/lease_loss',
+                            'TestRunNodeRecordingPublicationFence/replacement',
+                            'TestRunNodeRecordingPublicationFence/expiry_after_lock_wait',
                             'TestStandaloneTelegramMySQL/cluster_between_recipients',
                             'TestLiveMotionPhotosMySQL/opt_out', 'TestS3PhotoWriterMySQL/stale',
                             'TestS3PhotoTelegramMySQL/opt_out', 'TestS3PhotoTelegramMySQL/cancel_get',
