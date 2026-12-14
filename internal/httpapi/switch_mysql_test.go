@@ -13,13 +13,20 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/testmysql"
 )
 
-// ZEROHOME_STORE_TEST_MYSQLD=/absolute/path/to/mysqld go test -count=1 -run '^TestManualSwitchMySQL$' ./internal/httpapi
-func TestManualSwitchMySQL(t *testing.T) {
+type mutationFixture struct {
+	owner, guest string
+	exec, check  func(string, ...any)
+	api          func(MediaConfig) http.Handler
+	repo         store.Store
+}
+
+func newMutationFixture(t *testing.T) mutationFixture {
+	t.Helper()
 	mysql := testmysql.Start(t)
-	if _, err := mysql.Admin.ExecContext(t.Context(), `CREATE DATABASE manual_switch`); err != nil {
+	if _, err := mysql.Admin.ExecContext(t.Context(), `CREATE DATABASE mutations`); err != nil {
 		t.Fatal(err)
 	}
-	db := mysql.Open(t, "manual_switch")
+	db := mysql.Open(t, "mutations")
 	exec := func(stmt string, args ...any) {
 		t.Helper()
 		if _, err := db.ExecContext(t.Context(), stmt, args...); err != nil {
@@ -50,14 +57,22 @@ func TestManualSwitchMySQL(t *testing.T) {
 	exec(`INSERT INTO sessions VALUES (1,7,SHA2(?,256),'fixture',UNIX_TIMESTAMP(),1),
 	 (2,8,SHA2(?,256),'fixture',UNIX_TIMESTAMP(),1)`, owner, guest)
 
+	repo := store.Store{DB: db}
 	api := func(media MediaConfig) http.Handler {
 		t.Helper()
-		h, err := NewWithAccountsAndMedia("", store.Store{DB: db}, AuthConfig{}, media)
+		h, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, media)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return h
 	}
+	return mutationFixture{owner: owner, guest: guest, exec: exec, check: check, api: api, repo: repo}
+}
+
+// ZEROHOME_STORE_TEST_MYSQLD=/absolute/path/to/mysqld go test -count=1 -run '^TestManualSwitchMySQL$' ./internal/httpapi
+func TestManualSwitchMySQL(t *testing.T) {
+	f := newMutationFixture(t)
+	owner, guest, exec, check, api := f.owner, f.guest, f.exec, f.check, f.api
 	h := api(MediaConfig{})
 	request := func(method, path, token, body string, status int, code string) map[string]any {
 		t.Helper()
