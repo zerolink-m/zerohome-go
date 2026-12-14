@@ -142,6 +142,9 @@ func (s Store) Register(ctx context.Context, name, surname, email, password, ua,
 		return 0, "", errors.New("insert registered user: invalid generated ID")
 	}
 
+	if err := guardDirectGrantEmail(ctx, tx, nil, email); err != nil {
+		return 0, "", err
+	}
 	token, digest := newSessionBearer()
 	res, err = tx.ExecContext(ctx, insertRegisteredSession, userID, ua, ip, ts, ts, ts, ts, digest)
 	if err != nil {

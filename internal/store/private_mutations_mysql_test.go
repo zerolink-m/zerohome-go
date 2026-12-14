@@ -393,3 +393,93 @@ func testCameraDeleteBulkMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM cams`, "13,15")
 }
+
+func testUserGrantEmailMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	owner := privateMutationSchema(t, db)
+	s, now := Store{DB: db}, time.Unix(42, 0)
+	admin := Principal{UserID: 9, Role: "admin"}
+	guest := Principal{UserID: 8, Role: "user"}
+	mysqlExec(t, db, `INSERT INTO cams (id,owner,port,username,password,updated_at,added_at) VALUES (1,7,80,'','',1,1)`)
+	mysqlExec(t, db, `INSERT INTO invitations (id,email,invited_by,status,device_type,device_id,invited_at,recipient_id) VALUES
+	 (1,'Orphan@example.test',7,'accepted','switches',1,1,NULL),
+	 (2,'Guest@example.test',7,'accepted','cams',1,1,NULL),
+	 (3,'bound@example.test',7,'accepted','cams',1,1,8),
+	 (4,'owner@example.test',8,'accepted','connections',2,1,7),
+	 (5,'pending@example.test',8,'pending','switches',3,1,NULL),
+	 (6,'absent@example.test',7,'pending','cams',1,1,NULL),
+	 (7,'admin@example.test',7,'pending','cams',1,1,NULL),
+	 (8,'pending@example.test',8,'pending','cams',1,1,NULL),
+	 (9,'orphan@example.test',7,'pending','cams',1,1,9)`)
+	// The guard must still catch case variants on a binary legacy column.
+	mysqlExec(t, db, `ALTER TABLE invitations MODIFY email VARCHAR(255) COLLATE utf8mb4_bin NOT NULL`)
+	patch := func(p Principal, email string, want error) {
+		t.Helper()
+		rows, err := s.PatchUserProfiles(ctx, p, []UserPatch{{ID: p.UserID, Email: &email}}, false, now)
+		if err != nil || len(rows) != 1 || rows[0].Err != want {
+			t.Fatalf("patch %s: %+v, %v; want %v", email, rows, err, want)
+		}
+	}
+	patch(guest, "other@example.test", ErrEmailTaken)
+	patch(guest, "GUEST@example.test", nil)
+	patch(owner, "orphan@example.test", ErrEmailTaken)
+	patch(owner, "bound@example.test", ErrEmailTaken)
+	patch(owner, "pending@example.test", nil)
+	mysqlWant(t, db, `SELECT recipient_id FROM invitations WHERE id=4`, "7")
+	mysqlWant(t, db, `SELECT COUNT(*) FROM invitations WHERE id IN (1,2) AND recipient_id IS NULL AND status='accepted'`, "2")
+	mysqlWant(t, db, `SELECT email FROM users WHERE id=8`, "GUEST@example.test")
+	if uid, token, err := s.Register(ctx, "A", "B", "orphan@example.test", "password", "ua", "127.0.0.1", now); err != ErrEmailTaken || uid != 0 || token != "" {
+		t.Fatalf("registration: uid %d, err %v", uid, err)
+	}
+	fresh := NewUser{Name: "A", Surname: "B", Email: "owner@example.test", Password: "password"}
+	blocked := fresh
+	blocked.Email = "Orphan@example.test"
+	for _, batch := range [][]NewUser{{blocked}, {fresh, blocked}} {
+		if rows, err := s.CreateUsers(ctx, admin, batch, false, now); rows != nil || !errors.Is(err, ErrEmailTaken) {
+			t.Fatalf("atomic create: %+v, %v", rows, err)
+		}
+		mysqlWant(t, db, `SELECT COUNT(*) FROM users`, "3")
+	}
+	rows, err := s.CreateUsers(ctx, admin, []NewUser{blocked, fresh}, true, now)
+	if err != nil || len(rows) != 2 || rows[0].Err == nil || rows[0].Err.Email != "orphan@example.test" || rows[1].User.ID == 0 {
+		t.Fatalf("partial create: %+v, %v", rows, err)
+	}
+	for _, id := range []int64{6, 9} {
+		if _, _, err := s.AcceptInvitation(ctx, admin, id, now); err != ErrInvitationWriteRecipientAbsent {
+			t.Fatalf("accept for absent or mismatched recipient %d: %v", id, err)
+		}
+	}
+	if _, changed, err := s.AcceptInvitation(ctx, owner, 8, now); err != nil || !changed {
+		t.Fatalf("accept for current recipient: %v, %v", changed, err)
+	}
+	mysqlWant(t, db, `SELECT recipient_id FROM invitations WHERE id=8`, "7")
+	patch(owner, "other@example.test", ErrEmailTaken)
+	// Race a direct acceptance with a rename. If acceptance commits, the
+	// recipient must retain that address. A lock victim may safely retry.
+	start := make(chan struct{})
+	accepted := make(chan error, 1)
+	go func() {
+		<-start
+		_, _, err := s.AcceptInvitation(ctx, admin, 7, now)
+		accepted <- err
+	}()
+	newEmail := "renamed@example.test"
+	close(start)
+	patched, patchErr := s.PatchUserProfiles(ctx, admin, []UserPatch{{ID: 9, Email: &newEmail}}, false, now)
+	acceptErr := <-accepted
+	deadlock := func(err error) bool { var e *mysql.MySQLError; return errors.As(err, &e) && e.Number == 1213 }
+	if acceptErr != nil && acceptErr != ErrInvitationWriteRecipientAbsent && !deadlock(acceptErr) {
+		t.Fatal(acceptErr)
+	}
+	if patchErr != nil && !deadlock(patchErr) {
+		t.Fatal(patchErr)
+	}
+	if acceptErr == nil {
+		mysqlWant(t, db, `SELECT COUNT(*) FROM invitations i JOIN users u ON i.recipient_id=u.id AND i.email=u.email WHERE i.id=7 AND u.id=9 AND i.status='accepted'`, "1")
+		if patchErr == nil && patched[0].Err != ErrEmailTaken {
+			t.Fatalf("rename after acceptance: %+v", patched)
+		}
+	} else {
+		mysqlWant(t, db, `SELECT status FROM invitations WHERE id=7`, "pending")
+		mysqlWant(t, db, `SELECT email FROM users WHERE id=9`, newEmail)
+	}
+}

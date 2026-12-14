@@ -95,3 +95,16 @@ func TestPatchUserProfilesAtomicAndPartial(t *testing.T) {
 		}
 	})
 }
+
+func TestPatchUserGrantConflictRollsBack(t *testing.T) {
+	email := "new@example.test"
+	const old = "test@example.invalid"
+	s := testStore(t, step{kind: "begin"}, patchUserRow(7, nil, nil),
+		step{kind: "exec", query: `UPDATE users SET email = ?, updated_at = ? WHERE id = ?`, args: []any{email, int64(42), int64(7)}, affected: 1},
+		step{kind: "query", query: directGrantEmailQuery, args: []any{old, email, true, old, email}, data: [][]driver.Value{{int64(1)}}},
+		step{kind: "rollback"})
+	got, err := s.PatchUserProfiles(t.Context(), Principal{UserID: 7}, []UserPatch{{ID: 7, Email: &email}}, false, time.Unix(42, 0))
+	if err != nil || len(got) != 1 || got[0].Err != ErrEmailTaken || got[0].Changed {
+		t.Fatalf("grant conflict: %+v, %v", got, err)
+	}
+}

@@ -144,7 +144,7 @@ func TestInvitationWriteMySQL(t *testing.T) {
 	if _, changed, err := s.AcceptInvitation(ctx, guest, cam.ID, now); err != nil || !changed {
 		t.Fatalf("accept direct invite: changed=%t, err=%v", changed, err)
 	}
-	assertRow(cam.ID, "accepted", 0)
+	assertRow(cam.ID, "accepted", 2)
 	aut := create(owner, "switches", 31, "guest@example.com")
 	for _, inv := range []InvitationWrite{
 		create(owner, "cams", 22, "guest@example.com"),     // wrong resource type

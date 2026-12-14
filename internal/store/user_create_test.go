@@ -56,6 +56,9 @@ func TestCreateUsersTransactions(t *testing.T) {
 			u.Name, u.Surname, email, "validated hash", role, u.LocalConnectionsAllowed, now.Unix(), now.Unix(),
 		}}
 	}
+	guard := func(email string) step {
+		return step{kind: "query", query: directGrantEmailQuery, args: []any{email, email, true, email, email}}
+	}
 	duplicate := &mysql.MySQLError{Number: 1062}
 	for _, tc := range []struct {
 		name    string
@@ -63,12 +66,12 @@ func TestCreateUsersTransactions(t *testing.T) {
 		inputs  []NewUser
 		steps   []step
 	}{
-		{"atomic success", false, []NewUser{first, third}, []step{{kind: "begin"}, ins(first, "user", 20, nil), ins(third, "admin", 21, nil), {kind: "commit"}}},
-		{"atomic rollback on duplicate", false, []NewUser{first, second}, []step{{kind: "begin"}, ins(first, "user", 20, nil), ins(second, "admin", 0, duplicate), {kind: "rollback"}}},
+		{"atomic success", false, []NewUser{first, third}, []step{{kind: "begin"}, ins(first, "user", 20, nil), guard("new@example.com"), ins(third, "admin", 21, nil), guard("third@example.com"), {kind: "commit"}}},
+		{"atomic rollback on duplicate", false, []NewUser{first, second}, []step{{kind: "begin"}, ins(first, "user", 20, nil), guard("new@example.com"), ins(second, "admin", 0, duplicate), {kind: "rollback"}}},
 		{"partial commits around duplicate", true, []NewUser{first, second, third}, []step{
-			{kind: "begin"}, ins(first, "user", 20, nil), {kind: "commit"},
+			{kind: "begin"}, ins(first, "user", 20, nil), guard("new@example.com"), {kind: "commit"},
 			{kind: "begin"}, ins(second, "admin", 0, duplicate), {kind: "rollback"},
-			{kind: "begin"}, ins(third, "admin", 21, nil), {kind: "commit"},
+			{kind: "begin"}, ins(third, "admin", 21, nil), guard("third@example.com"), {kind: "commit"},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

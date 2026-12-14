@@ -143,6 +143,7 @@ func patchUserInTx(ctx context.Context, tx *sql.Tx, p Principal, patch UserPatch
 		patch.LocalConnectionsAllowed, patch.MotionDetectionAllowed = nil, nil
 	}
 
+	oldEmail := u.Email
 	var mutation userPatchMutation
 	setUserPatchField(&mutation, "name", &u.Name, patch.Name, true)
 	setUserPatchField(&mutation, "surname", &u.Surname, patch.Surname, true)
@@ -195,6 +196,14 @@ func patchUserInTx(ctx context.Context, tx *sql.Tx, p Principal, patch UserPatch
 			return result, nil
 		}
 		return result, fmt.Errorf("update user profile: %w", err)
+	}
+	if oldEmail != u.Email {
+		if err := guardDirectGrantEmail(ctx, tx, &oldEmail, u.Email); err != nil {
+			if errors.Is(err, ErrEmailTaken) {
+				return UserPatchResult{Err: ErrEmailTaken}, nil
+			}
+			return result, err
+		}
 	}
 	return result, nil
 }
