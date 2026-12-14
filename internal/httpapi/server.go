@@ -115,6 +115,7 @@ type server struct {
 	clusterReadLimit           pointLimiter
 	assignmentReadLimit        pointLimiter
 	statsLimit                 pointLimiter
+	motionDeleteLimit          pointLimiter
 	motionReadLimit            pointLimiter
 	motionPhotoStore           MotionPhotoReader
 	motionPhotoLegacyStore     *motionstore.Local
@@ -127,7 +128,8 @@ type server struct {
 	authConfig                 AuthConfig
 	authRoutes                 map[string]struct{}
 
-	allowQuiescentConnectionDelete bool
+	allowQuiescentConnectionDelete  bool
+	allowQuiescentMotionEventDelete bool
 }
 
 // New constructs the Go service for the currently supported routes.
@@ -151,7 +153,8 @@ func NewWithAccountsAndMedia(version string, repo SessionRepository, config Auth
 	if err != nil {
 		return nil, err
 	}
-	// Staging constructors share the base server, not the normal photo stores.
+	// Staging constructors share the base server, not ordinary motion storage or deletion.
+	s.allowQuiescentMotionEventDelete = media.AllowQuiescentMotionEventDelete
 	s.motionPhotoStore = media.MotionPhotoStore
 	s.motionPhotoLegacyStore = media.MotionPhotoLegacyStore
 	return s, nil
@@ -324,6 +327,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.serveClientConfig(w, r) || s.serveAuth(w, r) ||
 			s.serveSessionItems(w, r) || s.serveSessions(w, r) ||
 			s.serveRuntimePatch(w, r) || s.serveRuntimeRead(w, r) || s.serveNodePatch(w, r) || s.serveNodeRead(w, r) ||
+			s.allowQuiescentMotionEventDelete && s.serveMotionEventDelete(w, r) ||
 			s.serveMotionPhoto(w, r) || s.serveMotionRead(w, r) || s.serveRecordingSnapshot(w, r) || s.serveRecordingFile(w, r) || s.serveRecordingRead(w, r) || s.serveCameraSnapshot(w, r) || s.serveCameraStream(w, r) || s.serveUfanetHLSFixture(w, r, s.fixtureUfanetHLS) || s.serveLocalHLS(w, r) || s.serveWebRTCWS(w, r, s.webRTCSource) ||
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
 			s.allowQuiescentCameraDelete && s.serveCameraDelete(w, r) || s.serveCameraRead(w, r) ||

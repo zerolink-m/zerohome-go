@@ -71,6 +71,10 @@ func (s *server) authenticateSession(ctx context.Context, r *http.Request, now t
 	if err != nil {
 		return store.Principal{}, err
 	}
+	return s.authenticateBearer(ctx, r, token, now)
+}
+
+func (s *server) authenticateBearer(ctx context.Context, r *http.Request, token string, now time.Time) (store.Principal, error) {
 	p, err := s.sessions.AuthenticateRequest(ctx, token, r.UserAgent(), now)
 	switch {
 	case err == nil:

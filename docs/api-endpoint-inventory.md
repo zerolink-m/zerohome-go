@@ -2,7 +2,7 @@
 
 Static source comparison: Python `2d9667fa5862e34a8cf7240a017bc40a61cc5a61` (ZeroHome 5.5.2) vs. Go `59648c7a0441cd9b29d19dacabc796ab0c6c35d7`. This is a routing inventory, **not a live parity result**. A mounted route can still differ in authorization, envelopes, validation, side effects, resource lifecycle, or wire behavior. No service, database, Docker container, or provider was contacted for this inventory. [Service parity](parity.md) and [session parity](session-parity.md) describe separate, narrower checks.
 
-## Integration changes through `f5448e6`
+## Integration changes since the baseline
 
 The counts and classifications **below this section are historical**, frozen at `59648c7`. Use this delta when planning work; do not infer client compatibility from route registration.
 
@@ -13,7 +13,7 @@ The counts and classifications **below this section are historical**, frozen at 
 | Connections | Single/bulk POST, bulk name PATCH and gated single/bulk DELETE | Creation requires an explicit disabled state and a credential key. Manual sync requires an injected provider; the default CLI does not supply one. See [credential rollback](connection-credential-rollback.md). |
 | Configuration and stats | Selected node settings PATCH, auth/config discovery and aggregate statistics | No complete OpenAPI surface. Unmeasured counters can be null; recording totals require a trusted root. |
 | Camera media | Ordinary Linux CLI can receive one isolated worker's fMP4 and HLS; `supported_streams` advertises fMP4 when ready | No automatic camera capture. Snapshot extraction and WebRTC still need explicitly supplied sources. PTZ and Ufanet archive fixtures are not ordinary CLI integrations. |
-| Motion | Photo GET with a configured local or S3 source | Event deletion and per-camera motion status/start/stop still lack ordinary dispatch. |
+| Motion | Photo GET with a configured local or S3 source; ordinary `DELETE /v1/motion_events/{event_id}` with `ZEROHOME_ALLOW_QUIESCENT_MOTION_EVENT_DELETE=1` | Isolated MySQL only: metadata without photos, recipients or pending work; requires an empty notification queue including history. No storage cleanup or Python parity claim. Per-camera motion status/start/stop still lack ordinary dispatch. |
 
 See the [CLI configuration](../README.md), [HTTP dispatcher](../internal/httpapi/server.go) and [startup code](../cmd/zerohome/main.go) for the distinction between an injected adapter and an enabled endpoint.
 

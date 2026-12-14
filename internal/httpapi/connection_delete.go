@@ -27,7 +27,7 @@ func (s *server) serveConnectionDelete(w http.ResponseWriter, r *http.Request) b
 	if !ok || rawID == "" || !bulk && rawID == "bulk" || strings.ContainsRune(rawID, '/') {
 		return false
 	}
-	return s.serveConnectionWrite(w, r, &s.connectionWriteLimit, path, trailingSlash, func(now time.Time) (cursedapi.Result, error) {
+	return s.serveLimitedWrite(w, r, &s.connectionWriteLimit, path, trailingSlash, func(now time.Time) (cursedapi.Result, error) {
 		return s.deleteConnection(r, repo, rawID, bulk, now)
 	})
 }

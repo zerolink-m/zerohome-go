@@ -34,7 +34,7 @@ func validateStagingCLIConfig(host, port, dsn, cameraID, scratch string) (*stagi
 		return nil, errors.New("CLI media staging requires a clean absolute scratch path")
 	}
 	for _, key := range []string{
-		"ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", switchDeleteEnv, connectionDeleteEnv,
+		"ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv,
 		"ZEROHOME_TRUST_PROXY_REAL_IP", "ZEROHOME_ENABLE_ICE_CONFIG",
 	} {
 		if value := os.Getenv(key); value != "" && value != "0" {

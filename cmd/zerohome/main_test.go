@@ -22,18 +22,23 @@ func TestConfigureWithoutDatabase(t *testing.T) {
 	}
 }
 
+func TestConfigureMotionEventDeleteRequiresDatabase(t *testing.T) {
+	checkDeleteRequiresDatabase(t, motionEventDeleteEnv)
+}
+
 func TestConfigureSwitchDeleteRequiresDatabase(t *testing.T) {
-	t.Setenv(connectionDeleteEnv, "")
 	checkDeleteRequiresDatabase(t, switchDeleteEnv)
 }
 
 func TestConfigureConnectionDeleteRequiresDatabase(t *testing.T) {
-	t.Setenv(switchDeleteEnv, "")
 	checkDeleteRequiresDatabase(t, connectionDeleteEnv)
 }
 
 func checkDeleteRequiresDatabase(t *testing.T, key string) {
 	t.Helper()
+	for _, k := range []string{switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv} {
+		t.Setenv(k, "")
+	}
 	t.Setenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "")
 	t.Setenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE", "")
 	t.Setenv(recordingRootEnv, "")
