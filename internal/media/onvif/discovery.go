@@ -12,6 +12,7 @@ const (
 	device                = "http://www.onvif.org/ver10/device/wsdl"
 	GetCapabilitiesAction = device + "/GetCapabilities"
 	GetStreamURIAction    = media + "/GetStreamUri"
+	GetSnapshotURIAction  = media + "/GetSnapshotUri"
 	defaultStreamPort     = 554
 )
 
@@ -61,7 +62,31 @@ func (c *Client) GetStreamURI(ctx context.Context, profileToken string) (string,
 	return raw, nil
 }
 
-// Both operations return a service-specific wrapper with schema-typed fields.
+// GetSnapshotURI requests a snapshot address for the selected profile without
+// fetching it. Only query-free HTTP paths on the pinned media origin are allowed.
+func (c *Client) GetSnapshotURI(ctx context.Context, profileToken string) (string, error) {
+	token, err := tokenXML("media", profileToken)
+	if err != nil {
+		return "", err
+	}
+	request := envelopeStart + `<media:GetSnapshotUri>` + token + `</media:GetSnapshotUri>` + envelopeEnd
+	status, body, err := c.call(ctx, c.mediaEndpoint, GetSnapshotURIAction, []byte(request))
+	if err != nil {
+		return "", err
+	}
+	raw, err := responseAddress(status, body, media, "GetSnapshotUriResponse", "MediaUri", "Uri")
+	if err != nil {
+		return "", err
+	}
+	u, ok := fixtureEndpoint(raw)
+	if !ok || u == nil || u.Host != c.mediaEndpoint.Host || strings.HasPrefix(u.Path, "//") ||
+		strings.Contains(u.Path, `\`) || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+		return "", ErrUnavailable
+	}
+	return raw, nil
+}
+
+// Discovery operations return a service-specific wrapper with schema-typed fields.
 func responseAddress(status int, body []byte, service, operation, wrapper string, fields ...string) (string, error) {
 	payload, err := response(status, body, service, operation)
 	if err != nil {
