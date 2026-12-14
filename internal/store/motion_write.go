@@ -55,7 +55,7 @@ WHERE p.device_type = 'cams' AND p.device_id = ? AND u.id > 0 AND p.motion_detec
   AND p.motion_min_object_size BETWEEN 0 AND CAST(? AS FLOAT)
   AND (u.id = ? OR u.role = 'admin' OR EXISTS (
     SELECT 1 FROM invitations AS i WHERE i.device_type = 'cams' AND i.device_id = p.device_id
-      AND i.status = 'accepted' AND CAST(LOWER(i.email) AS BINARY) = CAST(LOWER(u.email) AS BINARY)
+      AND i.status = 'accepted' AND ` + directRecipientMatch + `
     FOR SHARE
   )) AND p.motion_detect_`
 

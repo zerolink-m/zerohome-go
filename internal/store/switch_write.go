@@ -18,7 +18,7 @@ const (
 // The pinned switch mutations recognize direct invitations for visibility,
 // but not connection invitations. Visibility does not authorize mutations.
 const switchWriteGrant = ` AND (sw.owner = ? OR (sw.enabled = 1 AND EXISTS (
-			SELECT 1 FROM invitations AS i JOIN users AS u ON CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)
+			SELECT 1 FROM invitations AS i JOIN users AS u ON ` + directRecipientMatch + `
 			WHERE i.device_type = 'switches' AND i.device_id = sw.id AND i.status = 'accepted' AND u.id = ?
 		)))`
 

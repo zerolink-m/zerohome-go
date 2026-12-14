@@ -76,7 +76,7 @@ func TestCameraReadMySQL(t *testing.T) {
 		`UPDATE cams SET address = 'own.example.test' WHERE id = 10`,
 		`INSERT INTO invitations VALUES ('cams',1,'accepted','guest@example.test',NULL),
 			('cams',2,'pending','guest@example.test',2),('cams',3,'accepted','guest@example.test',2),
-			('cams',12,'accepted','other@example.test',2),('switches',13,'accepted','guest@example.test',2),
+			('cams',16,'accepted','guest@example.test',3),('cams',12,'accepted','other@example.test',2),('switches',13,'accepted','guest@example.test',2),
 			('cams',14,'accepted','guest@example.test',2),('connections',1,'accepted','other@example.test',2),
 			('connections',1,'accepted','stranger@example.test',NULL),('connections',2,'accepted','guest@example.test',2),
 			('connections',3,'accepted','guest@example.test',2)`,
@@ -142,7 +142,7 @@ func TestCameraReadMySQL(t *testing.T) {
 	if err != nil || len(batch) != 3 || batch[0].ID != 10 || batch[1].ID != 4 || batch[2].ID != 1 || batch[1].Address != nil || batch[1].Path != "" {
 		t.Fatalf("bulk visibility, order or redaction incorrect: len=%d, err=%v", len(batch), err)
 	}
-	for _, id := range []int64{3, 17} {
+	for _, id := range []int64{3, 16, 17} {
 		batch, err := s.ReadCameraMetadataBulk(ctx, guest, []int64{1, id})
 		if !errors.Is(err, ErrCameraNotFound) || batch != nil {
 			t.Fatalf("partial batch disclosed: len=%d, err=%v", len(batch), err)
@@ -173,5 +173,33 @@ func TestCameraReadMySQL(t *testing.T) {
 	rows, _, err = s.ListCameraMetadata(ctx, guest, q)
 	if err != nil || len(rows) != 4 || rows[0].ID != 10 {
 		t.Fatalf("address sort did not mask shared rows: len = %d, err = %v", len(rows), err)
+	}
+
+	// Exercise actual media SQL on otherwise eligible local cameras.
+	guest.SessionID = 1
+	mysqlExec(t, db, "CREATE TEMPORARY TABLE global_settings (`key` VARCHAR(64), value JSON)")
+	mysqlExec(t, db, `INSERT INTO invitations VALUES ('cams',13,'accepted','guest@example.test',2)`)
+	mysqlExec(t, db, `UPDATE cams SET protocol='rtsp', address='fixture', record=1, record_type='local',
+		record_metadata='{"local":{"path":"/fixture"}}' WHERE id IN (1,13,16)`)
+	for _, tc := range []struct {
+		id   int64
+		want error
+	}{
+		{1, nil},                // legacy NULL recipient
+		{13, nil},               // matching recipient
+		{16, ErrCameraNotFound}, // same email, different recipient
+	} {
+		if _, err := s.ReadCameraStreamSource(ctx, guest, tc.id); err != tc.want {
+			t.Errorf("stream %d: %v, want %v", tc.id, err, tc.want)
+		}
+		if err := s.CheckCameraSnapshot(ctx, guest, 0, tc.id); err != tc.want {
+			t.Errorf("snapshot %d: %v, want %v", tc.id, err, tc.want)
+		}
+		if _, err := s.ReadCameraRecordingDirectory(ctx, guest, tc.id); err != tc.want {
+			t.Errorf("recordings %d: %v, want %v", tc.id, err, tc.want)
+		}
+	}
+	if _, err := s.ReadCameraRecordingDirectory(ctx, guest, 15); err != ErrCameraNotFound {
+		t.Fatalf("recordings with connection grant: %v", err)
 	}
 }

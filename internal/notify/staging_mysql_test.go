@@ -221,7 +221,7 @@ func stagingMotionJob(t *testing.T, ctx context.Context, db *sql.DB, s store.Sto
 	for _, id := range ids {
 		stagingExec(t, ctx, db, `INSERT INTO push_settings VALUES (?, 'cams', ?, 1, 1, 0, 0.5, 0.125, 1)`, id, stagingCameraID)
 		if id != stagingOwner {
-			stagingExec(t, ctx, db, `INSERT INTO invitations SELECT 'cams', ?, 'accepted', email FROM users WHERE id = ?`, stagingCameraID, id)
+			stagingExec(t, ctx, db, `INSERT INTO invitations SELECT 'cams', ?, 'accepted', email, id FROM users WHERE id = ?`, stagingCameraID, id)
 		}
 	}
 	// Age the detection past the photo grace period to exercise text-only
@@ -373,7 +373,7 @@ func stagingMySQL(t *testing.T) *sql.DB {
 		`CREATE TABLE cams (id BIGINT PRIMARY KEY, owner BIGINT NOT NULL, name VARCHAR(64), enabled BOOLEAN NOT NULL,
 			connection_resource_id BIGINT, motion_paused BOOLEAN NOT NULL) ENGINE=InnoDB`,
 		`CREATE TABLE invitations (device_type VARCHAR(16) NOT NULL, device_id BIGINT NOT NULL, status VARCHAR(16) NOT NULL,
-			email VARCHAR(255) NOT NULL, PRIMARY KEY (device_type, device_id, email)) ENGINE=InnoDB`,
+			email VARCHAR(255) NOT NULL, recipient_id BIGINT, PRIMARY KEY (device_type, device_id, email)) ENGINE=InnoDB`,
 		`CREATE TABLE push_settings (user_id BIGINT NOT NULL, device_type VARCHAR(16) NOT NULL, device_id BIGINT NOT NULL,
 			enabled BOOLEAN NOT NULL, motion_detection_enabled BOOLEAN NOT NULL, motion_license_plate_ocr BOOLEAN NOT NULL,
 			motion_min_confidence FLOAT NOT NULL, motion_min_object_size FLOAT NOT NULL, motion_detect_person BOOLEAN NOT NULL,

@@ -50,7 +50,7 @@ type CameraOwnerMetadata struct {
 
 // Availability is mandatory even for owners and admins. The ordinary grant
 // allows owners to see disabled cameras but requires enabled = 1 for invitees.
-// Direct invitations are tied to the current account email; connection grants
+// Direct invitations require directRecipientMatch; connection grants
 // are tied to the recipient ID and to a camera resource of the camera's owner.
 const cameraAvailable = ` FROM cams AS cam
  LEFT JOIN connection_resources AS resource ON resource.id = cam.connection_resource_id
@@ -58,10 +58,10 @@ const cameraAvailable = ` FROM cams AS cam
  WHERE (cam.connection_resource_id IS NULL OR (resource.available = 1 AND conn.enabled = 1))`
 
 const cameraGrant = ` AND (cam.owner = ? OR (cam.enabled = 1 AND EXISTS (
- SELECT 1 FROM invitations AS inv LEFT JOIN users AS recipient ON recipient.id = ?
- WHERE inv.status = 'accepted' AND (
-  (inv.device_type = 'cams' AND inv.device_id = cam.id AND CAST(LOWER(recipient.email) AS BINARY) = CAST(LOWER(inv.email) AS BINARY))
-  OR (inv.device_type = 'connections' AND inv.device_id = conn.id AND inv.recipient_id = ?
+ SELECT 1 FROM invitations AS i LEFT JOIN users AS u ON u.id = ?
+ WHERE i.status = 'accepted' AND (
+  (i.device_type = 'cams' AND i.device_id = cam.id AND ` + directRecipientMatch + `)
+  OR (i.device_type = 'connections' AND i.device_id = conn.id AND i.recipient_id = ?
       AND resource.resource_type = 'camera' AND conn.uid = cam.owner)
  )
 )))`

@@ -139,7 +139,7 @@ func TestPushSettingsMySQL(t *testing.T) {
 		`INSERT INTO users VALUES (1,'owner@example.test'),(2,'guest@example.test'),(3,'güest@example.test'),(4,'admin@example.test')`,
 		`INSERT INTO cams VALUES (10,1,0,'not-a-real-credential'),(11,1,1,'not-a-real-credential')`,
 		`INSERT INTO switches VALUES (10,1,0),(11,1,1)`,
-		`INSERT INTO invitations VALUES ('cams',10,'accepted','GUEST@example.test',3),
+		`INSERT INTO invitations VALUES ('cams',10,'accepted','GUEST@example.test',2),('cams',11,'accepted','guest@example.test',3),
 			('switches',10,'accepted','GUEST@example.test',NULL),('switches',11,'pending','guest@example.test',2),
 			('connections',11,'accepted','guest@example.test',2)`,
 	} {
@@ -152,8 +152,7 @@ func TestPushSettingsMySQL(t *testing.T) {
 		return s.GetOrPatchPushSettings(ctx, Principal{UserID: uid, Role: role}, device, id, patch, time.Unix(ts, 0))
 	}
 	for _, device := range []string{"cams", "switches"} {
-		// The invite is accepted for the current email (case-insensitive), not
-		// for recipient_id and regardless of the device's enabled bit.
+		// Matching bound and legacy grants both apply to disabled devices.
 		guest, changed, err := get(2, "user", device, 10, nil, 100)
 		if err != nil || changed || guest.UserID != 2 || guest.CreatedAt != 100 || guest.UpdatedAt != 100 ||
 			guest.NotifyOnline != 1 || guest.MotionDetectionEnabled != 0 || math.Abs(guest.MotionMinConfidence-0.6) > 1e-6 {
@@ -179,7 +178,7 @@ func TestPushSettingsMySQL(t *testing.T) {
 			t.Fatalf("accent/recipient mismatch yielded %v for %s", err, device)
 		}
 		if _, _, err := get(2, "user", device, 11, patch, 400); err != ErrForbidden {
-			t.Fatalf("connection/pending invitation yielded %v for %s", err, device)
+			t.Fatalf("mismatched, connection or pending invitation yielded %v for %s", err, device)
 		}
 		if _, _, err := get(4, "admin", device, 99, nil, 400); err != ErrPushDeviceNotFound {
 			t.Fatalf("missing %s yielded %v", device, err)

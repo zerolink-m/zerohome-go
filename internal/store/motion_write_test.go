@@ -180,7 +180,7 @@ func TestPersistMotionDetectionMySQL(t *testing.T) {
 	}
 	exec(`CREATE TEMPORARY TABLE users (id INT PRIMARY KEY, role VARCHAR(16), email VARCHAR(255), motion_detection_allowed SMALLINT) COLLATE utf8mb4_0900_ai_ci`)
 	exec(`CREATE TEMPORARY TABLE cams (id INT PRIMARY KEY, owner INT, name VARCHAR(255), enabled SMALLINT, connection_resource_id INT, motion_paused BOOLEAN DEFAULT FALSE)`)
-	exec(`CREATE TEMPORARY TABLE invitations (device_type VARCHAR(16), device_id INT, status VARCHAR(16), email VARCHAR(255), INDEX (device_type, device_id)) COLLATE utf8mb4_0900_ai_ci`)
+	exec(`CREATE TEMPORARY TABLE invitations (device_type VARCHAR(16), device_id INT, status VARCHAR(16), email VARCHAR(255), recipient_id INT, INDEX (device_type, device_id)) COLLATE utf8mb4_0900_ai_ci`)
 	exec(`CREATE TEMPORARY TABLE push_settings (
 		user_id INT, device_type ENUM('cams','switches'), device_id INT, enabled SMALLINT DEFAULT 1,
 		motion_detection_enabled SMALLINT DEFAULT 1, motion_min_confidence FLOAT DEFAULT 0.6, motion_min_object_size FLOAT DEFAULT 0.02,
@@ -199,7 +199,8 @@ func TestPersistMotionDetectionMySQL(t *testing.T) {
 		(9,'user','disabled@example.test',0),(10,'user','muted@example.test',0),(11,'user','accenté@example.test',0)`)
 	exec(`INSERT INTO cams VALUES (21,1,'',1,NULL,FALSE),(22,1,'other',1,NULL,FALSE),(23,1,'disabled',0,NULL,FALSE),
 		(24,1,'connected',1,5,FALSE),(25,1,'paused',1,NULL,TRUE),(26,4,'no permission',1,NULL,FALSE),(27,99,'no owner',1,NULL,FALSE)`)
-	exec(`INSERT INTO invitations VALUES ('cams',21,'accepted','guest@example.test'), ('cams',21,'accepted','guest@example.test'),
+	exec(`INSERT INTO invitations VALUES ('cams',21,'accepted','guest@example.test',3), ('cams',21,'accepted','othercam@example.test',4)`)
+	exec(`INSERT INTO invitations (device_type,device_id,status,email) VALUES
 		('cams',21,'pending','pending@example.test'), ('cams',22,'accepted','othercam@example.test'),
 		('cams',21,'accepted','size@example.test'), ('cams',21,'accepted','confidence@example.test'),
 		('cams',21,'accepted','type@example.test'), ('cams',21,'accepted','disabled@example.test'),

@@ -80,7 +80,9 @@ func checkMotionCameraAccess(ctx context.Context, tx *sql.Tx, p Principal, camer
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT email FROM invitations WHERE device_type = 'cams' AND device_id = ? AND status = 'accepted'`, cameraID)
+	rows, err := tx.QueryContext(ctx, `SELECT email FROM invitations
+ WHERE device_type = 'cams' AND device_id = ? AND status = 'accepted'
+ AND (recipient_id IS NULL OR recipient_id = ?)`, cameraID, p.UserID)
 	if err != nil {
 		return err
 	}

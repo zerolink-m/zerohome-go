@@ -47,15 +47,14 @@ const switchAvailability = `(sw.control_protocol IS NULL OR sw.control_protocol 
 	AND JSON_UNQUOTE(JSON_EXTRACT(cr.capabilities, '$.open')) = 'true'
 ))`
 
-// Direct switch invitations follow the caller's current email, whereas a
-// connection invitation is bound to the accepting user's ID. A connection
+// Unlike direct invitations, connection invitations use ID alone. A connection
 // grant applies only to its owner's automatically materialized switches.
 func switchVisibility(p Principal) (string, []any) {
 	if p.Role == "admin" {
 		return switchAvailability, nil
 	}
 	return switchAvailability + ` AND (sw.owner = ? OR (sw.enabled = 1 AND (
-		EXISTS (SELECT 1 FROM invitations AS i JOIN users AS u ON CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)
+		EXISTS (SELECT 1 FROM invitations AS i JOIN users AS u ON ` + directRecipientMatch + `
 			WHERE i.device_type = 'switches' AND i.device_id = sw.id AND i.status = 'accepted' AND u.id = ?)
 		OR (sw.added_by = 'auto' AND EXISTS (SELECT 1 FROM connections AS c
 			JOIN invitations AS i ON i.device_type = 'connections' AND i.device_id = c.id

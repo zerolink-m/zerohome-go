@@ -102,7 +102,7 @@ func switchWriteLockFixture(p Principal, id int64, row []driver.Value) step {
 	args := []any{id}
 	if p.Role != "admin" {
 		query += ` AND (sw.owner = ? OR (sw.enabled = 1 AND EXISTS (
-			SELECT 1 FROM invitations AS i JOIN users AS u ON CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)
+			SELECT 1 FROM invitations AS i JOIN users AS u ON (i.recipient_id IS NULL OR i.recipient_id = u.id) AND CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)
 			WHERE i.device_type = 'switches' AND i.device_id = sw.id AND i.status = 'accepted' AND u.id = ?
 		)))`
 		args = append(args, p.UserID, p.UserID)

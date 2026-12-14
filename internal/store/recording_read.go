@@ -28,9 +28,9 @@ func (s Store) ReadCameraRecordingDirectory(ctx context.Context, p Principal, id
 	args := []any{id}
 	if p.Role != "admin" {
 		query += ` AND (cam.owner = ? OR (cam.enabled = 1 AND EXISTS (
- SELECT 1 FROM invitations AS inv JOIN users AS recipient ON recipient.id = ?
- WHERE inv.status = 'accepted' AND inv.device_type = 'cams' AND inv.device_id = cam.id
- AND CAST(LOWER(recipient.email) AS BINARY) = CAST(LOWER(inv.email) AS BINARY)
+ SELECT 1 FROM invitations AS i JOIN users AS u ON u.id = ?
+ WHERE i.status = 'accepted' AND i.device_type = 'cams' AND i.device_id = cam.id
+ AND ` + directRecipientMatch + `
 )))`
 		args = append(args, p.UserID, p.UserID)
 	}

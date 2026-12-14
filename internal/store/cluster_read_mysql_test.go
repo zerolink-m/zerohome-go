@@ -42,15 +42,16 @@ func TestClusterReadMySQL(t *testing.T) {
 		`CREATE TEMPORARY TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT)`,
 		`CREATE TEMPORARY TABLE cams (id INT PRIMARY KEY, owner INT, address VARCHAR(255), enabled INT, connection_resource_id INT, motion_paused BOOLEAN)`,
 		`CREATE TEMPORARY TABLE push_settings (device_id INT, device_type VARCHAR(16), user_id INT, motion_detection_enabled INT)`,
-		`CREATE TEMPORARY TABLE invitations (device_id INT, device_type VARCHAR(16), email VARCHAR(255), status VARCHAR(16))`,
+		`CREATE TEMPORARY TABLE invitations (device_id INT, device_type VARCHAR(16), email VARCHAR(255), status VARCHAR(16), recipient_id INT)`,
 		`INSERT INTO global_settings VALUES ('CLUSTER_ENABLED','true')`,
 		`INSERT INTO nodes VALUES ('a_b', '10.0.0.1:8000', 98, '{"ingest":true,"motion":true}', '1')`,
 		`INSERT INTO assignments VALUES (1,'ingest',1,'a_b',1,110,90,'PRIVATE'), (2,'ingest',2,'aXb',1,99,90,'PRIVATE')`,
 		`INSERT INTO node_capabilities VALUES ('a_b','ingest',1), ('a_b','motion',NULL)`,
 		`INSERT INTO users VALUES (1,'user','owner@example.test',1),(2,'user','viewer@example.test',0),(3,'user','blocked@example.test',0),(4,'admin','admin@example.test',0)`,
 		`INSERT INTO cams VALUES (1,1,'camera',1,NULL,FALSE),(2,1,'camera',1,NULL,TRUE),(3,1,NULL,1,NULL,FALSE), (4,1,'camera',1,9,FALSE), (5,1,'camera',0,NULL,FALSE), (6,3,'camera',1,NULL,FALSE), (7,1,NULL,1,NULL,FALSE), (8,1,NULL,1,NULL,FALSE), (9,1,NULL,1,NULL,FALSE)`,
-		`INSERT INTO push_settings VALUES (1,'cams',1,1),(2,'cams',1,1),(3,'cams',2,1),(4,'cams',1,1),(5,'cams',1,1),(6,'cams',3,1),(7,'cams',2,1),(8,'switches',1,1),(9,'cams',4,1)`,
-		`INSERT INTO invitations VALUES (3,'cams','VIEWER@example.test','accepted'),(7,'cams','viewer@example.test','pending')`,
+		`INSERT INTO push_settings VALUES (1,'cams',1,1),(2,'cams',1,1),(3,'cams',2,1),(4,'cams',1,1),(5,'cams',1,1),(6,'cams',3,1),(7,'cams',2,1),(8,'switches',1,1),(8,'cams',2,1),(9,'cams',4,1)`,
+		`INSERT INTO invitations VALUES (3,'cams','VIEWER@example.test','accepted',NULL),(7,'cams','viewer@example.test','pending',2),
+			(8,'cams','viewer@example.test','accepted',3)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("fixture statement failed: %v", err)
