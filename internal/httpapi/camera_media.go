@@ -97,6 +97,25 @@ func (m *CameraMedia) WaitReady(ctx context.Context) error { return m.process.Wa
 func (m *CameraMedia) Done() <-chan struct{} { return m.done }
 func (m *CameraMedia) Close()                { m.cancel(); <-m.done }
 
+// NewWithCameraCapabilities adds optional snapshots and live WebRTC to an
+// already owned fMP4/HLS runtime. Nil adapters leave their routes disabled.
+// Bind live to the hub and generation supplied to CameraRunner. The caller
+// owns runtime, must fence it on lease loss, and must rebuild the WebRTC
+// binding after a generation change. No encoder is started here.
+func NewWithCameraCapabilities(version string, repo SessionRepository, auth AuthConfig, media MediaConfig, runtime *CameraMedia, extract CameraSnapshotExtractor, live *LiveWebRTC) (http.Handler, *WebRTCEncoderInput, error) {
+	var h http.Handler
+	var err error
+	if extract != nil {
+		h, err = NewWithAccountsAndCameraSnapshots(version, repo, auth, media, runtime, extract)
+	} else {
+		h, err = NewWithAccountsAndCameraMedia(version, repo, auth, media, runtime)
+	}
+	if err != nil || live == nil {
+		return h, nil, err
+	}
+	return h.(*server).bindLiveWebRTC(*live)
+}
+
 // NewWithAccountsAndCameraMedia only exposes reads of an already owned camera.
 // The caller retains responsibility for closing runtime.
 func NewWithAccountsAndCameraMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig, runtime *CameraMedia) (http.Handler, error) {
