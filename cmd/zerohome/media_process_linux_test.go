@@ -196,7 +196,8 @@ func checkMediaAuth(t *testing.T, ctx context.Context, base, segment string) {
 }
 
 // TestMediaLaunch is the socket-smoke.sh --media driver, not a server.
-// Only the separately built ordinary binary receives the socket DSN and fd 3.
+// Only the ordinary server receives the socket DSN. The separately built
+// worker writes directly to the server's inherited fd 3.
 func TestMediaLaunch(t *testing.T) {
 	if os.Getenv("ZH_TEST_MEDIA_LAUNCH") != "1" {
 		t.Skip("requires socket-smoke.sh --media and a reviewed migration export")
@@ -232,8 +233,7 @@ func TestMediaLaunch(t *testing.T) {
 		}
 	}()
 	r.Close()
-	hub := produceMedia(t, ctx, w, mediaFixtureSource())
-	defer hub.Reset(nil)
+	stopWorker := startFixtureWorker(t, ctx, filepath.Join(dir, "zerohome-media-worker"), w, mediaFixtureSource())
 	scan := bufio.NewScanner(logs)
 	var base string
 	for scan.Scan() {
@@ -264,6 +264,7 @@ func TestMediaLaunch(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
+	stopWorker()
 }
 
 func generateMedia(t *testing.T, ctx context.Context) []byte {
