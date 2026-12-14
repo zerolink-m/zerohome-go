@@ -1,0 +1,105 @@
+package httpapi
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/zerolink-m/zerohome-go/internal/store"
+	"github.com/zerolink-m/zerohome-go/internal/testmysql"
+)
+
+func TestCameraMotionControlMySQL(t *testing.T) {
+	mysql := testmysql.Start(t)
+	if _, err := mysql.Admin.ExecContext(t.Context(), `CREATE DATABASE camera_motion_http`); err != nil {
+		t.Fatal(err)
+	}
+	db := mysql.Open(t, "camera_motion_http")
+	exec := func(stmt string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), stmt, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ddl, err := os.ReadFile("../store/testdata/private_mutations.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stmt := range strings.SplitSeq(string(ddl), ";") {
+		if strings.TrimSpace(stmt) != "" {
+			exec(stmt)
+		}
+	}
+	owner, guest := strings.Repeat("a", 43), strings.Repeat("b", 43)
+	exec(`INSERT INTO users (id,name,surname,email,password,role,updated_at,added_at,motion_detection_allowed) VALUES
+	 (7,'A','B','owner@example.test','','user',1,1,1),(8,'C','D','guest@example.test','','user',1,1,1)`)
+	exec(`CREATE TABLE sessions (id INT PRIMARY KEY, uid INT NOT NULL, token_hash VARCHAR(64) UNIQUE,
+	 ua VARCHAR(64) NOT NULL, last_seen BIGINT NOT NULL, updated_at BIGINT NOT NULL) ENGINE=InnoDB`)
+	exec(`INSERT INTO sessions VALUES (1,7,SHA2(?,256),'fixture',UNIX_TIMESTAMP(),1),
+	 (2,8,SHA2(?,256),'fixture',UNIX_TIMESTAMP(),1)`, owner, guest)
+	exec(`INSERT INTO cams (id,owner,port,username,password,updated_at,added_at,enabled,motion_paused) VALUES
+	 (10,7,554,'','',1,1,1,0),(11,7,554,'','',1,1,1,1),(12,8,554,'','',1,1,1,0)`)
+	exec(`INSERT INTO invitations (email,invited_by,status,device_type,device_id,invited_at,recipient_id)
+	 VALUES ('guest@example.test',7,'accepted','cams',10,1,8)`)
+	// Count even no-op updates so repeated commands must leave rows untouched.
+	exec(`CREATE TABLE camera_updates (camera_id INT NOT NULL)`)
+	exec(`CREATE TRIGGER count_camera_updates AFTER UPDATE ON cams FOR EACH ROW INSERT INTO camera_updates VALUES (NEW.id)`)
+
+	api := func(media MediaConfig) http.Handler {
+		t.Helper()
+		h, err := NewWithAccountsAndMedia("", store.Store{DB: db}, AuthConfig{}, media)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h := api(MediaConfig{})
+	request := func(action, token string, status int, code string, paused bool, writes int) {
+		t.Helper()
+		method := http.MethodPost
+		if action == "status" {
+			method = http.MethodGet
+		}
+		r := httptest.NewRequest(method, "/v1/cams/10/motion/"+action, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("User-Agent", "fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		env := checkSessionItemEnvelope(t, w, status, code)
+		if status == 200 {
+			assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":10,"motion_paused":%t}}`, paused))
+		} else if strings.Contains(w.Body.String(), "motion_paused") {
+			t.Fatalf("%s disclosed intent on failure", action)
+		}
+		var ok bool
+		err := db.QueryRowContext(t.Context(), `SELECT COUNT(*)=3 AND SUM(id=10 AND owner=7 AND motion_paused=?)=1
+		 AND SUM(id=11 AND owner=7 AND motion_paused=1)=1 AND SUM(id=12 AND owner=8 AND motion_paused=0)=1
+		 AND SUM(enabled=1 AND updated_at=1)=3 AND (SELECT COUNT(*) FROM camera_updates)=?
+		 AND NOT EXISTS (SELECT 1 FROM camera_updates WHERE camera_id<>10) FROM cams`, paused, writes).Scan(&ok)
+		if err != nil || !ok {
+			t.Fatalf("after %s (%d): expected paused=%t and %d target-only writes: %v", action, status, paused, writes, err)
+		}
+	}
+	actions := []string{"status", "stop", "start"}
+	for _, action := range actions {
+		request(action, owner, 404, "217", false, 0)
+	}
+	h = api(MediaConfig{EnableCameraMotionControl: true})
+	request("status", owner, 200, "000", false, 0)
+	request("stop", owner, 200, "000", true, 1)
+	request("stop", owner, 200, "000", true, 1)
+	request("status", owner, 200, "000", true, 1)
+	for _, action := range actions {
+		request(action, guest, 404, "215", true, 1)
+	}
+	request("start", owner, 200, "000", false, 2)
+	request("start", owner, 200, "000", false, 2)
+	request("status", owner, 200, "000", false, 2)
+	exec(`DELETE FROM sessions WHERE id=1`)
+	for _, action := range actions {
+		request(action, owner, 401, "167", false, 2)
+	}
+}
