@@ -55,14 +55,23 @@ class MediaGateTest(unittest.TestCase):
                 self.assertEqual(env['ZEROHOME_NOTIFY_TEST_MYSQLD'], '/bin/true')
                 self.assertEqual(env['ZEROHOME_RUNTIME_TEST_MYSQLD'], '/bin/true')
                 seen.add(package)
-            names = gate['MYSQL_CASES' if private else 'CASES'][package]
+            self.assertNotIn('ZH_NAMESPACE_INIT', env)
+            self.assertNotIn('ZH_PARENT_pid', env)
+            if package == 'internal/media/workersupervisor':
+                self.assertEqual(env.get('ZEROHOME_TEST_WORKER_KILL'), '1')
+                names = ('TestOrdinaryWorker',)
+            else:
+                names = gate['MYSQL_CASES' if private else 'CASES'][package]
+                if package == 'cmd/zerohome' and env.get('ZEROHOME_TEST_WORKER_KILL') == '1':
+                    names += ('TestMediaProcess/worker-kill',)
             path = 'github.com/zerolink-m/zerohome-go/' + package
             events = [dict(Package=path, Action='pass', Test=n) for n in names if n != missing]
             events.append(dict(Package=path, Action='pass'))
             return subprocess.CompletedProcess(args, 0, stdout=b'\n'.join(json.dumps(e).encode() for e in events))
 
         inherited = {'ZEROHOME_MYSQL_DSN': 'must-not-inherit', 'WORKER_TEST_BIN': 'fixture',
-                     'WORKER_TEST_CHILD': '1', 'ZH_TEST_MEDIA_CHILD': 'worker'}
+                     'WORKER_TEST_CHILD': '1', 'ZH_TEST_MEDIA_CHILD': 'worker',
+                     'ZH_NAMESPACE_INIT': '1', 'ZH_PARENT_pid': 'fixture'}
         with patch.dict('os.environ', inherited), \
                 patch.object(subprocess, 'run', side_effect=simulate), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -70,8 +79,10 @@ class MediaGateTest(unittest.TestCase):
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             self.assertEqual(seen, {'cmd/zerohome', 'internal/httpapi', 'internal/cluster/motion',
                                     'internal/cluster/runtime', 'internal/notify'})
-            # The simulated results omit worker-kill even when explicitly requested.
-            self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true', '--worker-kill']), 0)
+            isolated = ['--private-mysqld', '/bin/true', '--worker-kill']
+            self.assertEqual(gate['main'](isolated), 0)
+            for missing in ('TestMediaProcess/worker-kill', 'TestOrdinaryWorker'):
+                self.assertNotEqual(gate['main'](isolated), 0)
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
                             'TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',

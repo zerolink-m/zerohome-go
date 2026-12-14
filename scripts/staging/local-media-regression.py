@@ -64,7 +64,8 @@ def main(argv=()):
         parser.error('expected an executable absolute mysqld path')
     # The test binaries set child-mode selectors themselves. Never inherit them.
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('ZEROHOME_', 'WORKER_TEST_', 'ZH_TEST_MEDIA_'))}
+           if not k.startswith(('ZEROHOME_', 'WORKER_TEST_', 'ZH_TEST_MEDIA_', 'ZH_PARENT_'))
+           and k != 'ZH_NAMESPACE_INIT'}
     env.update(GOWORK='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local',
                ZEROHOME_TEST_FFMPEG='1')
     if run_cases(CASES, env, ['-tags=webrtc_fixture']):
@@ -77,6 +78,7 @@ def main(argv=()):
     if args.worker_kill:
         env['ZEROHOME_TEST_WORKER_KILL'] = '1'
         cases['cmd/zerohome'] += ('TestMediaProcess/worker-kill',)
+        cases['internal/media/workersupervisor'] = ('TestOrdinaryWorker',)
     return run_cases(cases, env, [])
 
 
