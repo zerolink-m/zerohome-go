@@ -86,7 +86,7 @@ cleanup() {
     if [[ -n $mysql_pid ]]; then stop_child "$mysql_pid" || rc=1; fi
     rm -rf -- "$work" || rc=1
     if (( rc == 0 && passed == 1 )) && [[ $mode == media ]]; then
-        printf '%s\n' 'PASS: ordinary Go CLI startup and authenticated synthetic fMP4/HLS playback only. Full staging remains BLOCKED.'
+        printf '%s\n' 'PASS: ordinary Go CLI and media worker startup and authenticated synthetic fMP4/HLS playback only. Full staging remains BLOCKED.'
     elif (( rc == 0 && passed == 1 )) && [[ $mode == startup ]]; then
         printf '%s\n' 'PASS: ordinary Go CLI startup, socket SQL, health and SIGTERM only.'
     elif (( rc == 0 && passed == 1 )); then
@@ -109,7 +109,7 @@ actual=$(sha256sum < "$work/schema.sql")
 
 clean() { env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C "$@"; }
 if [[ $mode == media ]]; then
-    command -v ffmpeg >/dev/null || die 'Missing tool: ffmpeg'
+    [[ -x /usr/bin/ffmpeg ]] || die 'Media worker requires /usr/bin/ffmpeg'
     clean python3 -I -c 'import socket, sys; sys.exit([n for _, n in socket.if_nameindex()] != ["lo"])' || die 'Media requires a private loopback-only network namespace'
 fi
 server_version=$(clean mysqld --no-defaults --version)
@@ -122,11 +122,12 @@ printf '%s\n' 'Building current cmd/zerohome offline.'
     cd -- "$repo"
     go_offline() {
         clean timeout --kill-after=5s 300s env GOMODCACHE="$module_cache" GOCACHE="$work/cache" \
-            GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' CGO_ENABLED=0 go "$@"
+            GOMAXPROCS=2 GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' CGO_ENABLED=0 go "$@"
     }
     [[ $(go_offline env GOVERSION) == go1.26.8 ]] || die 'Go 1.26.8 is required'
     go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome" ./cmd/zerohome || exit 1
     if [[ $mode == media ]]; then
+        go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome-media-worker" ./cmd/zerohome-media-worker || exit 1
         go_offline test -c -mod=readonly -trimpath -buildvcs=false -o "$work/media.test" ./cmd/zerohome
     fi
 ) || die 'Offline Go build failed; check the pinned toolchain and local module cache'
@@ -257,9 +258,9 @@ VALUES (7,'fixture-UA','127.0.0.1',1,UNIX_TIMESTAMP(),1,1,SHA2(REPEAT('c',43),25
 SQL
     (
         cd -- "$work" || exit 1
-        clean timeout --kill-after=5s 45s env ZH_TEST_MEDIA_LAUNCH=1 "$work/media.test" \
+        clean timeout --kill-after=5s 45s env PATH=/usr/bin GOMAXPROCS=2 ZH_TEST_MEDIA_LAUNCH=1 "$work/media.test" \
             -test.run='^TestMediaLaunch$' -test.v -test.timeout=40s
-    ) >"$work/media.log" 2>&1 && grep -q '^--- PASS: TestMediaLaunch ' "$work/media.log" || die 'Ordinary CLI media launch, playback or shutdown failed'
+    ) >"$work/media.log" 2>&1 && grep -q '^--- PASS: TestMediaLaunch ' "$work/media.log" || die 'Ordinary CLI and worker launch, playback or shutdown failed'
     [[ $(cli_connections) == 0 ]] || die 'Media CLI SQL connection remained after shutdown'
 fi
 passed=1
