@@ -101,33 +101,33 @@ func NewClient(cfg ClientConfig, transport http.RoundTripper) (*Client, error) {
 	}, nil
 }
 
+var cloudRegions = [...]struct{ region, host string }{
+	{"cn", "openapi.tuyacn.com"},
+	{"us", "openapi.tuyaus.com"},
+	{"us-e", "openapi-ueaz.tuyaus.com"},
+	{"eu", "openapi.tuyaeu.com"},
+	{"eu-w", "openapi-weaz.tuyaeu.com"},
+	{"in", "openapi.tuyain.com"},
+	{"sg", "openapi-sg.iotbing.com"},
+}
+
+// CloudHosts returns a copy of the exact HTTPS host allowlist for transport wiring.
+func CloudHosts() []string {
+	hosts := make([]string, 0, len(cloudRegions))
+	for _, r := range cloudRegions {
+		hosts = append(hosts, r.host)
+	}
+	return hosts
+}
+
 func cloudOrigin(endpoint string) (string, bool) {
-	var host string
-	switch endpoint {
-	case "cn":
-		host = "openapi.tuyacn.com"
-	case "us":
-		host = "openapi.tuyaus.com"
-	case "us-e":
-		host = "openapi-ueaz.tuyaus.com"
-	case "eu":
-		host = "openapi.tuyaeu.com"
-	case "eu-w":
-		host = "openapi-weaz.tuyaeu.com"
-	case "in":
-		host = "openapi.tuyain.com"
-	case "sg":
-		host = "openapi-sg.iotbing.com"
-	default:
-		host = strings.TrimSuffix(strings.TrimPrefix(endpoint, "https://"), "/")
-		switch host {
-		case "openapi.tuyacn.com", "openapi.tuyaus.com", "openapi-ueaz.tuyaus.com",
-			"openapi.tuyaeu.com", "openapi-weaz.tuyaeu.com", "openapi.tuyain.com", "openapi-sg.iotbing.com":
-		default:
-			return "", false
+	host := strings.TrimSuffix(strings.TrimPrefix(endpoint, "https://"), "/")
+	for _, r := range cloudRegions {
+		if endpoint == r.region || host == r.host {
+			return "https://" + r.host, true
 		}
 	}
-	return "https://" + host, true
+	return "", false
 }
 
 // Do sends a signed, authenticated request and returns the raw JSON result.

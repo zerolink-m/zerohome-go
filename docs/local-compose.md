@@ -35,7 +35,7 @@ local_api up --build --wait --wait-timeout 60
 curl -fsS http://127.0.0.1:18000/v1/health
 ```
 
-Compose rejects missing or empty inputs, preventing public-only startup. The CLI checks MySQL revision and settings before listening. `--wait` then requires a successful HTTP probe (`data.status` should be `ok` in the curl response). **After startup `/v1/health` is liveness only**: a later database outage won't necessarily turn it unhealthy. If startup fails, check `local_api ps -a` and `local_api logs api`, correct the test database or inputs, and rerun `up`. There is no restart loop.
+Compose rejects missing or empty inputs, preventing public-only startup. The CLI checks MySQL revision and settings before listening. `--wait` then requires `GET /readyz` to succeed. This probe pings the configured MySQL pool with a one-second context; repeated failures can mark the container unhealthy. The separate `/v1/health` curl checks HTTP liveness only (`data.status` should be `ok`), even during a database outage. If startup fails, check `local_api ps -a` and `local_api logs api`, correct the test database or inputs, and rerun `up`. There is no restart loop.
 
 Stop in the same shell while the inputs are still set. Init forwards SIGTERM; Compose allows 20 seconds for the CLI's 10-second HTTP drain and cleanup. The external network and database remain intact.
 

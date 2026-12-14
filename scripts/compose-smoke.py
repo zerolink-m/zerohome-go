@@ -90,7 +90,7 @@ def config():
             'unexpected API launch configuration')
     port, = api['ports']
     require((port['host_ip'], str(port['published']), port['target']) == ('127.0.0.1', '18000', 8000), 'wrong port')
-    require(api['healthcheck']['test'][-1] == 'http://127.0.0.1:8000/v1/health', 'wrong probe')
+    require(api['healthcheck']['test'][-1] == 'http://127.0.0.1:8000/readyz', 'wrong probe')
 
 
 def inspect(name):
