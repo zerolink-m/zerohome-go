@@ -16,6 +16,9 @@ type MotionPhotoReader interface {
 // issuance.
 type MediaConfig struct {
 	RecordingRoot string
+	// Resolve initializes RecordingReaders for enabled roots. Retain the
+	// resolved config to compose ActivitySource for retention previews.
+	RecordingReaders *RecordingReaders
 	// EnableCameraMotionControl exposes persisted pause intent in ordinary mode only.
 	EnableCameraMotionControl bool
 	// The caller owns these stores for the handler lifetime. Only events
@@ -42,6 +45,12 @@ func (c MediaConfig) Resolve() (MediaConfig, error) {
 	root, err := store.ResolveRecordingRoot(c.RecordingRoot)
 	if err != nil {
 		return MediaConfig{}, err
+	}
+	if c.RecordingReaders != nil && (root == "" || c.RecordingReaders.root != root) {
+		return MediaConfig{}, store.ErrRecordingNotConfigured
+	}
+	if root != "" && c.RecordingReaders == nil {
+		c.RecordingReaders = &RecordingReaders{root: root, byDir: make(map[string]map[string]int)}
 	}
 	c.RecordingRoot = root
 	return c, nil

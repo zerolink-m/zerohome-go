@@ -95,6 +95,7 @@ type server struct {
 	hlsWatchEpisodes           hlsWatchEpisodes
 	webRTCSource               WebRTCSource
 	recordingRoot              string
+	recordingReaders           *RecordingReaders
 	recordingFileLimit         pointLimiter
 	recordingSnapshotLimit     pointLimiter
 	recordingSnapshotSlots     chan struct{}
@@ -191,6 +192,7 @@ func newAccountServer(version string, repo SessionRepository, config AuthConfig,
 	}
 	s.authConfig = config
 	s.recordingRoot = media.RecordingRoot
+	s.recordingReaders = media.RecordingReaders
 	s.allowQuiescentCameraDelete = media.AllowQuiescentCameraDelete
 	s.allowQuiescentUserDelete = media.AllowQuiescentUserDelete
 	s.allowQuiescentSwitchDelete = media.AllowQuiescentSwitchDelete

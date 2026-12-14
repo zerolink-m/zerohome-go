@@ -91,6 +91,7 @@ func (s *server) writeRecordingSnapshot(w http.ResponseWriter, r *http.Request, 
 	}
 	defer func() { <-s.recordingSnapshotSlots }()
 
+	defer s.recordingReaders.begin(dir, name)()
 	data, err := recordingsnapshot.Extract(r.Context(), dir, name, at)
 	switch {
 	case err == nil:
