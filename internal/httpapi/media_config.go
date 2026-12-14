@@ -31,6 +31,8 @@ type MediaConfig struct {
 	// AllowQuiescentConnectionDelete requires an isolated deployment without
 	// provider, synchronization, or other external workers.
 	AllowQuiescentConnectionDelete bool
+	// AllowQuiescentMotionEventDelete requires isolation from motion, photo and notification workers.
+	AllowQuiescentMotionEventDelete bool
 }
 
 // Resolve validates the configuration without accessing the filesystem.

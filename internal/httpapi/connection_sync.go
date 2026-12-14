@@ -25,7 +25,7 @@ func (s *server) serveConnectionSync(w http.ResponseWriter, r *http.Request) boo
 	if !prefix || !suffix || raw == "" || strings.Contains(raw, "/") {
 		return false
 	}
-	return s.serveConnectionWrite(w, r, &s.connectionWriteLimit, path, slash, func(now time.Time) (cursedapi.Result, error) {
+	return s.serveLimitedWrite(w, r, &s.connectionWriteLimit, path, slash, func(now time.Time) (cursedapi.Result, error) {
 		var zero cursedapi.Result
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()

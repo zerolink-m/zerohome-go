@@ -28,6 +28,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"connection_create", testCreateDisabledConnectionMySQL},
 		{"connection_patch", testConnectionPatchMySQL},
 		{"connection_delete", testConnectionDeleteMySQL},
+		{"motion_event_delete", testMotionEventDeleteMySQL},
 		{"user_delete", testDeleteUserMySQL},
 		{"user_grant_email", testUserGrantEmailMySQL},
 		{"invitation_write", testInvitationWriteMySQL},

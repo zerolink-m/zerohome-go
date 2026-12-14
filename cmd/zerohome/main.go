@@ -20,6 +20,7 @@ import (
 
 const supportedRevision = "49100_device_activity"
 const connectionDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_CONNECTION_DELETE"
+const motionEventDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_MOTION_EVENT_DELETE"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
 func configure(version, dsn string) (http.Handler, func(), error) {
@@ -55,8 +56,12 @@ func configureDatabase(parent context.Context, version, dsn string, staging *sta
 	media.AllowQuiescentUserDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE") == "1"
 	media.AllowQuiescentConnectionDelete = os.Getenv(connectionDeleteEnv) == "1"
 	media.AllowQuiescentSwitchDelete = os.Getenv(switchDeleteEnv) == "1"
+	media.AllowQuiescentMotionEventDelete = os.Getenv(motionEventDeleteEnv) == "1"
+	if media.AllowQuiescentMotionEventDelete && (staging != nil || pipe != nil) {
+		return nil, nil, errors.New("motion event deletion requires ordinary mode")
+	}
 	if dsn == "" {
-		if media.AllowQuiescentCameraDelete || media.AllowQuiescentUserDelete || media.AllowQuiescentSwitchDelete || media.AllowQuiescentConnectionDelete {
+		if media.AllowQuiescentCameraDelete || media.AllowQuiescentUserDelete || media.AllowQuiescentSwitchDelete || media.AllowQuiescentConnectionDelete || media.AllowQuiescentMotionEventDelete {
 			return nil, nil, errors.New("quiescent deletion requires ZEROHOME_MYSQL_DSN")
 		}
 		if media.RecordingRoot != "" {

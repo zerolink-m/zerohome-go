@@ -29,12 +29,12 @@ func (s *server) serveConnectionPatch(w http.ResponseWriter, r *http.Request, li
 	if !ok || rawID == "" || !bulk && rawID == "bulk" || strings.ContainsRune(rawID, '/') {
 		return false
 	}
-	return s.serveConnectionWrite(w, r, limit, path, trailingSlash, func(now time.Time) (cursedapi.Result, error) {
+	return s.serveLimitedWrite(w, r, limit, path, trailingSlash, func(now time.Time) (cursedapi.Result, error) {
 		return s.patchConnection(r, repo, rawID, bulk, now)
 	})
 }
 
-func (s *server) serveConnectionWrite(w http.ResponseWriter, r *http.Request, limit *pointLimiter, path string, trailingSlash bool, write func(time.Time) (cursedapi.Result, error)) bool {
+func (s *server) serveLimitedWrite(w http.ResponseWriter, r *http.Request, limit *pointLimiter, path string, trailingSlash bool, write func(time.Time) (cursedapi.Result, error)) bool {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if trailingSlash {
 		target := *r.URL
