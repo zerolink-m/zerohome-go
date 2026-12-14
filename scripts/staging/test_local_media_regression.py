@@ -1,0 +1,50 @@
+"""Check the media gate's interpretation of go test -json, without launching Go."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import unittest
+from unittest.mock import patch
+
+
+class MediaGateTest(unittest.TestCase):
+    def run_gate(self, change=None, exit_code=0):
+        main = runpy.run_path(str(Path(__file__).with_name('local-media-regression.py')))['main']
+
+        def simulate(args, **kwargs):
+            package = 'github.com/zerolink-m/zerohome-go/' + args[-1].removeprefix('./')
+            names = args[args.index('-run') + 1][2:-2].split('|')
+            events = [dict(Package=package, Action='pass', Test=name) for name in names]
+            events.append(dict(Package=package, Action='pass'))
+            if change:
+                change(events)
+            output = b'\n'.join(json.dumps(event).encode() for event in events)
+            return subprocess.CompletedProcess(args, exit_code, stdout=output)
+
+        with patch.object(subprocess, 'run', side_effect=simulate), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main()
+
+    def test_complete(self):
+        self.assertEqual(self.run_gate(), 0)
+
+    def test_nonzero_exit(self):
+        self.assertNotEqual(self.run_gate(exit_code=1), 0)
+
+    def test_incomplete_or_contradictory_evidence(self):
+        cases = {
+            'missing test': lambda events: events.pop(0),
+            'missing package pass': lambda events: events.pop(),
+            'wrong package': lambda events: events[0].update(Package='other'),
+            'skipped subtest': lambda events: events.insert(0, dict(events[0], Action='skip', Test=events[0]['Test'] + '/child')),
+            'failure despite exit zero': lambda events: events.insert(0, dict(events[0], Action='fail')),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(self.run_gate(change), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
