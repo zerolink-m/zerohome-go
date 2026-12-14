@@ -356,7 +356,7 @@ def source_inventory():
     paths.extend(REPO / path for path in (
         'internal/httpapi/frontend_versions.json', 'internal/httpapi/schema/health.json',
         'internal/httpapi/schema/version.json', 'internal/httpapi/schema/sessions.json',
-        'internal/media/webrtcsignal/testdata/messages.json'))
+        'internal/media/webrtcsignal/testdata/messages.json', 'internal/motion/onnx_worker.py'))
     result = {}
     for path in sorted(set(paths)):
         if not stat.S_ISREG(path.lstat().st_mode):

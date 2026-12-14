@@ -33,6 +33,10 @@ def events(gate, omit=None, action='pass'):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_inventory_covers_embedded_onnx_worker(self):
+        path = 'internal/motion/onnx_worker.py'
+        self.assertEqual(runner.source_inventory().get(path), runner.digest(runner.REPO / path))
+
     def test_exact_named_events_required(self):
         for gate in runner.PACKAGES:
             runner.verify_output(gate, events(gate))
