@@ -1,10 +1,12 @@
-FROM golang:1.26.8 AS build
+FROM golang:1.26.8 AS source
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
+
+FROM source AS build
 RUN go build -mod=readonly -trimpath -buildvcs=false -o /out/zerohome ./cmd/zerohome
 
 FROM alpine:3.23.3 AS runtime
@@ -22,6 +24,17 @@ ENTRYPOINT ["/usr/local/bin/zerohome"]
 FROM mwader/static-ffmpeg:8.0.1@sha256:9a4bf2b7915ef1c4d725a176159438146b68485cc613bf6662e2786c661cd16d AS ffmpeg
 FROM runtime AS media-test
 COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
+
+FROM source AS worker-build
+RUN go build -mod=readonly -trimpath -buildvcs=false -o /out/zerohome-media-worker ./cmd/zerohome-media-worker
+
+# Requires inherited pipes and a private writable /tmp; see docs/media-worker.md.
+FROM scratch AS media-worker
+COPY --from=ffmpeg /ffmpeg /usr/bin/ffmpeg
+COPY --from=worker-build /out/zerohome-media-worker /usr/local/bin/zerohome-media-worker
+USER 10001:10001
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/zerohome-media-worker"]
 
 # Keep the normal build independent of the optional FFmpeg image.
 FROM runtime AS local-test
