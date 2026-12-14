@@ -20,40 +20,45 @@ type connectionDiscoveryRepository interface {
 }
 
 func (s *server) registerConnectionDiscovery() error {
-	for _, path := range []string{"/v1/connections", "/v1/connections/{connection_id}"} {
-		detail := strings.HasSuffix(path, "{connection_id}")
-		shape := s.connectionDiscoveryOperation(detail)
-		params := object{}
-		if detail {
-			params["connection_id"] = object{"required": true, "type": "integer"}
-			shape["path"] = object{"connection_id": object{"required": true, "schema": object{"type": "integer"}}}
+	if err := s.registerReadDiscovery("/v1/connections", "", s.connectionDiscoveryOperation(false), nil); err != nil {
+		return err
+	}
+	return s.registerReadDiscovery("/v1/connections/{connection_id}", "connection_id", s.connectionDiscoveryOperation(true), s.checkConnectionDiscovery)
+}
+
+func (s *server) registerReadDiscovery(path, param string, shape object, check func(*http.Request, store.Principal, string) error) error {
+	detail := param != ""
+	query, _ := shape["query"].(object)
+	params := object{}
+	if detail {
+		params[param] = object{"required": true, "type": "integer"}
+		shape["path"] = object{param: object{"required": true, "schema": object{"type": "integer"}}}
+	}
+	data := cursedapi.Record{"schema": object{
+		"path_template": path, "path_parameters": params, "methods": object{http.MethodGet: shape},
+	}}
+	handler := s.withMetadata(func(c *cursedapi.Context) (any, error) {
+		r := c.Request
+		p, err := s.discoveryPrincipal(r)
+		if err == nil && detail {
+			err = check(r, p, c.Param(param))
 		}
-		data := cursedapi.Record{"schema": object{
-			"path_template": path, "path_parameters": params, "methods": object{http.MethodGet: shape},
-		}}
-		handler := s.withMetadata(func(c *cursedapi.Context) (any, error) {
-			r := c.Request
-			p, err := s.discoveryPrincipal(r)
-			if err == nil && detail {
-				err = s.checkConnectionDiscovery(r, p, c.Param("connection_id"))
-			}
-			if r.Method == http.MethodOptions {
-				if err != nil {
-					return simpleOptions(r, []string{http.MethodOptions}, "bearer", false), nil
-				}
-				return connectionReadOptions(r, detail), nil
-			}
+		if r.Method == http.MethodOptions {
 			if err != nil {
-				return nil, err
+				return simpleOptions(r, []string{http.MethodOptions}, "bearer", false), nil
 			}
-			return cursedapi.Result{Data: data, Headers: http.Header{"Cache-Control": {"private, no-store"}}}, nil
-		})
-		if err := s.api.Action(http.MethodOptions, path, handler); err != nil {
-			return err
+			return readDiscoveryOptions(r, detail, query["filter"] != nil), nil
 		}
-		if err := s.api.Action(http.MethodGet, serviceSchemaPrefix+path, handler); err != nil {
-			return err
+		if err != nil {
+			return nil, err
 		}
+		return cursedapi.Result{Data: data, Headers: http.Header{"Cache-Control": {"private, no-store"}}}, nil
+	})
+	if err := s.api.Action(http.MethodOptions, path, handler); err != nil {
+		return err
+	}
+	if err := s.api.Action(http.MethodGet, serviceSchemaPrefix+path, handler); err != nil {
+		return err
 	}
 	return nil
 }
@@ -79,10 +84,14 @@ func (s *server) checkConnectionDiscovery(r *http.Request, p store.Principal, ra
 	}
 }
 
-func connectionReadOptions(r *http.Request, detail bool) cursedapi.Result {
+func readDiscoveryOptions(r *http.Request, detail, filter bool) cursedapi.Result {
 	var functions []string
 	if !detail {
-		functions = []string{"GET.limit", "GET.offset", "GET.sort_by", "GET.order", "GET.search", "GET.search_method", "GET.search_column", "GET.filter", "GET.multi_search", "GET.pagination"}
+		functions = []string{"GET.limit", "GET.offset", "GET.sort_by", "GET.order", "GET.search", "GET.search_method", "GET.search_column"}
+		if filter {
+			functions = append(functions, "GET.filter")
+		}
+		functions = append(functions, "GET.multi_search", "GET.pagination")
 	}
 	result := simpleOptions(r, []string{http.MethodGet, http.MethodOptions}, "bearer", false, functions...)
 	result.Headers.Set("Cursed-Schema-Url", serviceSchemaPrefix+r.URL.EscapedPath())
@@ -116,7 +125,14 @@ func (s *server) connectionDiscoveryOperation(detail bool) object {
 	shape := s.discoveryOperation("Метаданные соединений", "000", data, codes...)
 	s.addDiscoveryResponse(shape["responses"].(map[string][]object), "019", "result_019", "Пустая страница", data)
 	columns := strings.Join(connectionListColumns, ", ")
-	shape["query"] = object{
+	query := readDiscoveryQuery(columns)
+	query["filter"] = optionalDiscoveryString("Фильтр в формате Base64URL. Доступные поля: " + columns)
+	shape["query"] = query
+	return shape
+}
+
+func readDiscoveryQuery(columns string) object {
+	return object{
 		"limit":         object{"required": false, "schema": object{"type": "integer", "minimum": 1, "maximum": listquery.MaxLimit, "default": listquery.DefaultLimit}},
 		"offset":        object{"required": false, "schema": object{"type": "integer", "minimum": 0, "default": 0}},
 		"sort_by":       optionalDiscoveryString("Поля сортировки через запятую: " + columns),
@@ -124,7 +140,5 @@ func (s *server) connectionDiscoveryOperation(detail bool) object {
 		"search":        optionalDiscoveryString("Значения через запятую; требуется search_column."),
 		"search_column": optionalDiscoveryString("Одно поле или по одному на каждое значение search: " + columns),
 		"search_method": optionalDiscoveryString("Один метод или по одному на каждое значение search: equals, exactly, include (по умолчанию), starts, ends, exclude."),
-		"filter":        optionalDiscoveryString("Фильтр в формате Base64URL. Доступные поля: " + columns),
 	}
-	return shape
 }

@@ -52,6 +52,28 @@ func TestListSwitchesScopesCountPageAndChildren(t *testing.T) {
 	}
 }
 
+func TestSwitchDiscoveryVisibility(t *testing.T) {
+	ctx := context.Background()
+	if err := (Store{}).CheckSwitchDiscovery(ctx, Principal{Role: "admin"}, 9); err != ErrForbidden {
+		t.Fatalf("anonymous check: %v", err)
+	}
+	for _, role := range []string{"user", "admin"} {
+		p := Principal{UserID: 7, Role: role}
+		visible, args := switchVisibility(p)
+		query := `SELECT 1 FROM switches AS sw WHERE ` + visible + ` AND sw.id = ?`
+		s := testStore(t,
+			step{kind: "query", query: query, args: append(args, int64(9)), data: [][]driver.Value{{int64(1)}}},
+			step{kind: "query", query: query, args: append(args, int64(10))},
+		)
+		if err := s.CheckSwitchDiscovery(ctx, p, 9); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.CheckSwitchDiscovery(ctx, p, 10); err != ErrSwitchNotFound {
+			t.Fatalf("invisible switch: %v", err)
+		}
+	}
+}
+
 func TestSwitchVisibilityPredicates(t *testing.T) {
 	p := Principal{UserID: 7, Role: "user"}
 	visible, args := switchVisibility(p)
