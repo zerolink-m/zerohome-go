@@ -31,6 +31,10 @@ func configure(version, dsn string) (http.Handler, func(), error) {
 }
 
 func configureService(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime) (http.Handler, *sql.DB, notify.ScopedPhotoReader, func(), error) {
+	enabled, err := tuyaSyncRequested(os.Environ(), dsn, staging != nil || pipe != nil)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	media, err := loadRecordingConfig(os.Getenv(recordingRootEnv))
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -39,8 +43,13 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media)
+	var cloud tuyaTransport
+	if enabled {
+		cloud = newTuyaTransport()
+	}
+	h, db, err := configureDatabase(parent, version, dsn, staging, pipe, media, cloud)
 	closeService := func() {
+		cloud.closeIdleConnections()
 		closeMotion()
 		if db != nil {
 			_ = db.Close()
@@ -53,7 +62,7 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 	return h, db, media.MotionPhotoStore, closeService, nil
 }
 
-func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig) (http.Handler, *sql.DB, error) {
+func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig, cloud tuyaTransport) (http.Handler, *sql.DB, error) {
 	media.EnableCameraMotionControl = os.Getenv(cameraMotionControlEnv) == "1"
 	if media.EnableCameraMotionControl {
 		if staging != nil || pipe != nil {
@@ -131,7 +140,7 @@ func configureDatabase(parent context.Context, version, dsn string, staging *sta
 	if pipe != nil {
 		handler, err = pipe.newHandler(version, repo, config, media)
 	} else {
-		handler, err = httpapi.NewWithAccountsAndMedia(version, repo, config, media)
+		handler, err = httpapi.NewWithAccountsAndMedia(version, ordinaryRepository(repo, cloud), config, media)
 	}
 	if err != nil {
 		db.Close()
@@ -250,6 +259,10 @@ type notificationFactory func(context.Context, *sql.DB, notify.ScopedPhotoReader
 
 func runWithNotifications(factory notificationFactory) error {
 	env := os.Environ()
+	// Reject conflicting modes before dispatching to a supervisor or adopting pipes.
+	if _, err := tuyaSyncRequested(env, os.Getenv("ZEROHOME_MYSQL_DSN"), false); err != nil {
+		return err
+	}
 	workerID, err := mediaWorkerCamera(env)
 	if err != nil {
 		return err
