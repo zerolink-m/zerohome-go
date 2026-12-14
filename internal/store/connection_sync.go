@@ -96,6 +96,47 @@ func (s ConnectionSync) syncConnection(ctx context.Context, p Principal, id int6
 	if p.UserID <= 0 || p.Role != "user" && p.Role != "admin" {
 		return zero, ErrForbidden
 	}
+	return s.syncOwnedConnection(ctx, p.UserID, id, now, &p, nil)
+}
+
+// SyncLeasedConnection is for trusted connection_sync workers only. The owner
+// is an exact binding, not a principal or a grant to read shared connections.
+// confirmed must check the worker's current grant without blocking.
+func (s ConnectionSync) SyncLeasedConnection(ctx context.Context, owner, id int64, lease ClusterLease, confirmed func() bool) error {
+	if owner <= 0 {
+		return ErrForbidden
+	}
+	if lease.Function != "connection_sync" || lease.ResourceID != 0 || !validClusterLeaseToken(lease) || confirmed == nil || !confirmed() {
+		return ErrInvalidClusterLease
+	}
+	_, err := s.syncOwnedConnection(ctx, owner, id, time.Now, nil, &connectionFence{lease, confirmed})
+	return err
+}
+
+type connectionFence struct {
+	lease     ClusterLease
+	confirmed func() bool
+}
+
+func (f connectionFence) lock(ctx context.Context, tx *sql.Tx) (int64, error) {
+	row, err := lockClusterLeaseRow(ctx, tx, f.lease.Function, f.lease.ResourceID)
+	if err != nil || !row.matches(f.lease) {
+		return 0, ErrInvalidClusterLease
+	}
+	return row.expiresAt, f.checkLocked(ctx, tx, row.expiresAt)
+}
+
+func (f connectionFence) checkLocked(ctx context.Context, tx *sql.Tx, expiresAt int64) error {
+	// A statement clock sampled in the locking SELECT predates its lock wait.
+	now, err := readClusterLeaseDBTime(ctx, tx)
+	if err != nil || expiresAt <= now || !f.confirmed() {
+		return ErrInvalidClusterLease
+	}
+	return ctx.Err()
+}
+
+func (s ConnectionSync) syncOwnedConnection(ctx context.Context, owner, id int64, now func() time.Time, manual *Principal, fence *connectionFence) (ConnectionMetadata, error) {
+	var zero ConnectionMetadata
 	if id <= 0 {
 		return zero, ErrConnectionNotFound
 	}
@@ -105,7 +146,7 @@ func (s ConnectionSync) syncConnection(ctx context.Context, p Principal, id int6
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var before, current syncSnapshot
-	err := before.scan(s.DB.QueryRowContext(ctx, readSyncConnection, id, p.UserID))
+	err := before.scan(s.DB.QueryRowContext(ctx, readSyncConnection, id, owner))
 	if err == sql.ErrNoRows {
 		return zero, ErrConnectionNotFound
 	}
@@ -115,9 +156,21 @@ func (s ConnectionSync) syncConnection(ctx context.Context, p Principal, id int6
 	if before.enabled != 1 {
 		return zero, ErrConnectionDisabled
 	}
-	client, uid, err := before.client(p.UserID, id, s.Transport)
+	client, uid, err := before.client(owner, id, s.Transport)
 	if err != nil {
 		return zero, err
+	}
+	if fence != nil {
+		// Refuse stale assignments before provider I/O, but release the lock
+		// immediately so that discovery cannot block renewals or takeover.
+		tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return zero, ErrInvalidClusterLease
+		}
+		_, err = fence.lock(ctx, tx)
+		if tx.Rollback() != nil || err != nil {
+			return zero, ErrInvalidClusterLease
+		}
 	}
 	started := now().Unix()
 	devices, err := client.DiscoverSwitches(ctx, uid)
@@ -144,34 +197,51 @@ func (s ConnectionSync) syncConnection(ctx context.Context, p Principal, id int6
 		return zero, ErrConnectionSync
 	}
 	defer tx.Rollback()
-	err = current.scan(tx.QueryRowContext(ctx, readSyncConnection+` FOR UPDATE`, id, p.UserID))
+	err = current.scan(tx.QueryRowContext(ctx, readSyncConnection+` FOR UPDATE`, id, owner))
 	if err == sql.ErrNoRows || err == nil && current != before {
 		return zero, ErrConnectionChanged
 	}
 	if err != nil {
 		return zero, ErrConnectionSync
 	}
+	var expiresAt int64
+	if fence != nil {
+		expiresAt, err = fence.lock(ctx, tx)
+		if err != nil {
+			return zero, err
+		}
+	}
 	at := now().Unix()
-	if err := saveConnectionInventory(ctx, tx, p.UserID, id, devices, started, at); err != nil {
+	if err := saveConnectionInventory(ctx, tx, owner, id, devices, started, at); err != nil {
 		return zero, err
 	}
-	res, err := tx.ExecContext(ctx, finishSyncConnection, at, at, at, id, p.UserID, before.revision)
+	res, err := tx.ExecContext(ctx, finishSyncConnection, at, at, at, id, owner, before.revision)
 	if err != nil {
 		return zero, ErrConnectionSync
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return zero, ErrConnectionChanged
 	}
-	rows, err := getConnections(ctx, tx, p, []int64{id})
-	if err != nil || len(rows) != 1 {
-		return zero, ErrConnectionSync
-	}
-	row := rows[0]
-	if row.UID != p.UserID || row.Provider != "tuya_cloud" || row.Enabled != 1 || row.Status != "online" || row.LastSyncedAt == nil || *row.LastSyncedAt != at || row.LastSyncError != nil {
-		return zero, ErrConnectionSync
+	var row ConnectionMetadata
+	if fence != nil {
+		// Still holding the assignment lock. Recheck after any inventory
+		// lock waits; neither a pending renewal nor a stale clock suffices.
+		if err := fence.checkLocked(ctx, tx, expiresAt); err != nil {
+			return zero, err
+		}
+	} else {
+		rows, err := getConnections(ctx, tx, *manual, []int64{id})
+		if err != nil || len(rows) != 1 {
+			return zero, ErrConnectionSync
+		}
+		row = rows[0]
+		if row.UID != owner || row.Provider != "tuya_cloud" || row.Enabled != 1 || row.Status != "online" || row.LastSyncedAt == nil || *row.LastSyncedAt != at || row.LastSyncError != nil {
+			return zero, ErrConnectionSync
+		}
+		row = row.ForPrincipal(*manual)
 	}
 	if tx.Commit() != nil {
 		return zero, ErrConnectionSync
 	}
-	return row.ForPrincipal(p), nil
+	return row, nil
 }
