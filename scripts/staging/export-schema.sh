@@ -16,7 +16,9 @@ tables=(alembic_version assignments camera_assignment_locks cams connection_cred
 
 usage() {
     printf '%s\n' "Usage: ${0##*/} --disposable-docker-socket /absolute/path/docker.sock" \
-        "       ${0##*/} --approve /tmp/zerohome-schema.RUN REVIEWED_SHA256" \
+        '       [--output-parent /absolute/private/directory]' \
+        "       ${0##*/} --approve /absolute/path/zerohome-schema.RUN REVIEWED_SHA256" \
+        'A fresh run directory is created under /tmp by default, or under an owned 0700 parent outside Git.' \
         'Use only a dedicated disposable non-production Docker host/daemon with trusted cached images.' \
         'Review every line of schema.sql.pending, including version comments, per docs/staging-socket-smoke.md.' \
         'Only approve with the recorded candidate digest after that review; never edit the candidate.'
@@ -33,11 +35,44 @@ digest() {
     sum=$(sha256sum <"$1") && printf '%s\n' "${sum%% *}"
 }
 
+work=
+private_directory() {
+    [[ -d $1 && ! -L $1 && -O $1 && $(stat -c '%a' -- "$1") == 700 ]]
+}
+
+check_parent() {
+    local path=$1 owner mode canonical
+    [[ $path == /* && $path != / && ! $path =~ [[:cntrl:]] && -d $path ]] &&
+        IFS= read -r -d '' canonical < <(realpath -ze -- "$path") &&
+        [[ $canonical == "$path" ]] || die 'Expected a canonical absolute parent without symlinks'
+    [[ $path == /tmp ]] || private_directory "$path" || die 'Expected an owned mode 0700 output parent'
+    # Protect subsequent path-based writes from replacement via an untrusted ancestor.
+    while [[ -n $path ]]; do
+        [[ ! -e $path/.git && ! -L $path/.git ]] || die 'Keep schema exports outside Git worktrees'
+        read -r owner mode < <(stat -c '%u %a' -- "$path") || die 'Cannot inspect output parent'
+        (( (owner == 0 || owner == EUID) && (!(8#$mode & 022) || (8#$mode & 01000)) )) ||
+            die 'Unsafe output parent ownership or permissions'
+        path=${path%/*}
+    done
+}
+
+new_run() {
+    local dir
+    dir=$(mktemp -d -- "$1/zerohome-schema.XXXXXXXX") || die 'Cannot create fresh exporter run'
+    private_directory "$dir" || die 'Cannot secure exporter run directory'
+    printf '%s\n' "$dir"
+}
+
+check_run() {
+    [[ ${1##*/} =~ ^zerohome-schema\.[A-Za-z0-9]{8}$ ]] || die 'Expected an exporter run name'
+    check_parent "${1%/*}"
+    private_directory "$1" || die 'Expected an owned, private exporter run directory'
+}
+
 approve() {
     local dir=$1 reviewed=$2 actual image
     local -a verified
-    [[ $dir =~ ^/tmp/zerohome-schema\.[A-Za-z0-9]{8}$ && -d $dir && ! -L $dir && -O $dir &&
-       $(stat -c '%a' -- "$dir") == 700 ]] || die 'Expected an owned, private exporter run directory'
+    check_run "$dir"
     [[ $reviewed =~ ^[0-9a-f]{64}$ ]] || die 'Supply the recorded candidate SHA-256 after reviewing the complete SQL'
     local file
     for file in producer.log ready-for-review schema.sql.pending; do
@@ -65,15 +100,25 @@ approve() {
     printf '%s\n' "$dir/schema.sql" "$dir/schema.provenance" "$dir/producer.log"
 }
 
+# Offline destination tests source only the definitions above.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
+parent=/tmp
 case ${1:-} in
     -h|--help) usage; exit 0 ;;
     --approve) [[ $# == 3 ]] || { usage >&2; exit 2; }; approve "$2" "$3"; exit ;;
-    --disposable-docker-socket) [[ $# == 2 && $2 == /* && -S $2 ]] || die 'Specify the absolute socket of a disposable Docker daemon' ;;
+    --disposable-docker-socket)
+        if [[ $# == 4 && $3 == --output-parent ]]; then
+            parent=$4
+            private_directory "$parent" || die 'Expected an existing owned mode 0700 output parent'
+        elif [[ $# != 2 ]]; then usage >&2; exit 2; fi
+        check_parent "$parent"
+        [[ $2 == /* && -S $2 ]] || die 'Specify the absolute socket of a disposable Docker daemon' ;;
     *) usage >&2; exit 2 ;;
 esac
 for tool in docker timeout openssl python3 sha256sum; do command -v "$tool" >/dev/null || die "Missing tool: $tool"; done
 engine_socket=$2
-work=$(mktemp -d /tmp/zerohome-schema.XXXXXXXX)
+work=$(new_run "$parent")
 run=${work##*/}
 mkdir -m 700 -- "$work/docker"
 log "run=$run started_utc=$(date -u +%FT%TZ)"
