@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,12 +21,15 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/zerolink-m/zerohome-go/internal/httpapi"
+	"github.com/zerolink-m/zerohome-go/internal/media/fmp4"
+	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
 	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
 // ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -count=1 -run '^TestMediaProcess$' ./cmd/zerohome
+// Also set ZEROHOME_TEST_FFMPEG=1 for the real producer and playback checks.
 // The checked-in schema subset has no alembic_version. Exercise run's actual
 // refusal separately from delivery through the ordinary CLI worker adapter.
 func TestMediaProcess(t *testing.T) {
@@ -36,7 +40,7 @@ func TestMediaProcess(t *testing.T) {
 		}
 		cfg := mysql.NewConfig()
 		cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "unix", filepath.Join(dir, "s"), "media_fixture"
-		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source") {
+		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source" && mode != "produce") {
 			t.Fatal("expected private media fixture")
 		}
 		if mode == "startup" {
@@ -57,8 +61,11 @@ func TestMediaProcess(t *testing.T) {
 	}
 	dir := t.TempDir()
 	dsn := mediaFixtureDB(t, binary, dir)
-	for _, mode := range []string{"startup", "EOF", "source"} {
+	for _, mode := range []string{"startup", "EOF", "source", "produce"} {
 		t.Run(mode, func(t *testing.T) {
+			if mode == "produce" && os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
+				t.Skip("set ZEROHOME_TEST_FFMPEG=1 to test with FFmpeg")
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			r, w, err := os.Pipe()
@@ -71,6 +78,9 @@ func TestMediaProcess(t *testing.T) {
 			cmd.Dir = dir
 			cmd.Env = []string{"HOST=127.0.0.1", "PORT=0", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_MEDIA_CAMERA_ID=42",
 				"ZEROHOME_MYSQL_DSN=" + dsn, "ZH_TEST_MEDIA_CHILD=" + mode, "GOMAXPROCS=2"}
+			if mode == "produce" {
+				cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"), "TMPDIR="+dir)
+			}
 			cmd.ExtraFiles = []*os.File{r}
 			cmd.Stderr = os.Stderr
 			out, err := cmd.StdoutPipe()
@@ -88,18 +98,25 @@ func TestMediaProcess(t *testing.T) {
 			}()
 			r.Close()
 			src := store.CameraStreamSource{Address: "127.0.0.1", Port: 554, Path: "/live", Username: "user", Password: "fixture-only"}
-			writer, err := workerpipe.NewPipeWriter(ctx, w, time.Second, 42, src)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, rec := range mediaRecords() {
-				if err := writer.Write(rec); err != nil {
+			var hub *ingest.Hub
+			if mode == "produce" {
+				hub = produceMedia(t, ctx, w, src)
+			} else {
+				writer, err := workerpipe.NewPipeWriter(ctx, w, time.Second, 42, src)
+				if err != nil {
 					t.Fatal(err)
+				}
+				for _, rec := range mediaRecords() {
+					if err := writer.Write(rec); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			scan := bufio.NewScanner(out)
 			for scan.Scan() {
-				if scan.Text() == "close worker" && mode == "EOF" {
+				if scan.Text() == "reset generation" && mode == "produce" {
+					hub.Reset(nil)
+				} else if scan.Text() == "close worker" && mode == "EOF" {
 					w.Close()
 				} else {
 					t.Log(scan.Text())
@@ -113,6 +130,51 @@ func TestMediaProcess(t *testing.T) {
 			}
 		})
 	}
+}
+
+func produceMedia(t *testing.T, ctx context.Context, w *os.File, src store.CameraStreamSource) *ingest.Hub {
+	t.Helper()
+	t.Setenv("TMPDIR", t.TempDir())
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30", "-t", "8", "-threads", "1",
+		"-c:v", "libx264", "-g", "30", "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1")
+	cmd.Dir, cmd.Env, cmd.Stderr = os.TempDir(), []string{}, os.Stderr
+	data, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := ingest.New(0, 0)
+	gen := hub.Reset(nil)
+	done := make(chan struct{})
+	var result error
+	go func() {
+		defer close(done)
+		result = workerpipe.Produce(ctx, w, 42, src, hub, gen)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			if !errors.Is(result, workerpipe.ErrEnded) {
+				t.Errorf("producer after reset: %v", result)
+			}
+		case <-time.After(4 * time.Second):
+			t.Error("producer did not exit")
+		}
+	})
+	// Both the fMP4 forwarder and the HLS remuxer need the full burst.
+	for hub.Viewers() != 2 {
+		select {
+		case <-done:
+			t.Fatalf("early producer exit: %v", result)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := hub.Feed(gen, data); err != nil {
+		t.Fatal(err)
+	}
+	return hub
 }
 
 func mediaFixtureDB(t *testing.T, binary, dir string) string {
@@ -234,7 +296,7 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	client := srv.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	const stream = "/v1/cams/42/stream"
-	get := func(path string, want []byte) {
+	request := func(path string) *http.Response {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
 		if err != nil {
@@ -246,10 +308,16 @@ func mediaHandlerChild(t *testing.T, mode string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
 		if resp.Header.Get("Cache-Control") != "private, no-store" {
+			resp.Body.Close()
 			t.Fatal("cacheable media response")
 		}
+		return resp
+	}
+	get := func(path string, want []byte) {
+		t.Helper()
+		resp := request(path)
+		defer resp.Body.Close()
 		if want == nil {
 			if resp.StatusCode < 400 {
 				t.Fatalf("%s: expected refusal, got %d", path, resp.StatusCode)
@@ -265,17 +333,30 @@ func mediaHandlerChild(t *testing.T, mode string) {
 			t.Fatalf("%s: status=%d bytes=%d error=%v", path, resp.StatusCode, len(got), err)
 		}
 	}
-	records := mediaRecords()
-	get(stream, append(records[0].MP4, records[1].MP4...))
-	snap := records[2].Snapshot
 	const playlist = "/v1/cams/42/hls/playlist.m3u8"
-	segment := "/v1/cams/42/hls/" + snap.Assets[0].Name
 	get("/v1/cams/43/hls/playlist.m3u8", nil)
-	get(playlist, []byte(snap.Playlist))
-	get(segment, snap.Assets[0].TS)
-	if mode == "EOF" {
-		fmt.Println("close worker")
+	var segment string
+	if mode == "produce" {
+		segment = decodeMedia(t, ctx, request, stream, playlist)
+		select {
+		case <-pipe.Done():
+			t.Fatalf("worker ended before generation reset: %v", pipe.Err())
+		default:
+		}
 	} else {
+		records := mediaRecords()
+		get(stream, append(records[0].MP4, records[1].MP4...))
+		snap := records[2].Snapshot
+		segment = "/v1/cams/42/hls/" + snap.Assets[0].Name
+		get(playlist, []byte(snap.Playlist))
+		get(segment, snap.Assets[0].TS)
+	}
+	switch mode {
+	case "produce":
+		fmt.Println("reset generation")
+	case "EOF":
+		fmt.Println("close worker")
+	case "source":
 		if _, err := db.ExecContext(ctx, `UPDATE cams SET password='rotated' WHERE id=42`); err != nil {
 			t.Fatal(err)
 		}
@@ -296,6 +377,88 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	get(playlist, nil)
 	get(segment, nil)
 	get(stream, nil)
+}
+
+// Decode only bytes returned by authenticated HTTP requests. Freeze the live
+// playlist locally so FFmpeg needs neither credentials nor network access.
+func decodeMedia(t *testing.T, ctx context.Context, request func(string) *http.Response, stream, playlist string) string {
+	t.Helper()
+	dir := t.TempDir()
+	decode := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output",
+			"-protocol_whitelist", "file", "-threads", "1", "-i", name, "-map", "0:v:0", "-f", "null", "-")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("decode %s: %v: %s", name, err, out)
+		}
+	}
+	fetch := func(path string) io.ReadCloser {
+		t.Helper()
+		resp := request(path)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("%s: status=%d", path, resp.StatusCode)
+		}
+		return resp.Body
+	}
+	// The live stream never sends EOF. Stop at the first complete replay GOP.
+	body := fetch(stream)
+	defer body.Close()
+	var split fmp4.Splitter
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := body.Read(buf)
+		chunks, splitErr := split.Feed(buf[:n])
+		if splitErr != nil {
+			t.Fatal(splitErr)
+		}
+		if len(chunks) != 0 {
+			body.Close()
+			init, ok := split.Init()
+			if !ok {
+				t.Fatal("missing fMP4 init")
+			}
+			decode("stream.mp4", append(init, chunks[0]...))
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(path string, limit int64) []byte {
+		t.Helper()
+		body := fetch(path)
+		defer body.Close()
+		data, err := io.ReadAll(io.LimitReader(body, limit+1))
+		if err != nil || len(data) == 0 || int64(len(data)) > limit {
+			t.Fatalf("%s: bytes=%d error=%v", path, len(data), err)
+		}
+		return data
+	}
+	text := string(read(playlist, stagingpipe.MaxPlaylistBytes))
+	var segment string
+	for line := range strings.Lines(text) {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "#") {
+			continue
+		}
+		if filepath.Base(name) != name || !strings.HasSuffix(name, ".ts") {
+			t.Fatalf("unexpected segment %q", name)
+		}
+		segment = "/v1/cams/42/hls/" + name
+		if err := os.WriteFile(filepath.Join(dir, name), read(segment, stagingpipe.MaxTSBytes), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if segment == "" {
+		t.Fatal("no HLS segments")
+	}
+	decode("playlist.m3u8", []byte(text+"\n#EXT-X-ENDLIST\n"))
+	return segment
 }
 
 // Synthetic framing vectors from internal/httpapi/media_worker_linux_test.go.
