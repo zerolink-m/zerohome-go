@@ -12,7 +12,6 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/cluster/worker"
 	"github.com/zerolink-m/zerohome-go/internal/media/fmp4"
 	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
-	"github.com/zerolink-m/zerohome-go/internal/media/motionframes"
 	"github.com/zerolink-m/zerohome-go/internal/motion"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -63,41 +62,42 @@ type liveProbe struct {
 	t                       *testing.T
 	channel                 int
 	first, written, pending chan struct{}
-	start                   time.Time
+	seen                    bool
 	writes                  int
 	event                   store.MotionDetection
 	writer                  motion.FrameWriter
 	stopBeforeWrite         bool
 }
 
-func (p *liveProbe) Detect(ctx context.Context, f motion.Frame) ([]motion.Detection, error) {
-	if ctx.Err() != nil {
-		p.t.Error("detector called after cancellation")
-		return nil, ctx.Err()
+func (p *liveProbe) infer(ctx context.Context, rgb []float32) (motion.YOLOOutput, error) {
+	const plane, center, n = 640 * 640, 320*640 + 320, 8400
+	if len(rgb) != 3*plane || rgb[(2-p.channel)*plane+center] < .94 || rgb[p.channel*plane+center] > .04 {
+		p.t.Error("unexpected RGB tensor or cached frame")
 	}
-	if !f.Estimated || f.Width != 640 || f.Height != 360 || len(f.Pixels) != 640*360*3 {
-		p.t.Errorf("unexpected frame: %dx%d estimated=%v bytes=%d", f.Width, f.Height, f.Estimated, len(f.Pixels))
-		return nil, nil
-	}
-	if bgr := f.Pixels[:3]; bgr[p.channel] < 240 || bgr[2-p.channel] > 10 {
-		p.t.Errorf("cached or wrong generation frame: BGR=%v", bgr)
-	}
-	if p.start.IsZero() {
-		p.start = f.CapturedAt
+	cx := float32(260)
+	if !p.seen {
+		p.seen = true
+		cx = 200
 		close(p.first)
-	}
-	x := int64(100)
-	if f.CapturedAt.Sub(p.start) >= 500*time.Millisecond {
-		x = 160
 	}
 	if p.writes > 0 {
 		close(p.pending)
-		<-ctx.Done() // simulate a late successful detection at the stop boundary
+		<-ctx.Done() // simulate a late successful inference at the stop boundary
 	}
-	return []motion.Detection{{ObjectType: "person", Confidence: .9, Box: motion.Box{X: x, Y: 20, Width: 200, Height: 200}}}, nil
+	class := 0 // person for the photo integration tests
+	if p.writer == nil {
+		class = 2 // car
+	}
+	data := make([]float32, 84*n)
+	// The 360-line frame has 140 lines of letterbox padding on each side.
+	data[0], data[n], data[2*n], data[3*n], data[(4+class)*n] = cx, 260, 200, 200, .9
+	return motion.YOLOOutput{Shape: [3]int{1, 84, n}, Data: data}, nil
 }
 
 func (p *liveProbe) writeFrame(ctx context.Context, id int64, d store.MotionDetection, f motion.Frame) (store.MotionWriteResult, error) {
+	if !f.Estimated || f.Width != 640 || f.Height != 360 || len(f.Pixels) != 640*360*3 || f.Pixels[p.channel] < 240 || f.Pixels[2-p.channel] > 10 {
+		p.t.Error("unexpected matched BGR frame")
+	}
 	lease, ok := worker.CurrentLease(ctx)
 	if !ok || id != 7 || lease.ResourceID != id || lease.Generation != 42 {
 		p.t.Error("missing live lease at event sink")
@@ -126,6 +126,51 @@ func (p *liveProbe) writeFrame(ctx context.Context, id int64, d store.MotionDete
 		close(p.written)
 	}
 	return out, err
+}
+
+func TestLiveFactoryPinnedSource(t *testing.T) {
+	hub := ingest.New(0, 0)
+	sources := map[int64]PinnedSource{7: {Hub: hub, Generation: 0}}
+	var manager motion.Manager
+	cfg := LiveConfig{
+		Engine: func(context.Context, []float32) (motion.YOLOOutput, error) {
+			t.Error("unexpected inference")
+			return motion.YOLOOutput{}, nil
+		},
+		LoadPreferences: func(context.Context, int64) ([]motion.Preference, error) {
+			return []motion.Preference{{Person: true}}, nil
+		},
+		WriteFrame: func(context.Context, int64, store.MotionDetection, motion.Frame) (store.MotionWriteResult, error) {
+			t.Error("unexpected write")
+			return store.MotionWriteResult{}, nil
+		},
+		RestartLimit: 1,
+	}
+	for _, invalidate := range []func(*LiveConfig){
+		func(c *LiveConfig) { c.Engine = nil }, func(c *LiveConfig) { c.LoadPreferences = nil }, func(c *LiveConfig) { c.WriteFrame = nil },
+	} {
+		bad := cfg
+		invalidate(&bad)
+		if _, err := NewLiveFactory("node", &manager, sources, bad); err == nil {
+			t.Fatal("accepted missing dependency")
+		}
+	}
+	factory, err := NewLiveFactory("node", &manager, sources, cfg)
+	if err != nil || hub.Viewers() != 0 {
+		t.Fatalf("construction: %v viewers=%d", err, hub.Viewers())
+	}
+	gen := hub.Reset(nil)
+	sources[7] = PinnedSource{Hub: hub, Generation: gen}
+	init, gops := syntheticGOPs(t, "red", "blue")
+	for _, data := range [][]byte{init, gops[0]} {
+		if err := hub.Feed(gen, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, done := launch(t, new(repository), factory)
+	if err := <-done; !errors.Is(err, motion.ErrSourceExhausted) || !errors.Is(err, motion.ErrSourceUnavailable) || hub.Viewers() != 0 {
+		t.Fatalf("stale binding: %v viewers=%d", err, hub.Viewers())
+	}
 }
 
 func TestLiveMotionWorker(t *testing.T) {
@@ -157,29 +202,33 @@ func runLiveMotionWorker(t *testing.T, writer motion.FrameWriter, stopBeforeWrit
 			}
 			feed(init)
 			feed(gops[0])
-			opened := make(chan struct{}, 1)
 			probe := &liveProbe{t: t, channel: tc.channel, writer: writer, stopBeforeWrite: stopBeforeWrite,
 				first: make(chan struct{}), written: make(chan struct{}), pending: make(chan struct{})}
-			cfg := motion.Config{Detector: probe, WriteFrame: probe.writeFrame, RestartLimit: 1,
+			cfg := LiveConfig{Engine: probe.infer, WriteFrame: probe.writeFrame, RestartLimit: 1,
 				OnFrameError: func(err error) { t.Errorf("frame error: %v", err) },
-				LoadPreferences: func(context.Context, int64) ([]motion.Preference, error) {
-					return []motion.Preference{{Person: true}}, nil
-				},
-				OpenFrames: func(ctx context.Context, id int64) (motion.FrameSource, error) {
-					s, err := motionframes.Open(ctx, hub, gen)
-					if err != nil {
-						return nil, err
+				LoadPreferences: func(ctx context.Context, id int64) ([]motion.Preference, error) {
+					if lease, ok := worker.CurrentLease(ctx); !ok || id != 7 || lease.ResourceID != id {
+						return nil, worker.ErrFenced
 					}
-					select {
-					case opened <- struct{}{}:
-					case <-ctx.Done():
-						s.Close()
-						return nil, ctx.Err()
-					}
-					return s, nil
+					return []motion.Preference{{Person: true, Car: true, PlateOCR: tc.live == "red"}}, nil
 				},
 			}
-			factory, err := NewFactory("node", &manager, map[int64]motion.Config{7: cfg})
+			wantType, wantPlate := "person", ""
+			if writer == nil {
+				wantType = "car"
+				if tc.live == "red" {
+					wantPlate = "TEST123"
+				}
+				cfg.ReadPlate = func(ctx context.Context, f motion.Frame, box motion.Box) (string, error) {
+					if ctx.Err() != nil || wantPlate == "" || !f.Estimated || box != (motion.Box{X: 160, Y: 20, Width: 200, Height: 200}) {
+						t.Errorf("unexpected OCR call: %+v", box)
+					}
+					return "TEST123", nil
+				}
+			}
+			sources := map[int64]PinnedSource{7: {Hub: hub, Generation: gen}}
+			factory, err := NewLiveFactory("node", &manager, sources, cfg)
+			delete(sources, 7)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -213,7 +262,16 @@ func runLiveMotionWorker(t *testing.T, writer motion.FrameWriter, stopBeforeWrit
 					t.Fatalf("timeout waiting for %s", stage)
 				}
 			}
-			wait("subscription", opened)
+			deadline := time.After(5 * time.Second)
+			for hub.Viewers() == 0 {
+				select {
+				case <-done:
+					t.Fatalf("worker exited before subscription: %v", result)
+				case <-deadline:
+					t.Fatal("subscription timeout")
+				case <-time.After(time.Millisecond):
+				}
+			}
 			feed(gops[1])
 			wait("first detection", probe.first)
 			// The tracker requires >=500ms of motion. A decoder burst alone
@@ -239,7 +297,7 @@ func runLiveMotionWorker(t *testing.T, writer motion.FrameWriter, stopBeforeWrit
 			if result != tc.want || repo.releases != tc.releases || !ok || status.Running || status.Err != context.Canceled || hub.Viewers() != 0 {
 				t.Fatalf("result=%v releases=%d status=%+v viewers=%d", result, repo.releases, status, hub.Viewers())
 			}
-			if !stopBeforeWrite && (probe.writes != 1 || probe.event.X != 160 || probe.event.ObjectType != "person") {
+			if !stopBeforeWrite && (probe.writes != 1 || probe.event.X != 160 || probe.event.ObjectType != wantType || probe.event.LicensePlate != wantPlate) {
 				t.Fatalf("writes=%d event=%+v", probe.writes, probe.event)
 			}
 			if next := hub.Reset(nil); !errors.Is(hub.Feed(gen, gops[3]), ingest.ErrStaleProducer) || next == gen {
