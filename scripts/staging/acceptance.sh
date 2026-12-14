@@ -35,7 +35,7 @@ plan() {
         'Prerequisites: reviewed inputs and offline disposable Linux host; cached Go 1.26.8/modules,' \
         'local MySQL, and for isolated: local Docker 28+/pinned images, namespace privileges,' \
         'reviewed React/locked dependencies, Node 24, Playwright, Chromium, MediaMTX and firewall tools.' \
-        'full=BLOCKED (CLI media, signaling, recording/motion, cluster and provider/notification paths unmounted)'
+        'full=BLOCKED (integrated CLI and worker deployment, end-to-end playback, delivery and failover not verified together)'
 }
 
 case "${1:-plan}" in
@@ -48,7 +48,7 @@ case "${1:-plan}" in
                     'Socket-only gate: verified disposable schema export, private socket MySQL, and loopback Go/auth/ICE-config smoke.' \
                     'Prerequisites: reviewed dump, sidecar and producer log; offline Linux, nonroot user, Oracle MySQL 8.4.8+, cached Go 1.26.8/modules.' \
                     'No Docker, local Alembic execution, backup/restore prerequisite or isolated-matrix credit.' \
-                    'full=BLOCKED (CLI media, signaling, recording/motion, cluster and provider/notification paths unmounted)'
+                    'full=BLOCKED (integrated CLI and worker deployment, end-to-end playback, delivery and failover not verified together)'
                 ;;
             *) usage >&2; exit 2 ;;
         esac

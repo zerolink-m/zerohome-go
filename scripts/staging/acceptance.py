@@ -27,7 +27,7 @@ SCHEMA = '49100_device_activity'
 IMAGES = ('mysql:8.4.8', 'alpine:3.23.3', 'ghcr.io/zerolink-m/zerohome:stable')
 IMAGE_ID = r'sha256:[a-f0-9]{64}'
 DEFAULT_PATH = '/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin'
-FULL = 'full=BLOCKED (CLI media, signaling, recording/motion, cluster and provider/notification paths unmounted)'
+FULL = 'full=BLOCKED (integrated CLI and worker deployment, end-to-end playback, delivery and failover not verified together)'
 GATES = {
     'cli-smoke': 'CLI accounts, sessions and ICE configuration (no ICE traffic)',
     'restore': 'Disposable donor backup and separate restored Go HTTP',

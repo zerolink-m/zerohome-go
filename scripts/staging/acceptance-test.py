@@ -195,7 +195,8 @@ class CliTests(unittest.TestCase):
                                     text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, status)
             if status < 2:
-                self.assertIn('full=BLOCKED', result.stdout + result.stderr)
+                self.assertTrue(runner.FULL.startswith('full=BLOCKED'))
+                self.assertIn(runner.FULL, (result.stdout + result.stderr).splitlines())
 
     def test_missing_active_opt_in_refuses(self):
         for profile in ('isolated', 'socket-only'):
