@@ -31,6 +31,10 @@ func NewWithAccountsAndSupervisedMediaWorker(version string, repo SessionReposit
 // terminal failure takes only that camera offline. Cancel run's context at
 // shutdown and wait for run to join all supervisors and report their errors.
 func NewWithAccountsAndSupervisedMediaWorkers(version string, repo SessionRepository, config AuthConfig, media MediaConfig, bindings []SupervisedMediaBinding) (http.Handler, func(context.Context) error, error) {
+	return newSupervisedMediaWorkers(version, repo, config, media, bindings, nil)
+}
+
+func newSupervisedMediaWorkers(version string, repo SessionRepository, config AuthConfig, media MediaConfig, bindings []SupervisedMediaBinding, checks map[int64]func(context.Context) error) (http.Handler, func(context.Context) error, error) {
 	if len(bindings) == 0 {
 		return nil, nil, workersupervisor.ErrBinding
 	}
@@ -48,6 +52,16 @@ func NewWithAccountsAndSupervisedMediaWorkers(version string, repo SessionReposi
 			ctx, cancel := context.WithCancelCause(parent)
 			defer cancel(nil)
 			supervisor.Pin = b.mediaPin(viewers, active, cancel)
+			if check := checks[id]; check != nil {
+				pin := supervisor.Pin
+				supervisor.Pin = func(attempt context.Context) (workersupervisor.Generation, error) {
+					g, err := pin(attempt)
+					if err == nil && g.Feed != nil && g.Release != nil {
+						g.Release = monitorSource(attempt, check, cancel, g.Release)
+					}
+					return g, err
+				}
+			}
 			err := supervisor.Run(ctx, id, b.Source)
 			if err == context.Canceled && context.Cause(ctx) == workersupervisor.ErrBinding {
 				return workersupervisor.ErrBinding

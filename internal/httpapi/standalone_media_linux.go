@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"os/exec"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/workersupervisor"
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -22,7 +23,8 @@ type StandaloneMediaTransport struct {
 // NewWithAccountsAndStandaloneMediaWorkers resolves an explicit operator list
 // against the same store used for HTTP authorization. No input is pinned and
 // no worker is launched until the caller starts run. Cancel and join run before
-// closing the database. Configuration changes require a fresh constructor.
+// closing the database. Active leases are checked every second with a two-second
+// timeout. Failed checks revoke that camera and require a fresh constructor.
 func NewWithAccountsAndStandaloneMediaWorkers(ctx context.Context, version string, repo store.Store, config AuthConfig, media MediaConfig, list []store.StandaloneCamera, transport StandaloneMediaTransport) (http.Handler, func(context.Context) error, error) {
 	if ctx == nil || transport.Pin == nil || transport.Launcher == nil {
 		return nil, nil, workersupervisor.ErrBinding
@@ -32,10 +34,15 @@ func NewWithAccountsAndStandaloneMediaWorkers(ctx context.Context, version strin
 		return nil, nil, err
 	}
 	bindings := make([]SupervisedMediaBinding, 0, len(list))
+	checks := make(map[int64]func(context.Context) error, len(list))
 	for _, camera := range list {
-		bindings = append(bindings, transport.binding(repo, camera, sources[camera.CameraID]))
+		src := sources[camera.CameraID]
+		bindings = append(bindings, transport.binding(repo, camera, src))
+		checks[camera.CameraID] = func(ctx context.Context) error {
+			return repo.RevalidateStandaloneSource(ctx, camera, src)
+		}
 	}
-	return NewWithAccountsAndSupervisedMediaWorkers(version, repo, config, media, bindings)
+	return newSupervisedMediaWorkers(version, repo, config, media, bindings, checks)
 }
 
 func (t StandaloneMediaTransport) binding(repo store.Store, camera store.StandaloneCamera, src store.CameraStreamSource) SupervisedMediaBinding {
@@ -61,4 +68,40 @@ func (t StandaloneMediaTransport) binding(repo store.Store, camera store.Standal
 		},
 		Launcher: func(ctx context.Context) (*exec.Cmd, error) { return t.Launcher(ctx, camera) },
 	}}
+}
+
+// One outstanding check per lease, including while there are no viewers. Each
+// check uses its own short-lived store transaction. Fail closed even on a
+// transient outage: only fresh operator wiring can authorize a replacement.
+func monitorSource(attempt context.Context, check func(context.Context) error, revoke context.CancelCauseFunc, release func() error) func() error {
+	ctx, cancel := context.WithCancel(attempt)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			probe, stop := context.WithTimeout(ctx, 2*time.Second)
+			err := check(probe)
+			failed := err != nil || probe.Err() != nil
+			stop()
+			if ctx.Err() != nil {
+				return
+			}
+			if failed {
+				revoke(workersupervisor.ErrBinding)
+				return
+			}
+		}
+	}()
+	return func() error {
+		cancel()
+		<-done
+		return release()
+	}
 }
