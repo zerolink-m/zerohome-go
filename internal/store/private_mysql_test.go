@@ -22,10 +22,7 @@ func TestPrivateMySQL(t *testing.T) {
 		mysqlExec(t, server.Admin, `CREATE DATABASE direct_grants CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`)
 		t.Setenv("ZEROHOME_TEST_MYSQL_DSN", server.DSN+"direct_grants")
 		t.Setenv("ZEROHOME_CLUSTER_TEST_MYSQL_DSN", server.DSN+"direct_grants")
-		t.Run("camera", TestCameraReadMySQL)
-		t.Run("motion", TestMotionReadMySQL)
 		t.Run("motion_write", TestPersistMotionDetectionMySQL)
-		t.Run("push", TestPushSettingsMySQL)
 		t.Run("cluster", TestClusterReadMySQL)
 	})
 	for _, tc := range []struct {
@@ -42,6 +39,10 @@ func TestPrivateMySQL(t *testing.T) {
 		{"user_delete", testDeleteUserMySQL},
 		{"user_grant_email", testUserGrantEmailMySQL},
 		{"invitation_write", testInvitationWriteMySQL},
+		{"camera_read", testCameraReadMySQL},
+		{"motion_read", testMotionReadMySQL},
+		{"push_settings", testPushSettingsMySQL},
+		{"invitation_read", testInvitationReadMySQL},
 		{"switch_read", testSwitchReadsMySQL},
 		{"notification_delivery", testNotificationDeliveryMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},

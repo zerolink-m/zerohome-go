@@ -80,6 +80,10 @@ func TestInvitationReadMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testInvitationReadMySQL(t, ctx, db)
+}
+
+func testInvitationReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
 		`CREATE TEMPORARY TABLE users (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`,
@@ -97,8 +101,8 @@ func TestInvitationReadMySQL(t *testing.T) {
 			(4,'connections',42,'someone@example.test',2,2,'pending',14,NULL),
 			(5,'cams',42,'guest@example.test',2,2,'pending',15,NULL),
 			(6,'switches',42,'guést@example.test',2,NULL,'pending',16,NULL),
-			(7,'switches',42,'someone@example.test',2,2,'pending',17,NULL),
-			(8,'connections',43,'someone@example.test',2,NULL,'pending',18,NULL),
+			(7,'switches',42,'guest@example.test',2,2,'pending',17,NULL),
+			(8,'connections',43,'guest@example.test',2,2,'pending',18,NULL),
 			(9,'connections',44,'old@example.test',2,1,'pending',19,NULL),
 			(10,'cams',42,'admin@example.test',2,3,'pending',20,NULL),
 			(11,'cams',42,'İ@example.test',2,NULL,'pending',21,NULL),
@@ -161,6 +165,16 @@ func TestInvitationReadMySQL(t *testing.T) {
 	rows, total, err = s.ListInvitations(ctx, guest, q, false)
 	if err != nil || total != 1 || rows == nil || len(rows) != 0 {
 		t.Fatalf("empty scoped filtered page with literal wildcards: %v/%d, %v", idsOf(rows), total, err)
+	}
+	// The same pending invitations become visible when bound to the caller,
+	// even if the invitation email subsequently goes stale.
+	mysqlExec(t, db, `UPDATE invitations SET recipient_id=1, email='old@example.test' WHERE id IN (5,7,8)`)
+	rows, total, err = s.ListInvitations(ctx, guest, RuntimeQuery{Limit: 25, Sort: idSort}, true)
+	if err != nil || total != 5 || !slices.Equal(idsOf(rows), []int64{9, 8, 7, 5, 3}) {
+		t.Fatalf("bound pending invitations: %v/%d, %v", idsOf(rows), total, err)
+	}
+	if got, err := s.GetInvitations(ctx, guest, []int64{5, 7, 8}); err != nil || !slices.Equal(idsOf(got), []int64{5, 7, 8}) {
+		t.Fatalf("bound invitations: %v, %v", idsOf(got), err)
 	}
 	missing := Principal{UserID: 99, Role: "admin"}
 	if _, _, err := s.ListInvitations(ctx, missing, RuntimeQuery{Limit: 25}, false); !errors.Is(err, ErrUserNotFound) {
