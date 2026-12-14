@@ -16,4 +16,4 @@ go test ./cmd/zerohome
 go test -tags staging_media,staging_cluster ./cmd/zerohome
 ```
 
-The Tuya CLI tests inject synthetic exchanges. They do not verify a live MySQL installation, DNS, a TLS handshake or provider access.
+On Linux, run `ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -race -count=1 -run '^TestTuya' ./cmd/zerohome` to include a disposable MySQL 8 instance. The helper verifies socket-only operation and a fresh data directory. The test uses a schema subset, synthetic sessions and sealed fixture credentials, not an operator DSN. It exercises the configured HTTP handler in memory, including owner-only sync, key rejection, inventory writes and ordinary connection reads. All provider exchanges are injected; DNS, TLS handshakes and live provider access are not tested.
