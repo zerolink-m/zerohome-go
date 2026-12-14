@@ -102,7 +102,11 @@ func (s *server) readMotionPhoto(r *http.Request, repo motionPhotoRepository, ra
 	if ref.Key != "" {
 		// A malformed, missing, or unavailable object must not fall through to
 		// the legacy filename, and its key is never used in response headers.
-		if s.motionPhotoStore != nil {
+		if reader, ok := s.motionPhotoStore.(interface {
+			GetScopedContext(context.Context, int64, string) ([]byte, error)
+		}); ok {
+			photo.Data, err = reader.GetScopedContext(ctx, ref.CameraID, ref.Key)
+		} else if s.motionPhotoStore != nil {
 			photo.Data, err = s.motionPhotoStore.GetScoped(ref.CameraID, ref.Key)
 		}
 	} else if s.motionPhotoLegacyStore != nil {

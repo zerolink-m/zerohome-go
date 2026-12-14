@@ -226,6 +226,40 @@ type motionPhotoTransport func(*http.Request) (*http.Response, error)
 
 func (f motionPhotoTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestMotionPhotoS3ClientCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	called := false
+	transport := motionPhotoTransport(func(r *http.Request) (*http.Response, error) {
+		called = true
+		cancel()
+		if !errors.Is(r.Context().Err(), context.Canceled) {
+			t.Error("client disconnect did not cancel S3 request")
+		}
+		return nil, context.Canceled
+	})
+	remote, err := motionstore.OpenS3("https://storage.invalid", "photos", "fixture", "secret", "", 32, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := &stubMotionPhoto{
+		accountRepository: &stubAccounts{},
+		stubMotionReads:   stubMotionReads{stubSessions: stubSessions{p: store.Principal{UserID: 2}}},
+		ref:               store.MotionPhotoReference{CameraID: 3, Key: "motion/3/object.jpg"},
+	}
+	h, err := NewWithAccountsAndMedia("", repo, AuthConfig{}, MediaConfig{MotionPhotoStore: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/motion_events/10/photo", nil)
+	r.Header.Set("Authorization", "Bearer example")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if !called || w.Code == http.StatusOK {
+		t.Fatalf("called=%v status=%d", called, w.Code)
+	}
+}
+
 func TestMotionPhotoScopedS3(t *testing.T) {
 	const data = "\xff\xd8fixture"
 	requests := 0
