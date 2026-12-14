@@ -11,9 +11,9 @@ import (
 func TestCameraRecordingDirectory(t *testing.T) {
 	const selectDirectory = `SELECT cam.connection_resource_id, cam.record, cam.record_type, cam.record_metadata` + cameraAvailable + ` AND cam.id = ?`
 	const directGrant = ` AND (cam.owner = ? OR (cam.enabled = 1 AND EXISTS (
- SELECT 1 FROM invitations AS inv JOIN users AS recipient ON recipient.id = ?
- WHERE inv.status = 'accepted' AND inv.device_type = 'cams' AND inv.device_id = cam.id
- AND CAST(LOWER(recipient.email) AS BINARY) = CAST(LOWER(inv.email) AS BINARY)
+ SELECT 1 FROM invitations AS i JOIN users AS u ON u.id = ?
+ WHERE i.status = 'accepted' AND i.device_type = 'cams' AND i.device_id = cam.id
+ AND (i.recipient_id IS NULL OR i.recipient_id = u.id) AND CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)
 )))`
 	const id int64 = 7
 	const path = "/operator-root/persisted/cam-7"

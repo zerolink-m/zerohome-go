@@ -104,6 +104,10 @@ func TestNotificationDeliveryMySQL(t *testing.T) {
 		t.Fatal("open scratch schema")
 	}
 	defer db.Close()
+	testNotificationDeliveryMySQL(t, ctx, db)
+}
+
+func testNotificationDeliveryMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	s := Store{DB: db}
 	exec := func(statement string, args ...any) {
 		t.Helper()
@@ -135,10 +139,10 @@ func TestNotificationDeliveryMySQL(t *testing.T) {
 		`INSERT INTO cams VALUES (10, 1, 0), (11, 1, 1)`,
 		`INSERT INTO switches VALUES (10, 1, 0)`,
 		`INSERT INTO users VALUES (1,'user','owner@example.invalid'),(2,'user','direct@example.invalid'),
-			(3,'admin','admin@example.invalid'),(4,'user','conn@example.invalid'),(5,'user','match@example.invalid')`,
+			(3,'admin','admin@example.invalid'),(4,'user','conn@example.invalid'),(5,'user','match@example.invalid'),(6,'user','wrong@example.invalid')`,
 		`INSERT INTO invitations VALUES ('cams',10,'accepted','DIRECT@example.invalid',NULL),
 			('connections',10,'accepted','conn@example.invalid',4),('cams',10,'accepted','mátch@example.invalid',5),
-			('cams',10,'pending','conn@example.invalid',4),('switches',10,'accepted','direct@example.invalid',2)`,
+			('cams',10,'accepted','wrong@example.invalid',1),('cams',10,'pending','conn@example.invalid',4),('switches',10,'accepted','direct@example.invalid',2)`,
 		`INSERT INTO notification_jobs VALUES (1,'manual','cams',10,'synthetic',NULL,NULL,'sending',UNIX_TIMESTAMP()+120,'Node',3),
 			(2,'motion','cams',10,'motion fixture','motion/10/event.jpg',NULL,'sending',UNIX_TIMESTAMP()+120,'Node',3),
 			(3,'switch','switches',10,'switch fixture',NULL,JSON_OBJECT('filter','notify_state_change'),'sending',UNIX_TIMESTAMP()+120,'Node',3)`,

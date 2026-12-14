@@ -67,7 +67,7 @@ func TestMotionReadMySQL(t *testing.T) {
 			(4,1,'camera',0),(5,1,'switch',1),(6,3,'camera',1),(7,1,'camera',0)`,
 		`INSERT INTO cams VALUES (1,1,0,NULL),(2,1,1,NULL),(3,1,1,1),(4,1,0,2),(5,1,1,3),(6,1,1,4),
 			(7,1,1,5),(8,1,1,6),(9,1,1,NULL),(10,1,0,7),(11,1,1,NULL),(13,1,1,NULL),(14,1,1,NULL),(15,1,0,NULL),(16,1,0,NULL)`,
-		`INSERT INTO invitations VALUES ('cams',1,'accepted','guest@example.test',3),('cams',2,'pending','guest@example.test',2),
+		`INSERT INTO invitations VALUES ('cams',1,'accepted','guest@example.test',NULL),('cams',13,'accepted','guest@example.test',3),('cams',2,'pending','guest@example.test',2),
 			('connections',1,'accepted','unrelated@example.test',2),('connections',1,'accepted','stranger@example.test',NULL),
 			('connections',2,'accepted','guest@example.test',2),('connections',3,'accepted','guest@example.test',2),
 			('cams',9,'accepted','other@example.test',2),('cams',10,'accepted','guest@example.test',2),
@@ -91,7 +91,7 @@ func TestMotionReadMySQL(t *testing.T) {
 		id   int64
 		want error
 	}{
-		{"disabled direct by current email, not recipient id", guest, 1, nil},
+		{"disabled legacy direct by current email", guest, 1, nil},
 		{"pending direct", guest, 2, ErrForbidden},
 		{"connection accepted by recipient id", guest, 3, nil},
 		{"connection email alone", stranger, 3, ErrForbidden},
@@ -106,6 +106,7 @@ func TestMotionReadMySQL(t *testing.T) {
 		{"missing camera", guest, 12, ErrCameraNotFound},
 		{"owner of unavailable camera", owner, 6, nil},
 		{"admin reads disabled camera", admin, 4, nil},
+		{"direct email with wrong recipient", guest, 13, ErrForbidden},
 		{"stranger", stranger, 13, ErrForbidden},
 		{"Unicode distinct lowercased email", Principal{UserID: 4}, 15, ErrForbidden},
 		{"Unicode matching lowercased email", Principal{UserID: 4}, 16, nil},

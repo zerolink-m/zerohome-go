@@ -37,6 +37,11 @@ type Invitation struct {
 	UpdatedAt  *int64 `json:"updated_at"`
 }
 
+// Direct device grants require current email equality even for a bound account.
+// Only legacy NULL grants may rely on email alone; guardDirectGrantEmail
+// prevents account writes from transferring those grants. Connections use ID only.
+const directRecipientMatch = `(i.recipient_id IS NULL OR i.recipient_id = u.id) AND CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)`
+
 const invitationProjection = `SELECT i.id, i.device_type, i.device_id, i.email, i.invited_by, i.status, i.invited_at, i.responded_at`
 const invitationFrom = ` FROM invitations AS i WHERE `
 const invitationOwned = `i.device_type = 'connections' AND EXISTS (SELECT 1 FROM connections AS c WHERE c.id = i.device_id AND c.uid = ?)`

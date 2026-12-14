@@ -28,8 +28,8 @@ type CameraPatch struct {
 // Unlike camera read routes, pinned PATCH grants visibility only to owners,
 // admins and direct invitees. Invitees still cannot manage the camera.
 const cameraPatchGrant = ` AND (cam.owner = ? OR (cam.enabled = 1 AND EXISTS (
- SELECT 1 FROM invitations AS inv JOIN users AS recipient ON CAST(LOWER(recipient.email) AS BINARY) = CAST(LOWER(inv.email) AS BINARY)
- WHERE inv.status = 'accepted' AND inv.device_type = 'cams' AND inv.device_id = cam.id AND recipient.id = ?
+ SELECT 1 FROM invitations AS i JOIN users AS u ON ` + directRecipientMatch + `
+ WHERE i.status = 'accepted' AND i.device_type = 'cams' AND i.device_id = cam.id AND u.id = ?
 )))`
 
 // PatchCamera locks the camera through authorization, update and projection.

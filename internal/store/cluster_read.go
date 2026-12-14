@@ -352,8 +352,7 @@ func clusterSecondsBetween(later, earlier int64) int64 {
 const clusterIngestIDs = `SELECT id FROM cams WHERE enabled = 1 AND connection_resource_id IS NULL
 	AND LENGTH(address) > 0 ORDER BY id`
 
-// Equivalent to motion_lifecycle.select_cams and eligible_preferences. Accepted
-// invitations are matched by email (not recipient_id), as in the worker.
+// Use the same direct invitation check as motion detection persistence.
 const clusterMotionIDs = `SELECT c.id FROM cams AS c JOIN users AS o ON o.id = c.owner
 	WHERE c.enabled = 1 AND c.connection_resource_id IS NULL AND c.motion_paused IS FALSE
 	AND o.motion_detection_allowed = 1 AND EXISTS (
@@ -361,7 +360,7 @@ const clusterMotionIDs = `SELECT c.id FROM cams AS c JOIN users AS o ON o.id = c
 		WHERE p.device_type = 'cams' AND p.device_id = c.id AND p.motion_detection_enabled = 1
 		AND (u.id = c.owner OR u.role = 'admin' OR EXISTS (
 			SELECT 1 FROM invitations AS i WHERE i.device_type = 'cams' AND i.device_id = c.id
-			AND i.status = 'accepted' AND CAST(LOWER(i.email) AS BINARY) = CAST(LOWER(u.email) AS BINARY)
+			AND i.status = 'accepted' AND ` + directRecipientMatch + `
 		))
 	) ORDER BY c.id`
 

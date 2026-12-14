@@ -18,6 +18,16 @@ func TestPrivateMySQL(t *testing.T) {
 		t.Setenv("ZEROHOME_LEASE_TEST_MYSQL_DSN", server.DSN)
 		TestClusterLeaseMySQL(t)
 	})
+	t.Run("direct_grants", func(t *testing.T) {
+		mysqlExec(t, server.Admin, `CREATE DATABASE direct_grants CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci`)
+		t.Setenv("ZEROHOME_TEST_MYSQL_DSN", server.DSN+"direct_grants")
+		t.Setenv("ZEROHOME_CLUSTER_TEST_MYSQL_DSN", server.DSN+"direct_grants")
+		t.Run("camera", TestCameraReadMySQL)
+		t.Run("motion", TestMotionReadMySQL)
+		t.Run("motion_write", TestPersistMotionDetectionMySQL)
+		t.Run("push", TestPushSettingsMySQL)
+		t.Run("cluster", TestClusterReadMySQL)
+	})
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T, context.Context, *sql.DB)
@@ -32,6 +42,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"user_grant_email", testUserGrantEmailMySQL},
 		{"invitation_write", testInvitationWriteMySQL},
 		{"switch_read", testSwitchReadsMySQL},
+		{"notification_delivery", testNotificationDeliveryMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
 		{"tuya_events", testTuyaEventsMySQL},
 		{"tuya_local_refresh", testTuyaLocalRefreshMySQL},
@@ -79,7 +90,7 @@ func testCameraPatchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 		last_watched BIGINT, last_watched_by INT, updated_at BIGINT DEFAULT 20, added_at BIGINT DEFAULT 10)`)
 	mysqlExec(t, db, `INSERT INTO cams (id,owner,connection_resource_id,name) VALUES
 		(1,1,NULL,'first'),(2,1,NULL,'second'),(3,1,4,'imported'),(4,4,NULL,'invited'),(5,4,NULL,'hidden')`)
-	mysqlExec(t, db, `INSERT INTO invitations VALUES (8,'cams',4,'OWNER@example.invalid','accepted',1)`)
+	mysqlExec(t, db, `INSERT INTO invitations VALUES (8,'cams',4,'OWNER@example.invalid','accepted',1), (10,'cams',5,'owner@example.invalid','accepted',2)`)
 	s := Store{DB: db}
 	owner := Principal{UserID: 1, Role: "user"}
 	name := "new name"

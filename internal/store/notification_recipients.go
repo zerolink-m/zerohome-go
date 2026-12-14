@@ -222,8 +222,7 @@ func readNotificationMotionEvent(ctx context.Context, tx *sql.Tx, cameraID int64
 }
 
 // Prefer the current preferences and visibility over the queued ID snapshot.
-// A direct accepted invitation is tied to the user's current email, not to
-// recipient_id or to a connection grant. As upstream, delivery does not use
+// Connection grants do not qualify. As upstream, delivery does not use
 // device enabled/disabled as a visibility grant (e.g. an offline alert).
 func readNotificationRecipients(ctx context.Context, tx *sql.Tx, job NotificationDeliveryJob, userID int64, motionIDs []int64,
 	object, filter string, event *notificationMotionEvent) ([]int64, error) {
@@ -233,7 +232,7 @@ JOIN users AS u ON u.id > 0
 LEFT JOIN push_settings AS p ON p.user_id = u.id AND p.device_type = ? AND p.device_id = d.id
 WHERE d.id = ? AND (u.id = d.owner OR EXISTS (
     SELECT 1 FROM invitations AS i WHERE i.device_type = ? AND i.device_id = d.id
-      AND CAST(i.status AS BINARY) = 'accepted' AND CAST(LOWER(i.email) AS BINARY) = CAST(LOWER(u.email) AS BINARY)
+      AND CAST(i.status AS BINARY) = 'accepted' AND ` + directRecipientMatch + `
   ) OR (u.role = 'admin' AND p.enabled = 1))`
 	args := []any{job.DeviceType, job.DeviceID, job.DeviceType}
 	if job.Kind == "motion" {

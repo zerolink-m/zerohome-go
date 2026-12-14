@@ -58,7 +58,7 @@ func TestSwitchVisibilityPredicates(t *testing.T) {
 	for _, required := range []string{
 		"sw.control_protocol IS NULL", "sw.control_protocol <> 'ufanet-smart-home'", "cr.connection_id = sw.connection_id", "cr.external_id = sw.external_id",
 		"cr.resource_type = 'skud'", "cr.available = 1", "JSON_TYPE(JSON_EXTRACT(cr.capabilities, '$.open')) = 'BOOLEAN'", "JSON_UNQUOTE(JSON_EXTRACT(cr.capabilities, '$.open')) = 'true'",
-		"sw.owner = ? OR (sw.enabled = 1 AND", "CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)", "i.device_type = 'switches' AND i.device_id = sw.id AND i.status = 'accepted' AND u.id = ?",
+		"sw.owner = ? OR (sw.enabled = 1 AND", "(i.recipient_id IS NULL OR i.recipient_id = u.id) AND CAST(LOWER(u.email) AS BINARY) = CAST(LOWER(i.email) AS BINARY)", "i.device_type = 'switches' AND i.device_id = sw.id AND i.status = 'accepted' AND u.id = ?",
 		"sw.added_by = 'auto'", "i.device_type = 'connections' AND i.device_id = c.id", "c.id = sw.connection_id AND c.uid = sw.owner AND c.enabled = 1", "i.status = 'accepted' AND i.recipient_id = ?",
 	} {
 		if !strings.Contains(visible, required) {
@@ -168,10 +168,11 @@ func setupSwitchMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 		`INSERT INTO users VALUES (1,'owner@example.invalid'),(2,'guest@example.invalid'),(3,'admin@example.invalid'),(4,'unrelated@example.invalid')`,
 		`INSERT INTO connections VALUES (20,1,1),(21,1,0),(22,4,1)`,
 		`INSERT INTO invitations VALUES
-			(1,'switches',10,'GUEST@example.invalid','accepted',4), (2,'switches',11,'guest@example.invalid','accepted',2),
+			(1,'switches',10,'GUEST@example.invalid','accepted',NULL), (2,'switches',11,'guest@example.invalid','accepted',2),
 			(3,'switches',12,'guest@example.invalid','pending',2), (4,'connections',20,'old-guest@example.invalid','accepted',2),
 			(5,'connections',21,'guest@example.invalid','accepted',2), (6,'connections',22,'guest@example.invalid','accepted',2),
-			(7,'switches',13,'unrelated@example.invalid','accepted',2)`,
+			(7,'switches',13,'unrelated@example.invalid','accepted',2),
+			(9,'switches',50,'guest@example.invalid','accepted',1)`,
 		`INSERT INTO connection_resources VALUES
 			(1,20,'door','skud',1,'{"open":true}'), (2,20,'gone','skud',0,'{"open":true}'),
 			(3,20,'not-open','skud',1,'{"open":false}'), (4,20,'camera','camera',1,'{"open":true}'),

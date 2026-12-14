@@ -86,7 +86,7 @@ const (
 	pushSwitchOwnerSQL = `SELECT owner FROM switches WHERE id = ? FOR UPDATE`
 	pushInvitationSQL  = `SELECT EXISTS (SELECT 1 FROM invitations AS i JOIN users AS u ON u.id = ?
 		WHERE i.device_type = ? AND i.device_id = ? AND i.status = 'accepted'
-		AND CAST(LOWER(i.email) AS BINARY) = CAST(LOWER(u.email) AS BINARY))`
+		AND ` + directRecipientMatch + `)`
 	pushSettingsKeySQL    = ` WHERE user_id = ? AND device_type = ? AND device_id = ?`
 	selectPushSettingsSQL = `SELECT id, user_id, device_type, device_id, enabled, motion_detection_enabled,
 		motion_min_confidence, motion_min_object_size, motion_detect_person, motion_detect_dog, motion_detect_cat,
@@ -130,8 +130,7 @@ func (s Store) GetOrPatchPushSettings(ctx context.Context, p Principal, deviceTy
 	defer tx.Rollback()
 
 	// Do not use the metadata-read visibility rules here: accepted direct
-	// invitations match the user's current email even for a disabled device.
-	// Connection invitations and recipient IDs do not grant access here.
+	// invitations apply even to disabled devices. Connection grants do not.
 	var owner int64
 	err = tx.QueryRowContext(ctx, ownerSQL, deviceID).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -126,7 +126,7 @@ func (s Store) insertUsers(ctx context.Context, inputs []NewUser, results []User
 	return nil
 }
 
-// Direct camera and switch readers still authorize by email, even when an
+// Direct camera and switch readers require matching email, even when an
 // invitation has a recipient_id. Neither release nor claim such an address;
 // a legacy NULL cannot safely be attributed to the next account. Connection
 // grants follow recipient_id instead. Never rewrite an existing invitation.
