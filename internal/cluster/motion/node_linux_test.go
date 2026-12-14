@@ -3,12 +3,14 @@ package motion
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/cluster/runtime"
 	"github.com/zerolink-m/zerohome-go/internal/cluster/worker"
+	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
 	"github.com/zerolink-m/zerohome-go/internal/motion"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -28,6 +30,88 @@ func (d pendingDetector) Detect(ctx context.Context, frame motion.Frame) ([]moti
 		<-ctx.Done()
 	}
 	return objects, err
+}
+
+func TestMotionPhotoBeforeRenewalMySQL(t *testing.T) {
+	db, exec := privateMotionMySQL(t)
+	repo := store.Store{DB: db}
+	root := t.TempDir()
+	photos, err := motionstore.Open(root, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer photos.Close()
+	write, err := LocalPhotoWriter(repo, photos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := worker.New(store.ClusterLeaseDBClock{Store: repo}, worker.Config{
+		NodeID: "node", TTL: 30 * time.Second, RenewInterval: 10 * time.Second, StopTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	started := make(chan context.Context, 1)
+	done := make(chan struct{})
+	var result error
+	go func() {
+		defer close(done)
+		result = runner.Run(ctx, worker.Key{Function: "motion", ResourceID: 7}, worker.Hooks{
+			Start: func(work context.Context, _ store.ClusterLease) error { started <- work; return nil },
+			Stop:  func(context.Context, store.ClusterLease) error { return nil },
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Error("worker did not exit")
+		}
+	}()
+	var work context.Context
+	select {
+	case work = <-started:
+	case <-done:
+		t.Fatalf("early worker exit: %v", result)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	lease, ok := worker.CurrentLease(work)
+	if !ok {
+		t.Fatal("missing worker lease")
+	}
+	d := store.MotionDetection{DetectedAt: 1, ObjectType: "person", Confidence: .9, ObjectSize: .2, Width: 200, Height: 200}
+	frame := motion.Frame{Width: 640, Height: 360, Pixels: make([]byte, 640*360*3)}
+	// Change one field at a time while the local grant is still valid.
+	const key = " WHERE `function`='motion' AND resource_id=7"
+	for _, change := range []string{"owner_node_id='NODE'", "holder='other'", "generation=generation+1", "expires_at=UNIX_TIMESTAMP()", "owner_node_id='peer',holder='replacement',generation=generation+1"} {
+		if _, err := db.ExecContext(ctx, "UPDATE assignments SET owner_node_id=?,holder=?,generation=?,expires_at=?"+key, lease.OwnerNodeID, lease.Holder, lease.Generation, lease.ExpiresAt); err != nil {
+			t.Fatal(err)
+		}
+		exec("UPDATE assignments SET " + change + key)
+		out, err := write(work, 7, d, frame)
+		if current, ok := worker.CurrentLease(work); !ok || current != lease || !errors.Is(err, worker.ErrFenced) || out != (store.MotionWriteResult{}) {
+			t.Fatalf("%s: current=%+v out=%+v err=%v", change, current, out, err)
+		}
+	}
+	var events, jobs int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM motion_events), (SELECT COUNT(*) FROM notification_jobs)`).Scan(&events, &jobs); err != nil || events != 0 || jobs != 0 {
+		t.Fatalf("events=%d jobs=%d err=%v", events, jobs, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("photo output=%v err=%v", entries, err)
+	}
+	cancel()
+	select {
+	case <-done:
+		if !errors.Is(result, worker.ErrLeaseLost) {
+			t.Fatalf("stale release: %v", result)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("worker did not stop")
+	}
 }
 
 func TestRunNodeMotionMySQL(t *testing.T) {
@@ -62,7 +146,8 @@ func TestRunNodeMotionMySQL(t *testing.T) {
 			writes := 0
 			cfg.WriteFrame = func(ctx context.Context, id int64, d store.MotionDetection, _ motion.Frame) (store.MotionWriteResult, error) {
 				writes++
-				return repo.PersistMotionDetection(ctx, id, d)
+				lease, _ := worker.CurrentLease(ctx)
+				return repo.PersistLeasedMotionDetection(ctx, id, d, lease)
 			}
 			var manager motion.Manager
 			factory, err := NewFactory(node.NodeID, &manager, map[int64]motion.Config{7: cfg, 8: cfg, 9: cfg})

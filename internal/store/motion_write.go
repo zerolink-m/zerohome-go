@@ -76,6 +76,19 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?)`
 // uploading, but this method does not handle bytes or finalize the photo state.
 // It does not activate a worker or dispatch notifications.
 func (s Store) PersistMotionDetection(ctx context.Context, cameraID int64, d MotionDetection) (MotionWriteResult, error) {
+	return s.persistMotionDetection(ctx, cameraID, d, nil)
+}
+
+// PersistLeasedMotionDetection additionally fences the event and notification
+// job against changes to the camera's motion assignment until commit.
+func (s Store) PersistLeasedMotionDetection(ctx context.Context, cameraID int64, d MotionDetection, lease ClusterLease) (MotionWriteResult, error) {
+	if lease.Function != "motion" || lease.ResourceID != cameraID || !validClusterLeaseToken(lease) {
+		return MotionWriteResult{}, ErrInvalidClusterLease
+	}
+	return s.persistMotionDetection(ctx, cameraID, d, &lease)
+}
+
+func (s Store) persistMotionDetection(ctx context.Context, cameraID int64, d MotionDetection, lease *ClusterLease) (MotionWriteResult, error) {
 	var zero MotionWriteResult
 	objectName, symbol, ok := motionObject(d.ObjectType)
 	if !ok || !validMotionDetection(cameraID, d) {
@@ -124,6 +137,24 @@ func (s Store) PersistMotionDetection(ctx context.Context, cameraID int64, d Mot
 	var plate any
 	if d.LicensePlate != "" {
 		plate = d.LicensePlate
+	}
+	if lease != nil {
+		row, err := lockClusterLeaseRow(ctx, tx, lease.Function, cameraID)
+		if err != nil {
+			return zero, motionWriteError(ctx)
+		}
+		if !row.matches(*lease) {
+			return zero, ErrInvalidClusterLease
+		}
+		// Sample after all lock waits. Renewals may have extended the row
+		// since the worker captured its token; only the DB expiry matters.
+		now, err := readClusterLeaseDBTime(ctx, tx)
+		if err != nil {
+			return zero, motionWriteError(ctx)
+		}
+		if row.expiresAt <= now {
+			return zero, ErrInvalidClusterLease
+		}
 	}
 	event, err := tx.ExecContext(ctx, insertMotionEvent, cameraID, d.DetectedAt, d.ObjectType, d.Confidence,
 		d.ObjectSize, plate, filename, key, d.X, d.Y, d.Width, d.Height, string(idsJSON))

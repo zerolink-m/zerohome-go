@@ -55,7 +55,9 @@ func TestLiveMotionPhotosMySQL(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/ffmpeg"); os.IsNotExist(err) {
 		t.Skip(err)
 	}
-	db, _ := privateMotionMySQL(t)
+	db, exec := privateMotionMySQL(t)
+	// Mirror the controlled runner's token at the SQL write boundary.
+	exec("INSERT INTO assignments (`function`,resource_id,owner_node_id,holder,generation,expires_at) VALUES ('motion',7,'node','live-probe',42,UNIX_TIMESTAMP()+120)")
 	root := t.TempDir()
 	local, err := motionstore.Open(root, 1<<20)
 	if err != nil {

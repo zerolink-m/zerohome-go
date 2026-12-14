@@ -12,9 +12,22 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
+type leasedPhotoStore struct {
+	store.Store
+	lease store.ClusterLease
+}
+
+func (s leasedPhotoStore) PersistMotionDetection(ctx context.Context, id int64, d store.MotionDetection) (store.MotionWriteResult, error) {
+	out, err := s.PersistLeasedMotionDetection(ctx, id, d, s.lease)
+	if err == store.ErrInvalidClusterLease {
+		return out, worker.ErrFenced
+	}
+	return out, err
+}
+
 // LocalPhotoWriter adapts motionframes' packed BGR24 output to SavePhoto.
-// Install it as Config.WriteFrame on a leased motion worker. The lease check
-// is local to the worker, not a transactional fence against a remote takeover.
+// Install it as Config.WriteFrame on a leased motion worker. Event and job
+// creation lock the SQL assignment; photo storage follows that commit.
 func LocalPhotoWriter(db store.Store, photos *motionstore.Local) (motion.FrameWriter, error) {
 	if db.DB == nil || photos == nil {
 		return nil, motion.ErrInvalidPhotoUpload
@@ -41,7 +54,7 @@ func LocalPhotoWriter(db store.Store, photos *motionstore.Local) (motion.FrameWr
 		if err := checkGrant(ctx, lease); err != nil {
 			return store.MotionWriteResult{}, err
 		}
-		out, _, err := motion.SavePhoto(ctx, db, photos, id, d, buf.Bytes())
+		out, _, err := motion.SavePhoto(ctx, leasedPhotoStore{db, lease}, photos, id, d, buf.Bytes())
 		return out, err
 	}, nil
 }
