@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/zerolink-m/zerohome-go/internal/httpapi"
+	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
+	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
+	"github.com/zerolink-m/zerohome-go/internal/store"
+)
+
+// ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -count=1 -run '^TestMediaProcess$' ./cmd/zerohome
+// The checked-in schema subset has no alembic_version. Exercise run's actual
+// refusal separately from delivery through the ordinary CLI worker adapter.
+func TestMediaProcess(t *testing.T) {
+	if mode := os.Getenv("ZH_TEST_MEDIA_CHILD"); mode != "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := mysql.NewConfig()
+		cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "unix", filepath.Join(dir, "s"), "media_fixture"
+		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source") {
+			t.Fatal("expected private media fixture")
+		}
+		if mode == "startup" {
+			if err := run(); err == nil || err.Error() != "MySQL is unavailable or does not have the expected Alembic revision "+supportedRevision {
+				t.Fatalf("expected revision refusal after media readiness, got %v", err)
+			}
+			return
+		}
+		mediaHandlerChild(t, mode)
+		return
+	}
+	binary := os.Getenv("ZEROHOME_STORE_TEST_MYSQLD")
+	if binary == "" {
+		t.Skip("set ZEROHOME_STORE_TEST_MYSQLD to the absolute path of a local MySQL 8 server")
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("expected absolute mysqld path")
+	}
+	dir := t.TempDir()
+	dsn := mediaFixtureDB(t, binary, dir)
+	for _, mode := range []string{"startup", "EOF", "source"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMediaProcess$")
+			cmd.Dir = dir
+			cmd.Env = []string{"HOST=127.0.0.1", "PORT=0", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_MEDIA_CAMERA_ID=42",
+				"ZEROHOME_MYSQL_DSN=" + dsn, "ZH_TEST_MEDIA_CHILD=" + mode, "GOMAXPROCS=2"}
+			cmd.ExtraFiles = []*os.File{r}
+			cmd.Stderr = os.Stderr
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				cancel()
+				if cmd.ProcessState == nil {
+					_ = cmd.Wait()
+				}
+			}()
+			r.Close()
+			src := store.CameraStreamSource{Address: "127.0.0.1", Port: 554, Path: "/live", Username: "user", Password: "fixture-only"}
+			writer, err := workerpipe.NewPipeWriter(ctx, w, time.Second, 42, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rec := range mediaRecords() {
+				if err := writer.Write(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scan := bufio.NewScanner(out)
+			for scan.Scan() {
+				if scan.Text() == "close worker" && mode == "EOF" {
+					w.Close()
+				} else {
+					t.Log(scan.Text())
+				}
+			}
+			if err := scan.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func mediaFixtureDB(t *testing.T, binary, dir string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	data, socket := filepath.Join(dir, "data"), filepath.Join(dir, "s")
+	args := []string{"--no-defaults", "--persisted-globals-load=OFF", "--skip-networking", "--mysqlx=OFF", "--skip-log-bin", "--skip-name-resolve",
+		"--secure-file-priv=NULL", "--local-infile=OFF", "--datadir=" + data, "--tmpdir=" + dir, "--socket=" + socket, "--pid-file=" + filepath.Join(dir, "pid")}
+	if os.Geteuid() == 0 {
+		args = append(args, "--user=root")
+	}
+	init := exec.CommandContext(ctx, binary, append(args, "--initialize-insecure")...)
+	init.Dir, init.Env = dir, []string{"HOME=" + dir}
+	if out, err := init.CombinedOutput(); err != nil {
+		t.Fatalf("initialize mysqld: %v\n%s", err, out)
+	}
+	server := exec.Command(binary, args...)
+	server.Dir, server.Env, server.Stderr = dir, init.Env, os.Stderr
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = server.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = server.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			_ = server.Process.Kill()
+			<-done
+			t.Error("mysqld shutdown timed out")
+		}
+	})
+	cfg := mysql.NewConfig()
+	cfg.User, cfg.Net, cfg.Addr = "root", "unix", socket
+	db, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for db.PingContext(ctx) != nil {
+		select {
+		case <-done:
+			t.Fatal("mysqld exited during startup")
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	var isolated bool
+	if err := db.QueryRowContext(ctx, `SELECT @@skip_networking AND @@socket = ? AND @@datadir = ?`, socket, data+"/").Scan(&isolated); err != nil || !isolated {
+		t.Fatalf("cannot verify private MySQL: %v", err)
+	}
+	execSQL := func(stmt string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQL("CREATE DATABASE media_fixture")
+	execSQL("USE media_fixture")
+	ddl, err := os.ReadFile("../../internal/store/testdata/private_mutations.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stmt := range strings.SplitSeq(string(ddl), ";") {
+		if strings.TrimSpace(stmt) != "" {
+			execSQL(stmt)
+		}
+	}
+	execSQL(`INSERT INTO users (id,name,surname,email,password,role,updated_at,added_at) VALUES (7,'A','B','owner@example.test','','user',1,1)`)
+	execSQL(`INSERT INTO cams (id,owner,enabled,protocol,address,port,path,username,password,updated_at,added_at) VALUES
+		(42,7,1,'rtsp','127.0.0.1',554,'/live','user','fixture-only',1,1),
+		(43,7,1,'rtsp','127.0.0.1',554,'/live','user','fixture-only',1,1)`)
+	cfg.DBName = "media_fixture"
+	return cfg.FormatDSN()
+}
+
+func mediaHandlerChild(t *testing.T, mode string) {
+	id, err := mediaWorkerCamera(os.Environ())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := startMediaWorker(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := pipe.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("mysql", os.Getenv("ZEROHOME_MYSQL_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Keep the exact connection-local sessions fixture from internal/store/auth_test.go.
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `CREATE TEMPORARY TABLE sessions (id INT AUTO_INCREMENT PRIMARY KEY, uid INT NOT NULL, ua VARCHAR(255) NOT NULL,
+		ip VARCHAR(255) NOT NULL, last_login BIGINT NOT NULL, last_seen BIGINT NOT NULL,
+		added_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, token_hash VARCHAR(64) UNIQUE,
+		CHECK (ua <> 'bad UA')) ENGINE=InnoDB`); err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("c", 43)
+	if _, err := db.ExecContext(ctx, `INSERT INTO sessions VALUES (1,7,'fixture-UA','127.0.0.1',1,UNIX_TIMESTAMP(),1,1,SHA2(?,256))`, token); err != nil {
+		t.Fatal(err)
+	}
+	h, err := pipe.newHandler("", store.Store{DB: db}, httpapi.AuthConfig{}, httpapi.MediaConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	client := srv.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	const stream = "/v1/cams/42/stream"
+	get := func(path string, want []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("User-Agent", "fixture-UA")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatal("cacheable media response")
+		}
+		if want == nil {
+			if resp.StatusCode < 400 {
+				t.Fatalf("%s: expected refusal, got %d", path, resp.StatusCode)
+			}
+			return
+		}
+		limit := len(want) + 1
+		if path == stream {
+			limit = len(want) // live response remains open after replay
+		}
+		got, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)))
+		if resp.StatusCode != 200 || err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: status=%d bytes=%d error=%v", path, resp.StatusCode, len(got), err)
+		}
+	}
+	records := mediaRecords()
+	get(stream, append(records[0].MP4, records[1].MP4...))
+	snap := records[2].Snapshot
+	const playlist = "/v1/cams/42/hls/playlist.m3u8"
+	segment := "/v1/cams/42/hls/" + snap.Assets[0].Name
+	get("/v1/cams/43/hls/playlist.m3u8", nil)
+	get(playlist, []byte(snap.Playlist))
+	get(segment, snap.Assets[0].TS)
+	if mode == "EOF" {
+		fmt.Println("close worker")
+	} else {
+		if _, err := db.ExecContext(ctx, `UPDATE cams SET password='rotated' WHERE id=42`); err != nil {
+			t.Fatal(err)
+		}
+		get(segment, nil)
+	}
+	select {
+	case <-pipe.Done():
+	case <-ctx.Done():
+		t.Fatal("worker not fenced")
+	}
+	if mode == "source" {
+		if _, err := db.ExecContext(ctx, `UPDATE cams SET password='fixture-only' WHERE id=42`); err != nil {
+			t.Fatal(err)
+		}
+	} else if pipe.Err() == nil {
+		t.Fatal("unexpected clean EOF")
+	}
+	get(playlist, nil)
+	get(segment, nil)
+	get(stream, nil)
+}
+
+// Synthetic framing vectors from internal/httpapi/media_worker_linux_test.go.
+func mediaRecords() []stagingpipe.Record {
+	box := func(kind string, pieces ...[]byte) []byte {
+		b := append(make([]byte, 4), kind...)
+		for _, p := range pieces {
+			b = append(b, p...)
+		}
+		binary.BigEndian.PutUint32(b, uint32(len(b)))
+		return b
+	}
+	ftyp := box("ftyp", []byte("iso5\x00\x00\x00\x00"))
+	movie := box("moov", box("mvhd", make([]byte, 100)),
+		box("trak", box("tkhd", make([]byte, 4)), box("mdia", box("mdhd", []byte{0}), box("hdlr", []byte{0}), box("minf", []byte{0}))),
+		box("mvex", box("trex", make([]byte, 24))))
+	frag := box("moof", box("mfhd", binary.BigEndian.AppendUint32(make([]byte, 4), 1)), box("traf", box("tfhd", []byte{0, 2, 0, 0, 0, 0, 0, 1}),
+		box("tfdt", make([]byte, 8)), box("trun", []byte{0, 0, 0, 0, 0, 0, 0, 1})))
+	const name = "seg_0_ABCDEFGHIJKLMNOPQRSTUVWXYZ-0.ts"
+	ts := make([]byte, 188)
+	copy(ts, []byte{0x47, 0x40, 0x30, 0x10})
+	return []stagingpipe.Record{
+		{Kind: stagingpipe.Init, MP4: append(ftyp, movie...)},
+		{Kind: stagingpipe.Fragment, MP4: append(frag, box("mdat", []byte{1, 2, 3})...)},
+		{Kind: stagingpipe.HLS, Snapshot: &stagingpipe.Snapshot{
+			Playlist: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.000000,\n" + name + "\n",
+			Assets:   []stagingpipe.Asset{{Name: name, TS: ts}},
+		}},
+	}
+}
