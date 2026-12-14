@@ -171,7 +171,7 @@ func TestNotificationStartupGuards(t *testing.T) {
 			} else {
 				t.Setenv(key, "1")
 			}
-			if err := runWithNotifications(factory); err == nil || err.Error() != "notifications require ordinary mode" {
+			if err := runWithNotifications(factory, new(queueReadiness)); err == nil || err.Error() != "notifications require ordinary mode" {
 				t.Fatalf("mode guard: %v", err)
 			}
 		})
@@ -280,13 +280,17 @@ func TestStandaloneTelegramShutdown(t *testing.T) {
 		if _, err := standaloneTelegram(ctx, p, nil, capture); err != notify.ErrInvalidWorker {
 			t.Fatal("missing photos accepted")
 		}
+		poll := new(queueReadiness)
 		result := make(chan error, 1)
 		go func() {
 			result <- runReadyService(ctx, new(sql.DB), p, func(ctx context.Context, _ *sql.DB, photos notify.ScopedPhotoReader) (*notify.Worker, error) {
-				return standaloneTelegram(ctx, p, photos, capture)
+				return standaloneTelegram(ctx, observedQueue{p, poll}, photos, capture)
 			}, func(ctx context.Context) error { <-ctx.Done(); return nil })
 		}()
 		synctest.Wait()
+		if !poll.polled.Load() {
+			t.Error("successful claim did not unblock readiness")
+		}
 		cancel()
 		<-p.writing
 		synctest.Wait()

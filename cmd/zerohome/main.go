@@ -236,19 +236,20 @@ func run() error {
 		return err
 	}
 	if !enabled {
-		return runWithNotifications(nil)
+		return runWithNotifications(nil, nil)
 	}
 	transport := telegramTransport()
 	defer transport.CloseIdleConnections()
+	poll := new(queueReadiness)
 	return runWithNotifications(func(ctx context.Context, db *sql.DB, photos notify.ScopedPhotoReader) (*notify.Worker, error) {
-		return standaloneTelegram(ctx, store.Store{DB: db}, photos, transport)
-	})
+		return standaloneTelegram(ctx, observedQueue{store.Store{DB: db}, poll}, photos, transport)
+	}, poll)
 }
 
 // Only an explicit caller can supply a worker bound to the service pool.
 type notificationFactory func(context.Context, *sql.DB, notify.ScopedPhotoReader) (*notify.Worker, error)
 
-func runWithNotifications(factory notificationFactory) error {
+func runWithNotifications(factory notificationFactory, poll *queueReadiness) error {
 	env := os.Environ()
 	workerID, err := mediaWorkerCamera(env)
 	if err != nil {
@@ -367,6 +368,9 @@ func runWithNotifications(factory notificationFactory) error {
 		if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
 			stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
 			defer stopCleanup()
+		}
+		if staging == nil && pipe == nil {
+			srv.Handler = ordinaryReadiness(ctx, handler, db, poll)
 		}
 		return serveHTTP(ctx, srv, ln, pipe, errCLIPipeStopped)
 	})

@@ -21,7 +21,7 @@ services:
     restart: "no"
     # With a required DSN, the CLI checks the schema before opening the listener.
     healthcheck:
-      test: ["CMD", "busybox", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8000/v1/health"]
+      test: ["CMD", "busybox", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8000/readyz"]
       interval: 5s
       timeout: 3s
       start_period: 15s
