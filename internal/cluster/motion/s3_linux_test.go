@@ -14,6 +14,7 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/cluster/worker"
 	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
 	"github.com/zerolink-m/zerohome-go/internal/motion"
+	"github.com/zerolink-m/zerohome-go/internal/notify"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
@@ -21,9 +22,8 @@ type photoTransport func(*http.Request) (*http.Response, error)
 
 func (f photoTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestS3PhotoWriterMySQL(t *testing.T) {
-	db, exec := privateMotionMySQL(t)
-	repo := store.Store{DB: db}
+func leasedS3Frame(t *testing.T, repo store.Store) (context.Context, motion.Frame, store.MotionDetection) {
+	t.Helper()
 	runner, err := worker.New(store.ClusterLeaseDBClock{Store: repo}, worker.Config{NodeID: "node", TTL: 60 * time.Second, RenewInterval: 30 * time.Second, StopTimeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -47,12 +47,20 @@ func TestS3PhotoWriterMySQL(t *testing.T) {
 		stop()
 		t.Fatal(ctx.Err())
 	}
-	defer func() { stop(); <-done }()
+	t.Cleanup(func() { stop(); <-done })
 	frame := motion.Frame{Width: 640, Height: 360, Pixels: make([]byte, 640*360*3)}
 	for i := 2; i < len(frame.Pixels); i += 3 {
 		frame.Pixels[i] = 255
 	}
 	d := store.MotionDetection{DetectedAt: 1, ObjectType: "person", Confidence: .9, ObjectSize: .2, Width: 200, Height: 200}
+	return work, frame, d
+}
+
+func TestS3PhotoWriterMySQL(t *testing.T) {
+	db, exec := privateMotionMySQL(t)
+	repo := store.Store{DB: db}
+	work, frame, d := leasedS3Frame(t, repo)
+	ctx := t.Context()
 	total := 0
 	for _, tc := range []struct {
 		name, state   string
@@ -165,6 +173,114 @@ func TestS3PhotoWriterMySQL(t *testing.T) {
 				if img.Bounds().Dx() != 640 || img.Bounds().Dy() != 360 || r < 60000 || g > 3000 || b > 3000 {
 					t.Fatal("incorrect BGR conversion")
 				}
+			}
+		})
+	}
+}
+
+func TestS3PhotoTelegramMySQL(t *testing.T) {
+	db, exec := privateMotionMySQL(t)
+	repo := store.Store{DB: db}
+	work, frame, d := leasedS3Frame(t, repo)
+	for _, name := range []string{"deliver", "opt_out", "cancel_get"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var path string
+			var jpegBytes []byte
+			gets := 0
+			photos, err := motionstore.OpenS3("https://store.invalid", "photos", "fixture", "secret", "", 1<<20, photoTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					defer r.Body.Close()
+				}
+				if r.URL.Host != "store.invalid" || !strings.HasPrefix(r.URL.Path, "/photos/motion/7/") || r.Header.Get("Authorization") == "" {
+					t.Error("invalid scoped request")
+					return nil, errors.New("invalid request")
+				}
+				switch r.Method {
+				case http.MethodPut:
+					if path != "" {
+						t.Error("duplicate PUT")
+					}
+					path = r.URL.Path
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					jpegBytes = data
+					return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+				case http.MethodGet:
+					gets++
+					if r.URL.Path != path || r.Context().Err() != nil {
+						t.Error("unexpected GET")
+					}
+					if name == "cancel_get" {
+						cancel()
+						if r.Context().Err() != context.Canceled {
+							t.Error("delivery cancellation did not reach S3 GET")
+						}
+						return nil, errors.New("interrupted GET")
+					}
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(jpegBytes)), ContentLength: int64(len(jpegBytes))}, nil
+				default:
+					t.Errorf("unexpected S3 method %s", r.Method)
+					return nil, errors.New("unexpected method")
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			write, err := S3PhotoWriter(repo, photos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := write(work, 7, d, frame)
+			if err != nil || out.JobID == 0 || path != "/photos/"+out.PhotoKey {
+				t.Fatalf("write %+v: %v", out, err)
+			}
+			if _, err := jpeg.Decode(bytes.NewReader(jpegBytes)); err != nil {
+				t.Fatal(err)
+			}
+			var caption string
+			err = db.QueryRowContext(ctx, `SELECT j.message FROM motion_events e JOIN notification_jobs j ON j.photo_key=e.photo_key AND j.device_id=e.cam_id
+ WHERE e.id=? AND e.cam_id=7 AND e.photo_key=? AND e.photo_state='ready' AND j.id=? AND j.state='pending' AND j.payload->>'$.user_ids'='[1]'`, out.EventID, out.PhotoKey, out.JobID).Scan(&caption)
+			if err != nil || caption == "" {
+				t.Fatalf("pending job: %v", err)
+			}
+			if name == "opt_out" {
+				exec("UPDATE push_settings SET enabled=0 WHERE user_id=1 AND device_type='cams' AND device_id=7")
+				defer exec("UPDATE push_settings SET enabled=1 WHERE user_id=1 AND device_type='cams' AND device_id=7")
+			}
+			capture := new(motionCapture)
+			sender, err := notify.NewTelegramWorker(repo, photos, capture, "s3-test", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := sender.DeliverBatch(ctx)
+			wantState := "sent"
+			if name == "cancel_get" {
+				// Interrupted before any send: leave the claim for expiry, not completion.
+				wantState = "sending"
+				if n != 0 || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled batch: %d, %v", n, err)
+				}
+			} else if n != 1 || err != nil {
+				t.Fatalf("batch: %d, %v", n, err)
+			}
+			if name == "deliver" {
+				if capture.calls != 1 || len(capture.uploads) != 1 || capture.uploads[0].caption != caption || !bytes.Equal(capture.uploads[0].photo, jpegBytes) {
+					t.Fatal("expected exactly the persisted caption and S3 JPEG")
+				}
+			} else if capture.calls != 0 {
+				t.Fatal("unexpected Telegram request")
+			}
+			if (name == "opt_out" && gets != 0) || (name != "opt_out" && gets != 1) {
+				t.Fatalf("GET count: %d", gets)
+			}
+			var state string
+			err = db.QueryRowContext(t.Context(), `SELECT state FROM notification_jobs WHERE id=? AND attempts=1 AND claimed_generation=1 AND claimed_by='s3-test'`, out.JobID).Scan(&state)
+			if err != nil || state != wantState {
+				t.Fatalf("job state=%q: %v", state, err)
 			}
 		})
 	}
