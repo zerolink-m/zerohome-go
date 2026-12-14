@@ -20,13 +20,13 @@ func (s *server) registerEndpointDiscovery(path, method string, contract endpoin
 	if method == http.MethodPost {
 		methods = []string{http.MethodOptions, method}
 	}
-	if contract.protected {
+	if contract.access != discoveryPublic {
 		auth = "bearer"
 	}
 	if err := s.api.Action(http.MethodOptions, path, s.withMetadata(func(c *cursedapi.Context) (any, error) {
 		// These legacy OPTIONS advertise the implemented method even to
-		// anonymous callers. Only a valid session gets the protected URL.
-		showSchema := !contract.protected || s.checkDiscoveryBearer(c.Request) == nil
+		// anonymous callers. Only authorized callers get the protected URL.
+		showSchema := contract.access == discoveryPublic || s.checkDiscoveryBearer(c.Request, contract.access) == nil
 		// Resolve against the client's origin, not the backend's HTTP scheme
 		// when TLS terminates at an ingress. No forwarded headers are trusted.
 		result := simpleOptions(c.Request, methods, auth, false, contract.functions...)
@@ -42,8 +42,8 @@ func (s *server) registerEndpointDiscovery(path, method string, contract endpoin
 	}}
 	return s.api.Action(http.MethodGet, serviceSchemaPrefix+path, s.withMetadata(func(c *cursedapi.Context) (any, error) {
 		r := c.Request
-		if contract.protected || len(r.Header.Values("Authorization")) != 0 {
-			if err := s.checkDiscoveryBearer(r); err != nil {
+		if contract.access != discoveryPublic || len(r.Header.Values("Authorization")) != 0 {
+			if err := s.checkDiscoveryBearer(r, contract.access); err != nil {
 				return nil, err
 			}
 		}
@@ -71,7 +71,7 @@ type discoveryAuthenticator interface {
 	AuthenticateDiscovery(context.Context, string, string, time.Time) (store.Principal, error)
 }
 
-func (s *server) checkDiscoveryBearer(r *http.Request) error {
+func (s *server) checkDiscoveryBearer(r *http.Request, access discoveryAccess) error {
 	token, err := s.extractBearer(r)
 	if err != nil {
 		return err
@@ -87,6 +87,9 @@ func (s *server) checkDiscoveryBearer(r *http.Request) error {
 	p, err := repo.AuthenticateDiscovery(ctx, token, r.UserAgent(), s.now())
 	switch {
 	case err == nil && p.UserID > 0 && p.SessionID > 0:
+		if access == discoveryAdmin && p.Role != "admin" {
+			return s.sessionError("186", "Доступ только для администраторов", nil)
+		}
 		return nil
 	case err == nil, errors.Is(err, store.ErrTokenInvalid):
 		return s.sessionError("167", "Токен невалиден или отозван", nil)
@@ -99,8 +102,16 @@ func (s *server) checkDiscoveryBearer(r *http.Request) error {
 	}
 }
 
+type discoveryAccess uint8
+
+const (
+	discoveryPublic discoveryAccess = iota
+	discoverySession
+	discoveryAdmin
+)
+
 type endpointContract struct {
-	protected bool
+	access    discoveryAccess
 	functions []string
 	shape     object
 }
@@ -146,9 +157,9 @@ func (s *server) authContract(name string) endpointContract {
 			delete(shape["responses"].(map[string][]object), "200")
 			shape["description"] = "Обмен отключён: не настроен ключ прежних session JWT."
 		}
-		return endpointContract{protected: true, shape: shape}
+		return endpointContract{access: discoverySession, shape: shape}
 	case "logout":
-		return endpointContract{protected: true, shape: s.discoveryOperation("Завершить текущую сессию", "034", discoveryObject(object{"session": id}, "session"), "167", "170", "177", "321")}
+		return endpointContract{access: discoverySession, shape: s.discoveryOperation("Завершить текущую сессию", "034", discoveryObject(object{"session": id}, "session"), "167", "170", "177", "321")}
 	default:
 		panic("missing auth discovery contract: " + name)
 	}
