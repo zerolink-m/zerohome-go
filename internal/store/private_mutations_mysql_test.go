@@ -3,12 +3,16 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 func privateMutationSchema(t *testing.T, db *sql.DB) Principal {
@@ -26,6 +30,98 @@ func privateMutationSchema(t *testing.T, db *sql.DB) Principal {
 		(7,'A','B','owner@example.test','','user',1,1),(8,'C','D','guest@example.test','','user',1,1),
 		(9,'E','F','admin@example.test','','admin',1,1)`)
 	return Principal{UserID: 7, Role: "user"}
+}
+
+func testConnectionDeleteMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	owner := privateMutationSchema(t, db)
+	s := Store{DB: db}
+	t.Setenv(connectionKeyEnv, "") // Deletion must not decrypt the opaque payload.
+	for id := 1; id <= 10; id++ {
+		mysqlExec(t, db, `INSERT INTO connections (id,uid,provider,name,meta,enabled,added_at,updated_at)
+			VALUES (?,7,'tuya_cloud','Home','{}',?,1,1)`, id, id == 5)
+		if id != 4 {
+			mysqlExec(t, db, `INSERT INTO connection_credentials VALUES (?,JSON_OBJECT('opaque',?),1)`, id, id)
+		}
+	}
+	// Make an accidental reliance on ON DELETE CASCADE observable.
+	mysqlExec(t, db, `CREATE TRIGGER require_cleanup BEFORE DELETE ON connections FOR EACH ROW
+		BEGIN IF EXISTS (SELECT 1 FROM connection_credentials WHERE connection_id=OLD.id) THEN
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='credentials still present'; END IF; END`)
+	mysqlExec(t, db, `INSERT INTO connection_resources (connection_id,external_id,resource_type,name,capabilities,attributes,available,first_seen_at,last_seen_at)
+		VALUES (6,'door','camera','Door','{}','{}',0,1,1)`)
+	mysqlExec(t, db, `INSERT INTO switches (owner,enabled,state_updated_at,updated_at,added_at,added_by,connection_id,external_id,is_main)
+		VALUES (7,0,1,1,1,'auto',7,'lamp',1)`)
+	mysqlExec(t, db, `INSERT INTO invitations (email,invited_by,status,device_type,device_id,invited_at,recipient_id)
+		VALUES ('guest@example.test',7,'accepted','connections',8,1,8)`)
+	mysqlExec(t, db, `INSERT INTO user_tile_layout VALUES (8,'home','connection:9',1)`)
+	mysqlExec(t, db, `INSERT INTO notification_jobs (kind,device_type,device_id,message,available_at,created_at,updated_at)
+		VALUES ('notice','connections',10,'test',1,1,1)`)
+	// The fixture permits favorites only for cameras and switches.
+	mysqlExec(t, db, `INSERT INTO favorites (user_id,device_type,device_id,position,added_at) VALUES (7,'cams',1,1,1)`)
+	for id := int64(5); id <= 10; id++ {
+		if err := s.DeleteConnection(ctx, owner, id); err != ErrConnectionDeleteLocked {
+			t.Fatalf("delete protected connection %d: %v", id, err)
+		}
+	}
+	if err := s.DeleteConnection(ctx, owner, 1); err != nil {
+		t.Fatal(err)
+	}
+	mysqlWant(t, db, `SELECT COUNT(*) FROM favorites WHERE device_id=1`, "1")
+	checkRows := func(ids, credentials string) {
+		t.Helper()
+		mysqlWant(t, db, `SELECT GROUP_CONCAT(id ORDER BY id) FROM connections`, ids)
+		mysqlWant(t, db, `SELECT GROUP_CONCAT(connection_id ORDER BY connection_id) FROM connection_credentials
+			WHERE credentials->>'$.opaque'=connection_id`, credentials)
+	}
+	unchanged := func() { checkRows("2,3,4,5,6,7,8,9,10", "2,3,5,6,7,8,9,10") }
+	if got, err := s.DeleteConnections(ctx, owner, []int64{2, 6}, false); err != ErrConnectionDeleteLocked || got != nil {
+		t.Fatalf("strict batch: %v, %v", got, err)
+	}
+	unchanged()
+
+	// Pin the holder and leave exactly one session for the timed-out batch.
+	db.SetMaxOpenConns(2)
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback()
+	if _, err := holder.ExecContext(ctx, `SELECT connection_id FROM connection_credentials WHERE connection_id=3 FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	mysqlExec(t, db, `SET SESSION innodb_lock_wait_timeout=1`)
+	batch := []int64{2, 3}
+	got, err := s.DeleteConnections(ctx, owner, batch, true)
+	var mysqlErr *mysql.MySQLError
+	if got != nil || !errors.As(err, &mysqlErr) || mysqlErr.Number != 1205 {
+		t.Fatalf("contended batch: %v, %v", got, err)
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	unchanged()
+
+	// Fail after the first deletion and both credential removals.
+	mysqlExec(t, db, `CREATE TRIGGER reject_second BEFORE DELETE ON connections FOR EACH ROW
+		BEGIN IF OLD.id=3 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='reject second'; END IF; END`)
+	for _, partial := range []bool{false, true} {
+		got, err := s.DeleteConnections(ctx, owner, batch, partial)
+		if got != nil || !errors.As(err, &mysqlErr) || mysqlErr.Message != "reject second" {
+			t.Fatalf("rollback partial=%t: %v, %v", partial, got, err)
+		}
+		unchanged()
+	}
+	mysqlExec(t, db, `DROP TRIGGER reject_second`)
+	got, err = s.DeleteConnections(ctx, owner, []int64{7, 4, 1}, true)
+	if err != nil || !slices.Equal(got, []error{ErrConnectionDeleteLocked, nil, ErrConnectionNotFound}) {
+		t.Fatalf("partial batch: %v, %v", got, err)
+	}
+	checkRows("2,3,5,6,7,8,9,10", "2,3,5,6,7,8,9,10")
+	got, err = s.DeleteConnections(ctx, owner, batch, false)
+	if err != nil || !slices.Equal(got, []error{nil, nil}) {
+		t.Fatalf("strict retry: %v, %v", got, err)
+	}
+	checkRows("5,6,7,8,9,10", "5,6,7,8,9,10")
 }
 
 func testConnectionSyncMySQL(t *testing.T, ctx context.Context, db *sql.DB) {

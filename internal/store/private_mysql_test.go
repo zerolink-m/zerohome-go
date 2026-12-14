@@ -101,6 +101,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"switch_patch", testSwitchPatchMySQL},
 		{"connection_create", testCreateDisabledConnectionMySQL},
 		{"connection_patch", testConnectionPatchMySQL},
+		{"connection_delete", testConnectionDeleteMySQL},
 		{"user_delete", testDeleteUserMySQL},
 		{"switch_read", testSwitchReadsMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
