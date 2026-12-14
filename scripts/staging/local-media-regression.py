@@ -32,7 +32,14 @@ MYSQL_CASES = {
     'internal/httpapi': ('TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
                          'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL'),
     'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
-                     'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker'),
+                     'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker',
+                     'TestStandaloneTelegramMySQL', 'TestStandaloneTelegramMySQL/drain',
+                     'TestStandaloneTelegramMySQL/opt_out_before_poll', 'TestStandaloneTelegramMySQL/cluster_before_poll',
+                     'TestStandaloneTelegramMySQL/opt_out_between_recipients',
+                     'TestStandaloneTelegramMySQL/cluster_between_recipients',
+                     'TestStandaloneTelegramMySQL/shutdown_during_second_request'),
+    'internal/cluster/camera': ('TestRunNodeRecordingOnlyMySQL', 'TestRunNodeRecordingOnlyMySQL/cancel',
+                                'TestRunNodeRecordingOnlyMySQL/lease_loss'),
     'internal/cluster/runtime': ('TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff'),
     'internal/cluster/motion': ('TestLivePreferencesMySQL', 'TestPhotoFactoryMySQL',
                                 'TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
@@ -79,6 +86,7 @@ def main(argv=()):
         env['ZEROHOME_TEST_WORKER_KILL'] = '1'
         cases['cmd/zerohome'] += ('TestMediaProcess/worker-kill',)
         cases['internal/media/workersupervisor'] = ('TestOrdinaryWorker',)
+        cases['internal/httpapi'] += ('TestSupervisedOrdinaryWorker',)
     return run_cases(cases, env, [])
 
 

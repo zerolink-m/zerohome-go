@@ -64,6 +64,8 @@ class MediaGateTest(unittest.TestCase):
                 names = gate['MYSQL_CASES' if private else 'CASES'][package]
                 if package == 'cmd/zerohome' and env.get('ZEROHOME_TEST_WORKER_KILL') == '1':
                     names += ('TestMediaProcess/worker-kill',)
+                if package == 'internal/httpapi' and env.get('ZEROHOME_TEST_WORKER_KILL') == '1':
+                    names += ('TestSupervisedOrdinaryWorker',)
             path = 'github.com/zerolink-m/zerohome-go/' + package
             events = [dict(Package=path, Action='pass', Test=n) for n in names if n != missing]
             events.append(dict(Package=path, Action='pass'))
@@ -78,16 +80,18 @@ class MediaGateTest(unittest.TestCase):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             self.assertEqual(seen, {'cmd/zerohome', 'internal/httpapi', 'internal/cluster/motion',
-                                    'internal/cluster/runtime', 'internal/notify'})
+                                    'internal/cluster/runtime', 'internal/cluster/camera', 'internal/notify'})
             isolated = ['--private-mysqld', '/bin/true', '--worker-kill']
             self.assertEqual(gate['main'](isolated), 0)
-            for missing in ('TestMediaProcess/worker-kill', 'TestOrdinaryWorker'):
+            for missing in ('TestMediaProcess/worker-kill', 'TestOrdinaryWorker', 'TestSupervisedOrdinaryWorker'):
                 self.assertNotEqual(gate['main'](isolated), 0)
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
                             'TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
                             'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL',
                             'TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff',
+                            'TestRunNodeRecordingOnlyMySQL/lease_loss',
+                            'TestStandaloneTelegramMySQL/cluster_between_recipients',
                             'TestLiveMotionPhotosMySQL/opt_out', 'TestS3PhotoWriterMySQL/stale',
                             'TestS3PhotoTelegramMySQL/opt_out', 'TestS3PhotoTelegramMySQL/cancel_get',
                             'TestTelegramWorkerMySQL/claim_expires_between_recipients'):
