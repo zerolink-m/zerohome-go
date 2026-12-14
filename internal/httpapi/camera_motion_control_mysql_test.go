@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,16 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/testmysql"
 )
 
-func TestCameraMotionControlMySQL(t *testing.T) {
+type motionControlFixture struct {
+	db           *sql.DB
+	exec         func(string, ...any)
+	owner, guest string
+	enable       func(bool)
+	request      func(string, string, int, string, bool, int)
+}
+
+func newMotionControlFixture(t *testing.T) *motionControlFixture {
+	t.Helper()
 	mysql := testmysql.Start(t)
 	if _, err := mysql.Admin.ExecContext(t.Context(), `CREATE DATABASE camera_motion_http`); err != nil {
 		t.Fatal(err)
@@ -48,16 +58,18 @@ func TestCameraMotionControlMySQL(t *testing.T) {
 	exec(`CREATE TABLE camera_updates (camera_id INT NOT NULL)`)
 	exec(`CREATE TRIGGER count_camera_updates AFTER UPDATE ON cams FOR EACH ROW INSERT INTO camera_updates VALUES (NEW.id)`)
 
-	api := func(media MediaConfig) http.Handler {
+	f := &motionControlFixture{db: db, exec: exec, owner: owner, guest: guest}
+	var h http.Handler
+	f.enable = func(enabled bool) {
 		t.Helper()
-		h, err := NewWithAccountsAndMedia("", store.Store{DB: db}, AuthConfig{}, media)
+		media := MediaConfig{EnableCameraMotionControl: enabled}
+		handler, err := NewWithAccountsAndMedia("", store.Store{DB: db}, AuthConfig{}, media)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return h
+		h = handler
 	}
-	h := api(MediaConfig{})
-	request := func(action, token string, status int, code string, paused bool, writes int) {
+	f.request = func(action, token string, status int, code string, paused bool, writes int) {
 		t.Helper()
 		method := http.MethodPost
 		if action == "status" {
@@ -83,11 +95,18 @@ func TestCameraMotionControlMySQL(t *testing.T) {
 			t.Fatalf("after %s (%d): expected paused=%t and %d target-only writes: %v", action, status, paused, writes, err)
 		}
 	}
+	return f
+}
+
+func TestCameraMotionControlMySQL(t *testing.T) {
+	f := newMotionControlFixture(t)
+	owner, guest, request := f.owner, f.guest, f.request
+	f.enable(false)
 	actions := []string{"status", "stop", "start"}
 	for _, action := range actions {
 		request(action, owner, 404, "217", false, 0)
 	}
-	h = api(MediaConfig{EnableCameraMotionControl: true})
+	f.enable(true)
 	request("status", owner, 200, "000", false, 0)
 	request("stop", owner, 200, "000", true, 1)
 	request("stop", owner, 200, "000", true, 1)
@@ -98,7 +117,7 @@ func TestCameraMotionControlMySQL(t *testing.T) {
 	request("start", owner, 200, "000", false, 2)
 	request("start", owner, 200, "000", false, 2)
 	request("status", owner, 200, "000", false, 2)
-	exec(`DELETE FROM sessions WHERE id=1`)
+	f.exec(`DELETE FROM sessions WHERE id=1`)
 	for _, action := range actions {
 		request(action, owner, 401, "167", false, 2)
 	}
