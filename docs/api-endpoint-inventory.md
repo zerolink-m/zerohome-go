@@ -2,6 +2,21 @@
 
 Static source comparison: Python `2d9667fa5862e34a8cf7240a017bc40a61cc5a61` (ZeroHome 5.5.2) vs. Go `59648c7a0441cd9b29d19dacabc796ab0c6c35d7`. This is a routing inventory, **not a live parity result**. A mounted route can still differ in authorization, envelopes, validation, side effects, resource lifecycle, or wire behavior. No service, database, Docker container, or provider was contacted for this inventory. [Service parity](parity.md) and [session parity](session-parity.md) describe separate, narrower checks.
 
+## Integration changes through `f5448e6`
+
+The counts and classifications **below this section are historical**, frozen at `59648c7`. Use this delta when planning work; do not infer client compatibility from route registration.
+
+| Area | Available since the baseline | Remaining boundary |
+|---|---|---|
+| Accounts and cameras | Bulk user deletion; bulk camera PATCH and DELETE | Metadata updates only. Deletion requires the corresponding `ZEROHOME_ALLOW_QUIESCENT_USER_DELETE` or `ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE` opt-in and dependency checks. |
+| Switches | Item GET, single/bulk POST, bulk PATCH and gated bulk DELETE | GET reads stored state. The Tuya Local observer does not implement the `/open` or `/state` commands. |
+| Connections | Single/bulk POST, bulk name PATCH and gated single/bulk DELETE | Creation requires an explicit disabled state and a credential key. Manual sync requires an injected provider; the default CLI does not supply one. See [credential rollback](connection-credential-rollback.md). |
+| Configuration and stats | Selected node settings PATCH, auth/config discovery and aggregate statistics | No complete OpenAPI surface. Unmeasured counters can be null; recording totals require a trusted root. |
+| Camera media | Ordinary Linux CLI can receive one isolated worker's fMP4 and HLS; `supported_streams` advertises fMP4 when ready | No automatic camera capture. Snapshot extraction and WebRTC still need explicitly supplied sources. PTZ and Ufanet archive fixtures are not ordinary CLI integrations. |
+| Motion | Photo GET with a configured local or S3 source | Event deletion and per-camera motion status/start/stop still lack ordinary dispatch. |
+
+See the [CLI configuration](../README.md), [HTTP dispatcher](../internal/httpapi/server.go) and [startup code](../cmd/zerohome/main.go) for the distinction between an injected adapter and an enabled endpoint.
+
 ## What the status means
 
 - **Core** — mounted by ordinary `cmd/zerohome` without a database. With no DSN this is the only application-operation set.
