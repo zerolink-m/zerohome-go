@@ -37,6 +37,22 @@ func TestTelegramWorkerMySQL(t *testing.T) {
 		}
 		return w
 	}
+	t.Run("poll_until_idle", func(t *testing.T) {
+		jobID, text := stagingMotionJob(t, ctx, db, s, stagingOwner)
+		pollCtx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+		defer stop()
+		queue := &stopOnIdleQueue{Store: s, stop: stop}
+		capture := &telegramCapture{t: t, db: db, text: text}
+		w, err := notify.NewTelegramWorker(queue, photos, capture, stagingNode, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Run(pollCtx); err != context.Canceled || queue.polls != 2 {
+			t.Fatalf("polling ended after %d polls: %v", queue.polls, err)
+		}
+		stagingSettled(t, ctx, db, jobID, 1)
+		capture.assert("text:1001")
+	})
 	t.Run("revoke_and_retry", func(t *testing.T) {
 		jobID, text := stagingMotionJob(t, ctx, db, s, stagingOwner, stagingRevoked, stagingRetry)
 		var write store.MotionWriteResult
@@ -82,6 +98,22 @@ func TestTelegramWorkerMySQL(t *testing.T) {
 		}
 		stagingAssertIDs(t, delivered, []int64{stagingOwner})
 	})
+}
+
+// Stop on the first empty database result, not a timer that might race delivery.
+type stopOnIdleQueue struct {
+	store.Store
+	stop  context.CancelFunc
+	polls int
+}
+
+func (q *stopOnIdleQueue) ClaimNotificationJobs(ctx context.Context, node string, now int64, limit int, ttl int64) ([]store.NotificationClaim, error) {
+	q.polls++
+	claims, err := q.Store.ClaimNotificationJobs(ctx, node, now, limit, ttl)
+	if err == nil && len(claims) == 0 {
+		q.stop()
+	}
+	return claims, err
 }
 
 const fixtureJPEG = "\xff\xd8synthetic photo\xff\xd9"
