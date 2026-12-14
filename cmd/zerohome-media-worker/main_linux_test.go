@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,8 +81,84 @@ func TestPipeRestrictions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer in.Close()
+	if _, err := adopt(int(r.Fd()), unix.O_RDONLY, seen); err == nil {
+		t.Fatal("accepted private descriptor alias of media input")
+	}
 	if _, err := adopt(int(w.Fd()), unix.O_WRONLY, seen); err == nil {
 		t.Fatal("accepted output loopback")
+	}
+}
+
+func TestChildIsolation(t *testing.T) {
+	if bin := os.Getenv("WORKER_TEST_BIN"); bin != "" {
+		if run(t.Context(), nil, bin) == nil {
+			os.Exit(2)
+		}
+		os.Exit(1) // the probe deliberately fails before publishing
+	}
+	bin := t.TempDir()
+	// Read the initial exec environment, not variables added by the shell.
+	// Leave a file outside the HLS directory to exercise worker cleanup.
+	const probe = `#!/bin/sh
+set -eu
+printf 'sensitive diagnostic\n' >&2
+printf 'sensitive output\n'
+/usr/bin/cat /proc/$$/environ > "$0.env"
+case "$*" in *test-only*|*synthetic*) exit 10;; esac
+test -p /proc/$$/fd/0
+test /proc/$$/fd/1 -ef /dev/null
+test /proc/$$/fd/2 -ef /dev/null
+for fd in 3 4 5 6 7; do test ! -e /proc/$$/fd/$fd; done
+test "${PWD%/*}" = "$TMPDIR"
+test "$(/usr/bin/stat -c %a .)" = 700
+test "$(/usr/bin/stat -c %a "$TMPDIR")" = 700
+: > "$TMPDIR/leftover"
+test "$(/usr/bin/stat -c %a "$TMPDIR/leftover")" = 600
+printf '%s' "$PWD" > "$0.cwd"
+exit 11
+`
+	fake := filepath.Join(bin, "ffmpeg")
+	if err := os.WriteFile(fake, []byte(probe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	media, _ := pipe(t)
+	private, config := pipe(t)
+	output, bridge := pipe(t)
+	extra, _ := pipe(t)
+	if _, err := io.WriteString(config, source); err != nil {
+		t.Fatal(err)
+	}
+	config.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestChildIsolation$")
+	cmd.Env = []string{"WORKER_TEST_BIN=" + bin, "GOMAXPROCS=2", "PATH=/nonexistent", "TMPDIR=/nonexistent",
+		"FFREPORT=file=secret", "UNRELATED_KEY=secret", "HTTPS_PROXY=secret", "HOME=/secret"}
+	cmd.ExtraFiles = []*os.File{media, private, bridge, private, extra}
+	logs, err := cmd.CombinedOutput()
+	bridge.Close()
+	if err == nil || cmd.ProcessState.ExitCode() != 1 || len(logs) != 0 || ctx.Err() != nil {
+		t.Fatalf("worker exit %v, logged %d bytes", err, len(logs))
+	}
+	if b, err := io.ReadAll(output); err != nil || len(b) != 0 {
+		t.Fatalf("unexpected output %d, %v", len(b), err)
+	}
+	cwd, err := os.ReadFile(fake + ".cwd")
+	if err != nil {
+		t.Fatal("child did not complete descriptor, argument and scratch checks")
+	}
+	root := filepath.Dir(string(cwd))
+	if filepath.Dir(root) != "/tmp" || !strings.HasPrefix(filepath.Base(root), "zerohome-worker-") {
+		t.Fatal("unexpected scratch root")
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatal("worker scratch not removed")
+	}
+	env, err := os.ReadFile(fake + ".env")
+	got := strings.Split(strings.TrimSuffix(string(env), "\x00"), "\x00")
+	slices.Sort(got)
+	if err != nil || !slices.Equal(got, []string{"PATH=" + bin, "PWD=" + string(cwd), "TMPDIR=" + root}) {
+		t.Fatal("unexpected child environment")
 	}
 }
 

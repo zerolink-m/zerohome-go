@@ -25,7 +25,7 @@ var errConfig = errors.New("invalid worker configuration")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), unix.SIGTERM, unix.SIGINT, unix.SIGHUP)
-	err := run(ctx, os.Args[1:])
+	err := run(ctx, os.Args[1:], "/usr/bin")
 	stop()
 	// Never print errors, source data, child diagnostics or media.
 	if err != nil && err != context.Cause(ctx) {
@@ -33,11 +33,19 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string) error {
+// Process-wide launch policy for this single-use executable. The HLS launcher
+// derives both the executable lookup and the child's environment from ours.
+func run(ctx context.Context, args []string, binDir string) error {
 	os.Clearenv()
-	if len(args) != 0 || os.Setenv("PATH", "/usr/bin") != nil {
+	if len(args) != 0 || os.Setenv("PATH", binDir) != nil {
 		return errConfig
 	}
+	// ExtraFiles arrive inheritable. Cover unexpected descriptors and aliases
+	// too, without closing files that may already belong to the Go runtime.
+	if unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
+		return errConfig
+	}
+	unix.Umask(0077)
 	seen := make(map[uint64]bool)
 	in, err := adopt(3, unix.O_RDONLY, seen)
 	if err != nil {
@@ -64,7 +72,20 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return stream(ctx, in, out, id, src)
+	// Keep both HLS output and child-created temporary files under one
+	// private root. stream waits for the direct child before returning.
+	scratch, err := os.MkdirTemp("/tmp", "zerohome-worker-")
+	if err != nil {
+		return errConfig
+	}
+	err = os.Setenv("TMPDIR", scratch)
+	if err == nil {
+		err = stream(ctx, in, out, id, src)
+	}
+	if os.RemoveAll(scratch) != nil {
+		return errConfig
+	}
+	return err
 }
 
 func adopt(fd, mode int, seen map[uint64]bool) (*os.File, error) {
