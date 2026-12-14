@@ -118,9 +118,13 @@ func TestPushSettingsMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	testPushSettingsMySQL(t, ctx, db)
+}
+
+func testPushSettingsMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
 		`CREATE TEMPORARY TABLE users (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		`CREATE TEMPORARY TABLE cams (id INT PRIMARY KEY, owner INT NOT NULL, enabled SMALLINT, password VARCHAR(255)) ENGINE=InnoDB`,
@@ -179,6 +183,17 @@ func TestPushSettingsMySQL(t *testing.T) {
 		}
 		if _, _, err := get(2, "user", device, 11, patch, 400); err != ErrForbidden {
 			t.Fatalf("mismatched, connection or pending invitation yielded %v for %s", err, device)
+		}
+		// A saved preference must not confer access after the grant is rebound.
+		mysqlExec(t, db, `UPDATE invitations SET recipient_id=3 WHERE device_type=? AND device_id=10`, device)
+		for _, denied := range []PushSettingsPatch{nil, {"notify_online": 1}} {
+			if got, changed, err := get(2, "user", device, 10, denied, 400); err != ErrForbidden || changed || got != (PushSettings{}) {
+				t.Fatalf("rebound %s grant: %+v, changed=%v, err=%v", device, got, changed, err)
+			}
+		}
+		mysqlExec(t, db, `UPDATE invitations SET recipient_id=2 WHERE device_type=? AND device_id=10`, device)
+		if got, changed, err := get(2, "user", device, 10, nil, 500); err != nil || changed || got != updated {
+			t.Fatalf("restored %s grant: %+v, changed=%v, err=%v", device, got, changed, err)
 		}
 		if _, _, err := get(4, "admin", device, 99, nil, 400); err != ErrPushDeviceNotFound {
 			t.Fatalf("missing %s yielded %v", device, err)

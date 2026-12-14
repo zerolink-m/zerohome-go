@@ -50,6 +50,10 @@ func TestMotionReadMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testMotionReadMySQL(t, ctx, db)
+}
+
+func testMotionReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
 		`CREATE TEMPORARY TABLE users (id INT PRIMARY KEY, email VARCHAR(255) COLLATE utf8mb4_bin)`,
@@ -61,7 +65,7 @@ func TestMotionReadMySQL(t *testing.T) {
 			object_type ENUM('person','dog','cat','car'), confidence FLOAT, object_size FLOAT, license_plate VARCHAR(20),
 			photo_filename VARCHAR(255), photo_key VARCHAR(255), photo_state VARCHAR(16), bbox_x INT, bbox_y INT,
 			bbox_width INT, bbox_height INT, notified_user_ids TEXT)`,
-		`INSERT INTO users VALUES (1,'owner@example.test'),(2,'Guest@EXAMPLE.TEST'),(3,'stranger@example.test'),(4,'İ@EXAMPLE.TEST')`,
+		`INSERT INTO users VALUES (1,'owner@example.test'),(2,'Guest@EXAMPLE.TEST'),(3,'stranger@example.test'),(5,'reused@example.test'),(4,'İ@EXAMPLE.TEST')`,
 		`INSERT INTO connections VALUES (1,1,1),(2,1,0),(3,3,1)`,
 		`INSERT INTO connection_resources VALUES (1,1,'camera',1),(2,1,'camera',1),(3,2,'camera',1),
 			(4,1,'camera',0),(5,1,'switch',1),(6,3,'camera',1),(7,1,'camera',0)`,
@@ -69,6 +73,7 @@ func TestMotionReadMySQL(t *testing.T) {
 			(7,1,1,5),(8,1,1,6),(9,1,1,NULL),(10,1,0,7),(11,1,1,NULL),(13,1,1,NULL),(14,1,1,NULL),(15,1,0,NULL),(16,1,0,NULL)`,
 		`INSERT INTO invitations VALUES ('cams',1,'accepted','guest@example.test',NULL),('cams',13,'accepted','guest@example.test',3),('cams',2,'pending','guest@example.test',2),
 			('connections',1,'accepted','unrelated@example.test',2),('connections',1,'accepted','stranger@example.test',NULL),
+			('connections',1,'accepted','reused@example.test',1),
 			('connections',2,'accepted','guest@example.test',2),('connections',3,'accepted','guest@example.test',2),
 			('cams',9,'accepted','other@example.test',2),('cams',10,'accepted','guest@example.test',2),
 			('switches',11,'accepted','guest@example.test',2),('cams',15,'accepted','i@example.test',4),
@@ -95,6 +100,7 @@ func TestMotionReadMySQL(t *testing.T) {
 		{"pending direct", guest, 2, ErrForbidden},
 		{"connection accepted by recipient id", guest, 3, nil},
 		{"connection email alone", stranger, 3, ErrForbidden},
+		{"connection email with wrong recipient", Principal{UserID: 5}, 3, ErrForbidden},
 		{"disabled camera connection only", guest, 4, ErrForbidden},
 		{"disabled connection", guest, 5, ErrForbidden},
 		{"unavailable resource", guest, 6, ErrForbidden},

@@ -46,6 +46,10 @@ func TestCameraReadMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testCameraReadMySQL(t, ctx, db)
+}
+
+func testCameraReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 	db.SetMaxOpenConns(1)
 	for _, stmt := range []string{
 		`CREATE TEMPORARY TABLE users (id INT PRIMARY KEY, email VARCHAR(255) COLLATE utf8mb4_bin)`,
@@ -60,7 +64,7 @@ func TestCameraReadMySQL(t *testing.T) {
 			notify SMALLINT DEFAULT 0, username VARCHAR(255) DEFAULT 'stream-user', password VARCHAR(255) DEFAULT 'stream-secret',
 			control_address VARCHAR(255), control_port INT, control_username VARCHAR(255), control_password VARCHAR(255),
 			record_metadata JSON, connection_resource_id INT)`,
-		`INSERT INTO users VALUES (1,'owner@example.test'),(2,'Guest@EXAMPLE.TEST'),(3,'stranger@example.test')`,
+		`INSERT INTO users VALUES (1,'owner@example.test'),(2,'Guest@EXAMPLE.TEST'),(3,'stranger@example.test'),(5,'reused@example.test')`,
 		`INSERT INTO connections VALUES (1,1,1),(2,1,0),(3,3,1)`,
 		`INSERT INTO connection_resources VALUES (1,1,'camera',1),(2,2,'camera',1),(3,1,'camera',0),
 			(4,1,'switch',1),(5,3,'camera',1),(6,1,'camera',1),(7,1,'camera',1),(8,1,'camera',1)`,
@@ -78,7 +82,8 @@ func TestCameraReadMySQL(t *testing.T) {
 			('cams',2,'pending','guest@example.test',2),('cams',3,'accepted','guest@example.test',2),
 			('cams',16,'accepted','guest@example.test',3),('cams',12,'accepted','other@example.test',2),('switches',13,'accepted','guest@example.test',2),
 			('cams',14,'accepted','guest@example.test',2),('connections',1,'accepted','other@example.test',2),
-			('connections',1,'accepted','stranger@example.test',NULL),('connections',2,'accepted','guest@example.test',2),
+			('connections',1,'accepted','stranger@example.test',NULL),
+			('connections',1,'accepted','reused@example.test',1),('connections',2,'accepted','guest@example.test',2),
 			('connections',3,'accepted','guest@example.test',2)`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -95,6 +100,7 @@ func TestCameraReadMySQL(t *testing.T) {
 		{"admin", Principal{UserID: 3, Role: "admin"}, []int64{1, 2, 3, 4, 7, 8, 9, 10, 12, 13, 15, 16}},
 		{"guest", Principal{UserID: 2}, []int64{1, 4, 10, 15}},
 		{"uninvited", Principal{UserID: 3}, nil},
+		{"connection email with wrong recipient", Principal{UserID: 5}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, total, err := s.ListCameraMetadata(ctx, tc.p, RuntimeQuery{Limit: 25})
@@ -181,6 +187,9 @@ func TestCameraReadMySQL(t *testing.T) {
 	mysqlExec(t, db, `INSERT INTO invitations VALUES ('cams',13,'accepted','guest@example.test',2)`)
 	mysqlExec(t, db, `UPDATE cams SET protocol='rtsp', address='fixture', record=1, record_type='local',
 		record_metadata='{"local":{"path":"/fixture"}}' WHERE id IN (1,13,16)`)
+	if rows, err := s.ReadCameraMetadataBulk(ctx, guest, []int64{13, 1}); err != nil || len(rows) != 2 || rows[0].ID != 13 || rows[1].ID != 1 || rows[0].CameraOwnerMetadata != nil {
+		t.Fatalf("matching bound and legacy metadata: %v, %v", rows, err)
+	}
 	for _, tc := range []struct {
 		id   int64
 		want error
