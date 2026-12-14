@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zerolink-m/zerohome-go/internal/media/recorder"
 	"github.com/zerolink-m/zerohome-go/internal/media/recording"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -252,4 +253,90 @@ func TestRecordingReadersHTTP(t *testing.T) {
 		t.Fatal(snapshot.Code, snapshot.Header())
 	}
 	check(false)
+}
+
+func TestRecordingReaderSourceConcurrentAnonymousOutputs(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "42")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	media, err := (MediaConfig{RecordingRoot: root}).Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer media.RecordingReaders.begin(dir, "download.mp4")()
+	external := func(_ context.Context, _ string, id int64) (recording.ActivitySnapshot, error) {
+		return recording.ActivitySnapshot{CameraID: id, Serving: []string{}, Creating: []string{"external.mp4"}}, nil
+	}
+	source := media.RecordingReaders.ActivitySource(external)
+	other, err := (MediaConfig{RecordingRoot: t.TempDir()}).Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := t.TempDir()
+	script := "#!/bin/sh\nprintf partial\n: > \"$0.$$.ready\"\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(tools, "ffmpeg"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tools)
+	var clip []byte
+	for _, box := range []string{"ftyp", "moov", "moof", "mdat"} {
+		clip = append(clip, "\x00\x00\x00\x10"+box+"12345678"...)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	start := func() func() {
+		run, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		var result error
+		go func() { defer close(done); _, result = recorder.Record(run, root, 42, clip) }()
+		t.Cleanup(func() { cancel(); <-done })
+		return func() {
+			cancel()
+			<-done
+			if !errors.Is(result, context.Canceled) {
+				t.Fatal(result)
+			}
+		}
+	}
+	first, second := start(), start()
+	for {
+		entries, err := os.ReadDir(tools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) == 3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("anonymous outputs did not start")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	blocked := func() {
+		t.Helper()
+		a, err := source(ctx, root, 42)
+		if !errors.Is(err, recording.ErrRetentionPolicy) || a.CameraID != 0 || a.Serving != nil || a.Creating != nil {
+			t.Fatalf("partial activity: %+v %v", a, err)
+		}
+	}
+	blocked()
+	if a, err := source(ctx, root, 43); err != nil || len(a.Serving) != 0 {
+		t.Fatal(a, err)
+	}
+	if a, err := other.RecordingReaders.ActivitySource(external)(ctx, other.RecordingRoot, 42); err != nil || len(a.Serving) != 0 {
+		t.Fatal(a, err)
+	}
+	first()
+	blocked()
+	second()
+	a, err := source(ctx, root, 42)
+	if err != nil || !slices.Equal(a.Serving, []string{"download.mp4"}) || !slices.Equal(a.Creating, []string{"external.mp4"}) {
+		t.Fatal(a, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/zerolink-m/zerohome-go/internal/media/recorder"
 	"github.com/zerolink-m/zerohome-go/internal/media/recording"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -43,8 +44,9 @@ func (r *RecordingReaders) begin(dir, name string) func() {
 	})
 }
 
-// ActivitySource augments a preview source that explicitly covers ALL writers
-// and every reader outside this tracker. Neither observation fences new reads.
+// ActivitySource adds this tracker and process-local recorder outputs to a
+// source explicitly covering every other reader and writer, including other
+// processes. The observations are not a fence against later changes.
 func (r *RecordingReaders) ActivitySource(external store.RecordingActivitySource) store.RecordingActivitySource {
 	return func(ctx context.Context, root string, cameraID int64) (recording.ActivitySnapshot, error) {
 		var empty recording.ActivitySnapshot
@@ -61,9 +63,15 @@ func (r *RecordingReaders) ActivitySource(external store.RecordingActivitySource
 		if err := ctx.Err(); err != nil {
 			return empty, err
 		}
+		// Hold the reader set stable across the writer observation. No
+		// external callback or filesystem operation runs under either lock.
 		dir := filepath.Join(root, strconv.FormatInt(cameraID, 10))
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		a, err = recorder.WithLocalWriters(root, cameraID, a)
+		if err != nil {
+			return empty, err
+		}
 		return a.WithReaders(cameraID, maps.Keys(r.byDir[dir]))
 	}
 }
