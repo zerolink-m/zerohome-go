@@ -68,12 +68,13 @@ class MediaGateTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
-            self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion',
+            self.assertEqual(seen, {'cmd/zerohome', 'internal/httpapi', 'internal/cluster/motion',
                                     'internal/cluster/runtime', 'internal/notify'})
             # The simulated results omit worker-kill even when explicitly requested.
             self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true', '--worker-kill']), 0)
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
+                            'TestCameraMotionControlMySQL', 'TestMotionEventDeleteMySQL',
                             'TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff',
                             'TestLiveMotionPhotosMySQL/opt_out', 'TestS3PhotoWriterMySQL/stale',
                             'TestS3PhotoTelegramMySQL/opt_out', 'TestS3PhotoTelegramMySQL/cancel_get',
