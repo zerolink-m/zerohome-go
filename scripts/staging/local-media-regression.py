@@ -31,7 +31,10 @@ MYSQL_CASES = {
     'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
                      'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker'),
     'internal/cluster/motion': ('TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
-                                'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out'),
+                                'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out',
+                                'TestRunNodeMotionMySQL', 'TestRunNodeMotionMySQL/cancel',
+                                'TestRunNodeMotionMySQL/lease_loss', 'TestMotionPhotoBeforeRenewalMySQL',
+                                'TestMotionPhotoBeforeRenewalMySQL/expires_while_waiting_for_lock'),
     'internal/notify': ('TestTelegramWorkerMySQL', 'TestTelegramWorkerMySQL/revoke_and_retry',
                         'TestTelegramWorkerMySQL/claim_expires_between_recipients'),
 }
