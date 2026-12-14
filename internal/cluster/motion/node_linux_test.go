@@ -86,6 +86,56 @@ func TestMotionPhotoBeforeRenewalMySQL(t *testing.T) {
 	frame := motion.Frame{Width: 640, Height: 360, Pixels: make([]byte, 640*360*3)}
 	// Change one field at a time while the local grant is still valid.
 	const key = " WHERE `function`='motion' AND resource_id=7"
+	t.Run("expires_while_waiting_for_lock", func(t *testing.T) {
+		// Shorten the persisted lease without changing the worker's local view.
+		// The locking SELECT must start before expiry and resume after it.
+		exec("UPDATE assignments SET expires_at=UNIX_TIMESTAMP()+3" + key)
+		blocker, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback()
+		var id, expires int64
+		if err := blocker.QueryRowContext(ctx, "SELECT CONNECTION_ID(), expires_at FROM assignments"+key+" FOR UPDATE").Scan(&id, &expires); err != nil {
+			t.Fatal(err)
+		}
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := write(work, 7, d, frame)
+			writeDone <- err
+		}()
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		observed := false
+		for {
+			var now int64
+			var blocked bool
+			err := blocker.QueryRowContext(ctx, `SELECT UNIX_TIMESTAMP(), EXISTS(
+				SELECT 1 FROM performance_schema.data_lock_waits w
+				JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+				WHERE t.PROCESSLIST_ID=?)`, id).Scan(&now, &blocked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if now >= expires {
+				break
+			}
+			observed = observed || blocked
+			select {
+			case err := <-writeDone:
+				t.Fatalf("write finished while assignment locked: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-ticker.C:
+			}
+		}
+		if err := blocker.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-writeDone; !observed || !errors.Is(err, worker.ErrFenced) {
+			t.Fatalf("lock wait observed=%v, write error=%v", observed, err)
+		}
+	})
 	for _, change := range []string{"owner_node_id='NODE'", "holder='other'", "generation=generation+1", "expires_at=UNIX_TIMESTAMP()", "owner_node_id='peer',holder='replacement',generation=generation+1"} {
 		if _, err := db.ExecContext(ctx, "UPDATE assignments SET owner_node_id=?,holder=?,generation=?,expires_at=?"+key, lease.OwnerNodeID, lease.Holder, lease.Generation, lease.ExpiresAt); err != nil {
 			t.Fatal(err)
