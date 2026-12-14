@@ -19,13 +19,20 @@ class SocketInputTest(unittest.TestCase):
     def test_media_without_export(self):
         self.reject(['--media'], 'ordinary-media=BLOCKED', 2)
 
+    def test_auth_rollback_without_export(self):
+        self.reject(['--auth-rollback'], 'auth-rollback=BLOCKED', 2)
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / 'missing'
+            self.reject(['--auth-rollback', '0' * 64, '--disposable-dump', missing,
+                         '--provenance', missing], 'auth-rollback=BLOCKED', 2)
+
     def test_reject_inputs_before_startup(self):
         with tempfile.TemporaryDirectory() as folder:
             dummy = Path(folder).resolve() / 'not-a-dump'
             dummy.write_text('invalid input\n')
             link = dummy.with_name('link')
             link.symlink_to(dummy)
-            for mode in ('--media', '--startup-only'):
+            for mode in ('--media', '--startup-only', '--auth-rollback'):
                 with self.subTest(mode=mode):
                     args = [mode, '0' * 64, '--disposable-dump', dummy, '--provenance', dummy]
                     self.reject(args, 'Provenance does not match')

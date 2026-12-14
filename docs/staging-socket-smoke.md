@@ -36,7 +36,23 @@ This runs the startup gate first, then inserts a synthetic owner, session and ca
 
 The driver decodes authenticated HTTP fMP4 and HLS responses offline and requires anonymous 401s. It keeps the worker input open until the server exits cleanly on SIGTERM, then terminates and reaps the worker and checks for leaked input readers and surviving worker processes. The script checks SQL disconnect. The camera address is metadata only; no RTSP connection is made. Neither the fixture tests alone nor this gate establishes real camera ingestion, tagged staging, or production readiness.
 
-If the verified files are unavailable, the gate is **BLOCKED**. Stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
+### Authenticated binary upgrade and rollback
+
+This gate is a separate opt-in, not part of the default socket smoke or the [public-only rehearsal](staging-acceptance.md#disposable-binary-upgrade-and-rollback-public-only). Use the same reviewed export and independent digest as startup-only. Also require local Git history, Python 3.12+, readable `/proc`, executable private `/tmp`, `performance_schema.threads` and a private network namespace with only loopback up.
+
+```sh
+GOPROXY=off GOMAXPROCS=2 scripts/staging/socket-smoke.sh --auth-rollback "$REVIEWED_SHA256" \
+  --disposable-dump /absolute/path/schema.sql \
+  --provenance /absolute/path/schema.provenance
+```
+
+The gate archives local `24b5aaf0dfd3ccef8503a04f094ee6b8eaf777c6` and committed checkout `HEAD` (not working-tree edits), builds both ordinary CLIs offline and requires distinct SHA-256 hashes. Both must reject the missing Alembic row before listening. The runner restores the verified row once, then switches the private `current` symlink from the pinned release to HEAD and back without reimporting, restarting MySQL or changing schema. Each launch checks readiness, health, version, the actual `/proc/<pid>/exe` identity and SHA-256, live SQL connections, clean SIGTERM exit and SQL disconnect.
+
+The pinned CLI registers a synthetic account. Its original bearer must still return the same single session ID on HEAD **before login** and again after rollback. Each release logs out a separate login bearer; all previously revoked bearers must return HTTP 401/code `167` on subsequent launches. Anonymous access must also fail. Bearers stay in supervisor memory. Success requires cleanup and proves binary/session compatibility only, not a schema downgrade, data restore or full staging acceptance.
+
+### Missing inputs
+
+Without a reviewed export, `--auth-rollback` reports `auth-rollback=BLOCKED` (exit 2) before building or starting services. If the verified files are unavailable, the gate is **BLOCKED**. Stop. Do not copy data or schemas from a production, shared or otherwise pre-existing database. Do not generate replacement DDL from Go code, use a test schema, edit the dump, or create a provenance file for an unverified export.
 
 ## Keep a reviewed export across reboots
 
@@ -84,6 +100,6 @@ Run `scripts/staging/export-schema-test.sh` from a Git checkout for offline dest
 
 ## What the result means
 
-The loader checks the hash on its private copy and imports it with DDL-only database privileges. Local file loading and MySQL client commands such as `source` and shell escapes are disabled for the import. `--no-data` omits the Alembic row; only after validating the source attestation and loading the table definitions does the runner insert the verified revision and synthetic Go settings into its own database. It then uses the existing HTTP assertions to check health/version, registration, login, anonymous denial and persisted sessions, authenticated ICE JSON/HMAC, logout and single-session revocation. Go must exit cleanly on SIGTERM. This is not a migration execution on the test host, full staging, a STUN/TURN packet test, or evidence of media/provider/browser parity.
+The loader checks the hash on its private copy and imports it with DDL-only database privileges. Local file loading and MySQL client commands such as `source` and shell escapes are disabled for the import. `--no-data` omits the Alembic row; only after validating the source attestation and loading the table definitions does the runner insert the verified revision and synthetic Go settings into its own database. In default mode it then uses the existing HTTP assertions to check health/version, registration, login, anonymous denial and persisted sessions, authenticated ICE JSON/HMAC, logout and single-session revocation. Go must exit cleanly on SIGTERM. This is not a migration execution on the test host, full staging, a STUN/TURN packet test, or evidence of media/provider/browser parity.
 
 On normal exit, failure or a handled signal the runner stops its own children and removes its private directory, including logs, without printing response bodies or tokens. After a hard kill, inspect only the exact run directory and verify process command lines against that run's datadir or binary before stopping its orphaned processes and deleting that directory. Never kill all MySQL instances or clean up paths with a wildcard.

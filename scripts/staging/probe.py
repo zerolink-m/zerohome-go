@@ -1,4 +1,4 @@
-"""Container-only HTTP client. Fixed staging alias; no external URLs or redirects."""
+"""Fixed staging alias or private loopback port; no external URLs or redirects."""
 
 import base64
 import hmac
@@ -17,8 +17,9 @@ def require(condition, message):
         raise ProbeFailure(message)
 
 
-def request(method, path, status, code, *, payload=None, token=None):
-    connection = http.client.HTTPConnection("go-api", 8000, timeout=5)
+def request(method, path, status, code, *, payload=None, token=None, loopback_port=None):
+    target = ("go-api", 8000) if loopback_port is None else ("127.0.0.1", loopback_port)
+    connection = http.client.HTTPConnection(*target, timeout=5)
     headers = {"User-Agent": "zerohome-staging-smoke/1", "Accept": "application/json"}
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -60,20 +61,30 @@ def check_health():
     print("PASS: Go readiness returned empty HTTP 200", flush=True)
 
 
-def main():
-    check_health()
-    credentials = {"email": "staging-smoke@example.test", "password": "staging-only-user-password"}
-    user = {**credentials, "name": "Stage", "surname": "Smoke"}
-    registered = request("POST", "/v1/auth/register", 201, "039", payload={"data": {"user": user}})
+CREDENTIALS = {"email": "staging-smoke@example.test", "password": "staging-only-user-password"}
+
+
+def login(send):
+    return send("POST", "/v1/auth/login", 200, "014", payload={"data": {"credentials": CREDENTIALS}})["token"]
+
+
+def create_sessions(send):
+    user = {**CREDENTIALS, "name": "Stage", "surname": "Smoke"}
+    registered = send("POST", "/v1/auth/register", 201, "039", payload={"data": {"user": user}})
     user_id = registered["user"]["id"]
     require(type(user_id) is int and user_id > 0, "Registration did not return a user ID")
-    logged_in = request("POST", "/v1/auth/login", 200, "014", payload={"data": {"credentials": credentials}})
-    token = logged_in["token"]
+    token = login(send)
     require(isinstance(token, str) and token and token != registered["token"], "Login did not issue a distinct session")
     path = f"/v1/users/{user_id}/sessions"
-    request("GET", path, 401, "177")
-    sessions = request("GET", path, 200, "000", token=token)["sessions"]
+    send("GET", path, 401, "177")
+    sessions = send("GET", path, 200, "000", token=token)["sessions"]
     require(isinstance(sessions, list) and len(sessions) == 2, "Expected two persisted sessions")
+    return user_id, registered["token"], token
+
+
+def main():
+    check_health()
+    user_id, registered_token, token = create_sessions(request)
     print("PASS: Go registration, login and protected MySQL-backed session read", flush=True)
 
     path = "/v1/webrtc/ice"
@@ -91,7 +102,7 @@ def main():
 
     request("POST", "/v1/auth/logout", 200, "034", token=token)
     request("GET", path, 401, "167", token=token)
-    remaining = request("GET", f"/v1/users/{user_id}/sessions", 200, "000", token=registered["token"])["sessions"]
+    remaining = request("GET", f"/v1/users/{user_id}/sessions", 200, "000", token=registered_token)["sessions"]
     require(isinstance(remaining, list) and len(remaining) == 1, "Logout did not remove exactly one session")
     print("PASS: logout revoked only the login session", flush=True)
 

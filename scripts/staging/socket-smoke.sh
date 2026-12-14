@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        "Usage: ${0##*/} [--startup-only TRUSTED_SHA256 | --media TRUSTED_SHA256] --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        "Usage: ${0##*/} [--startup-only TRUSTED_SHA256 | --media TRUSTED_SHA256 | --auth-rollback TRUSTED_SHA256] --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        'Auth rollback: require an independent digest and private loopback namespace; check sessions across pinned Go, HEAD and rollback.' \
         'Media: require an independent digest, private loopback namespace and FFmpeg; run startup then synthetic playback.' \
         'Startup only: require an independent digest; skip auth and ICE fixtures and probes.' \
         'Supply only a reviewed, schema-only export from a verified, freshly migrated disposable database.' \
@@ -15,9 +16,12 @@ die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage; exit 0; fi
 mode=full
-if [[ ${1:-} == --startup-only || ${1:-} == --media ]]; then
+if [[ ${1:-} == --startup-only || ${1:-} == --media || ${1:-} == --auth-rollback ]]; then
     mode=startup
-    if [[ $1 == --media ]]; then
+    if [[ $1 == --auth-rollback ]]; then
+        mode=rollback
+        [[ $# == 6 && -s ${4:-} && -s ${6:-} ]] || { printf '%s\n' 'auth-rollback=BLOCKED: reviewed migrated export, provenance and independent SHA-256 required' >&2; exit 2; }
+    elif [[ $1 == --media ]]; then
         mode=media
         [[ $# == 6 && -s ${4:-} && -s ${6:-} ]] || { printf '%s\n' 'ordinary-media=BLOCKED: reviewed migrated export, provenance and independent SHA-256 required' >&2; exit 2; }
     fi
@@ -85,7 +89,9 @@ cleanup() {
     if [[ -n $go_pid ]]; then stop_child "$go_pid" || rc=1; fi
     if [[ -n $mysql_pid ]]; then stop_child "$mysql_pid" || rc=1; fi
     rm -rf -- "$work" || rc=1
-    if (( rc == 0 && passed == 1 )) && [[ $mode == media ]]; then
+    if (( rc == 0 && passed == 1 )) && [[ $mode == rollback ]]; then
+        printf '%s\n' 'PASS: authenticated binary upgrade and rollback on one disposable socket database; scratch removed.'
+    elif (( rc == 0 && passed == 1 )) && [[ $mode == media ]]; then
         printf '%s\n' 'PASS: ordinary Go CLI and media worker startup and authenticated synthetic fMP4/HLS playback only. Full staging remains BLOCKED.'
     elif (( rc == 0 && passed == 1 )) && [[ $mode == startup ]]; then
         printf '%s\n' 'PASS: ordinary Go CLI startup, socket SQL, health and SIGTERM only.'
@@ -110,14 +116,16 @@ actual=$(sha256sum < "$work/schema.sql")
 clean() { env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C "$@"; }
 if [[ $mode == media ]]; then
     [[ -x /usr/bin/ffmpeg ]] || die 'Media worker requires /usr/bin/ffmpeg'
-    clean python3 -I -c 'import socket, sys; sys.exit([n for _, n in socket.if_nameindex()] != ["lo"])' || die 'Media requires a private loopback-only network namespace'
+fi
+if [[ $mode == media || $mode == rollback ]]; then
+    clean python3 -I -c 'import socket, sys; sys.exit([n for _, n in socket.if_nameindex()] != ["lo"])' || die 'Gate requires a private loopback-only network namespace'
 fi
 server_version=$(clean mysqld --no-defaults --version)
 [[ $server_version != *MariaDB* && $server_version =~ [[:space:]]Ver[[:space:]]8\.4\.([0-9]+)[^0-9] &&
     ${BASH_REMATCH[1]} -ge 8 ]] || die 'Host mysqld must be MySQL 8.4.8 or a newer 8.4 patch release'
 # Empty process environments and explicit cache and build settings: do not
 # use .env, GOENV, a workspace, VCS lookups, or downloads.
-printf '%s\n' 'Building current cmd/zerohome offline.'
+printf '%s\n' 'Building cmd/zerohome offline.'
 (
     cd -- "$repo"
     go_offline() {
@@ -125,6 +133,14 @@ printf '%s\n' 'Building current cmd/zerohome offline.'
             GOMAXPROCS=2 GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' CGO_ENABLED=0 go "$@"
     }
     [[ $(go_offline env GOVERSION) == go1.26.8 ]] || die 'Go 1.26.8 is required'
+    if [[ $mode == rollback ]]; then
+        clean python3 -I - "$here/binary-rollback-smoke.py" "$work" "$module_cache" <<'PY'
+from pathlib import Path
+import runpy, sys
+runpy.run_path(sys.argv[1])["socket_build"](Path(sys.argv[2]), sys.argv[3])
+PY
+        exit $?
+    fi
     go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome" ./cmd/zerohome || exit 1
     if [[ $mode == media ]]; then
         go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome-media-worker" ./cmd/zerohome-media-worker || exit 1
@@ -171,16 +187,24 @@ mysql_local --user=smoke_import --password=staging-only-import --database=stagin
 
 mysql_local --user=root --execute="DROP USER 'smoke_import'@'localhost'"
 cli=(env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C HOST=127.0.0.1 PORT=0
-    ZEROHOME_APP_VERSION=staging-smoke ZEROHOME_TRUST_PROXY_REAL_IP=0
+    GOMAXPROCS=2 GOPROXY=off ZEROHOME_APP_VERSION=staging-smoke ZEROHOME_TRUST_PROXY_REAL_IP=0
     ZEROHOME_MYSQL_DSN="staging_go:staging-only-mysql@unix($socket)/staging_go")
 
 # --no-data leaves the revision table empty. The ordinary CLI must refuse
 # this database before listening, then accept the same DB with the pinned row.
 if [[ $mode != full ]]; then
-    rc=0
-    timeout --kill-after=5s 20s "${cli[@]}" "$work/zerohome" >"$work/reject.log" 2>&1 || rc=$?
-    [[ $rc == 1 ]] && grep -Fq "does not have the expected Alembic revision $schema" "$work/reject.log" &&
-        ! grep -Fq 'zerohome listening on' "$work/reject.log" || die 'CLI did not reject missing schema revision before listening'
+    binaries=("$work/zerohome")
+    if [[ $mode == rollback ]]; then
+        binaries=()
+        while read -r commit _; do binaries+=("$work/$commit/zerohome"); done <"$work/releases"
+        [[ ${#binaries[@]} == 2 ]] || die 'Missing rollback binaries'
+    fi
+    for binary in "${binaries[@]}"; do
+        rc=0
+        timeout --kill-after=5s 20s "${cli[@]}" "$binary" >"$work/reject.log" 2>&1 || rc=$?
+        [[ $rc == 1 ]] && grep -Fq "does not have the expected Alembic revision $schema" "$work/reject.log" &&
+            ! grep -Fq 'zerohome listening on' "$work/reject.log" || die 'CLI did not reject missing schema revision before listening'
+    done
     printf '%s\n' 'PASS: Go rejected missing Alembic revision before listening'
 else
     cli+=(ZEROHOME_ENABLE_ICE_CONFIG=1)
@@ -197,6 +221,20 @@ SQL
 fi
 mysql_local --user=root --database=staging_go --execute="INSERT INTO alembic_version (version_num) VALUES ('$schema')"
 [[ $(mysql_local --user=root --database=staging_go --execute="SELECT IF(COUNT(*) = 1, MIN(version_num), '') FROM alembic_version" </dev/null) == "$schema" ]] || die 'Restored schema revision check failed'
+
+if [[ $mode == rollback ]]; then
+    # Keep synthetic bearers and all response data inside one supervisor.
+    timeout --kill-after=60s 180s "${cli[@]}" python3 -I - "$here/binary-rollback-smoke.py" "$work" <<'PY' || die 'Authenticated release rehearsal failed'
+from pathlib import Path
+import runpy, sys
+try:
+    runpy.run_path(sys.argv[1])["socket_rehearse"](Path(sys.argv[2]))
+except Exception as exc:
+    sys.exit(f"FAIL: {type(exc).__name__} (response and credentials withheld)")
+PY
+    passed=1
+    exit 0
+fi
 
 # Let the kernel assign an unused loopback port without a check/bind race.
 "${cli[@]}" "$work/zerohome" >"$work/go.log" 2>&1 &
