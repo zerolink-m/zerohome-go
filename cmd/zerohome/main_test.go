@@ -22,21 +22,37 @@ func TestConfigureWithoutDatabase(t *testing.T) {
 	}
 }
 
+func TestCameraMotionControlRequiresDatabase(t *testing.T) {
+	checkOptInRequiresDatabase(t, cameraMotionControlEnv)
+}
+
+func TestCameraMotionControlRejectsStaging(t *testing.T) {
+	t.Setenv(cameraMotionControlEnv, "1")
+	for _, key := range []string{stagingClusterEnableEnv, stagingCLIEnableEnv} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "1")
+			if err := run(); err == nil || !strings.Contains(err.Error(), "staging disallows camera motion control") {
+				t.Fatalf("expected early configuration rejection, got %v", err)
+			}
+		})
+	}
+}
+
 func TestConfigureMotionEventDeleteRequiresDatabase(t *testing.T) {
-	checkDeleteRequiresDatabase(t, motionEventDeleteEnv)
+	checkOptInRequiresDatabase(t, motionEventDeleteEnv)
 }
 
 func TestConfigureSwitchDeleteRequiresDatabase(t *testing.T) {
-	checkDeleteRequiresDatabase(t, switchDeleteEnv)
+	checkOptInRequiresDatabase(t, switchDeleteEnv)
 }
 
 func TestConfigureConnectionDeleteRequiresDatabase(t *testing.T) {
-	checkDeleteRequiresDatabase(t, connectionDeleteEnv)
+	checkOptInRequiresDatabase(t, connectionDeleteEnv)
 }
 
-func checkDeleteRequiresDatabase(t *testing.T, key string) {
+func checkOptInRequiresDatabase(t *testing.T, key string) {
 	t.Helper()
-	for _, k := range []string{switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv} {
+	for _, k := range []string{switchDeleteEnv, connectionDeleteEnv, motionEventDeleteEnv, cameraMotionControlEnv} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE", "")
@@ -53,7 +69,7 @@ func checkDeleteRequiresDatabase(t *testing.T, key string) {
 				t.Fatalf("expected a DB requirement for explicit opt-in, got %v", err)
 			}
 		} else if err != nil {
-			t.Fatalf("%s=%q should leave delete disabled: %v", key, flag, err)
+			t.Fatalf("%s=%q should leave feature disabled: %v", key, flag, err)
 		}
 	}
 }

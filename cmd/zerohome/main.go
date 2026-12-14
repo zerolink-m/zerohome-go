@@ -20,6 +20,7 @@ import (
 
 const supportedRevision = "49100_device_activity"
 const connectionDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_CONNECTION_DELETE"
+const cameraMotionControlEnv = "ZEROHOME_ENABLE_CAMERA_MOTION_CONTROL"
 const motionEventDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_MOTION_EVENT_DELETE"
 const switchDeleteEnv = "ZEROHOME_ALLOW_QUIESCENT_SWITCH_DELETE"
 
@@ -52,6 +53,15 @@ func configureService(parent context.Context, version, dsn string, staging *stag
 }
 
 func configureDatabase(parent context.Context, version, dsn string, staging *stagingCLIConfig, pipe stagingCLIRuntime, media httpapi.MediaConfig) (http.Handler, *sql.DB, error) {
+	media.EnableCameraMotionControl = os.Getenv(cameraMotionControlEnv) == "1"
+	if media.EnableCameraMotionControl {
+		if staging != nil || pipe != nil {
+			return nil, nil, errors.New("camera motion control requires ordinary mode")
+		}
+		if dsn == "" {
+			return nil, nil, errors.New("camera motion control requires ZEROHOME_MYSQL_DSN")
+		}
+	}
 	media.AllowQuiescentCameraDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_CAMERA_DELETE") == "1"
 	media.AllowQuiescentUserDelete = os.Getenv("ZEROHOME_ALLOW_QUIESCENT_USER_DELETE") == "1"
 	media.AllowQuiescentConnectionDelete = os.Getenv(connectionDeleteEnv) == "1"
@@ -226,6 +236,9 @@ func run() error {
 		return err
 	}
 	if stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1" {
+		if os.Getenv(cameraMotionControlEnv) == "1" {
+			return errors.New("staging disallows camera motion control")
+		}
 		if motionS3Configured(env) {
 			return errors.New("staging disallows motion S3 configuration")
 		}

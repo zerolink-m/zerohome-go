@@ -16,6 +16,8 @@ type MotionPhotoReader interface {
 // issuance.
 type MediaConfig struct {
 	RecordingRoot string
+	// EnableCameraMotionControl exposes persisted pause intent in ordinary mode only.
+	EnableCameraMotionControl bool
 	// The caller owns these stores for the handler lifetime. Only events
 	// without an object key may use the legacy local layout.
 	MotionPhotoStore       MotionPhotoReader

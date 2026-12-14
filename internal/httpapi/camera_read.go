@@ -47,15 +47,22 @@ type cameraBulkRepository interface {
 	ReadCameraMetadataBulk(context.Context, store.Principal, []int64) ([]store.CameraMetadata, error)
 }
 
-func (s *server) readCameraMetadata(r *http.Request, repo cameraReadRepository, rawID string, bulk bool) (cursedapi.Result, error) {
-	var result cursedapi.Result
-	now := s.now()
+func (s *server) limitCameraRead(r *http.Request, now time.Time) error {
 	const capacity, refill = 60, 1
 	remaining, retry := s.cameraReadLimit.take(s.clientIP(r), now, capacity, refill)
 	if retry > 0 {
 		info := r.Context().Value(requestKey{}).(requestInfo)
 		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
-		return result, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+		return s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+	}
+	return nil
+}
+
+func (s *server) readCameraMetadata(r *http.Request, repo cameraReadRepository, rawID string, bulk bool) (cursedapi.Result, error) {
+	var result cursedapi.Result
+	now := s.now()
+	if err := s.limitCameraRead(r, now); err != nil {
+		return result, err
 	}
 	var query runtimeQuery
 	if rawID == "" {
