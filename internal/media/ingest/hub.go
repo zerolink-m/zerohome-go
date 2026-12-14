@@ -220,6 +220,22 @@ func (h *Hub) SubscribeGeneration(generation uint64) (*Subscription, bool) {
 	return h.subscribe(true), true
 }
 
+// SubscribeLiveGeneration sends the init segment and future fragments only.
+// Analytics must not treat a cached GOP of unknown age as a fresh observation.
+// Decoding may have to wait for the next keyframe.
+func (h *Hub) SubscribeLiveGeneration(generation uint64) (*Subscription, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.generation != generation {
+		return nil, false
+	}
+	s := h.subscribe(false)
+	if h.init != nil {
+		h.push(s, h.init)
+	}
+	return s, true
+}
+
 func (h *Hub) subscribe(replay bool) *Subscription {
 	s := &Subscription{hub: h, ready: make(chan struct{}, 1)}
 	h.subs[s] = struct{}{}
