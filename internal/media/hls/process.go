@@ -70,6 +70,19 @@ func StartProcess(ctx context.Context, t *Timeline, hub *ingest.Hub, opts Proces
 	return startGeneration(ctx, t, hub, hub.Generation(), opts)
 }
 
+// StartProcessGeneration is StartProcess pinned to a caller-selected generation.
+// A concurrent reset must never redirect the child to a replacement source.
+func StartProcessGeneration(ctx context.Context, t *Timeline, hub *ingest.Hub, generation uint64, opts ProcessOptions) (*Process, error) {
+	if hub == nil {
+		return nil, ErrProcessStart
+	}
+	source := hub.Generation()
+	if source.ID != generation {
+		return nil, ingest.ErrStaleProducer
+	}
+	return startGeneration(ctx, t, hub, source, opts)
+}
+
 func startGeneration(ctx context.Context, t *Timeline, hub *ingest.Hub, source ingest.Generation, opts ProcessOptions) (*Process, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

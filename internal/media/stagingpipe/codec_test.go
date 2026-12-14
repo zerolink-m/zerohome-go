@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -230,6 +232,34 @@ func rejectRecord(t *testing.T, want error, bad Record, prefix ...Record) {
 	}
 	if out, err := r.Next(); out.Kind != 0 || !errors.Is(err, want) {
 		t.Fatalf("reader accepted invalid record or returned wrong error: %v", err)
+	}
+}
+
+func TestCollectSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	want := snapshotRecord(5, 2).Snapshot
+	open := func(name string) (*os.File, error) { return os.Open(filepath.Join(dir, name)) }
+	for i, a := range want.Assets {
+		if err := os.WriteFile(filepath.Join(dir, a.Name), a.TS, 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, next, err := CollectSnapshot(want.Playlist, 6, open)
+		if i == 0 {
+			if got != nil || next != 6 || err != nil {
+				t.Fatalf("evicted window advanced: next=%d err=%v", next, err)
+			}
+		} else if err != nil || next != 7 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("incomplete snapshot: next=%d err=%v", next, err)
+		}
+	}
+	if got, next, err := CollectSnapshot(want.Playlist, 7, nil); got != nil || next != 7 || err != nil {
+		t.Fatal("unchanged window advanced")
+	}
+	if err := os.Truncate(filepath.Join(dir, want.Assets[1].Name), MaxTSBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if got, next, err := CollectSnapshot(want.Playlist, 6, open); got != nil || next != 6 || !errors.Is(err, ErrSnapshot) {
+		t.Fatal("accepted oversized segment")
 	}
 }
 
