@@ -22,8 +22,9 @@ import (
 // Honor cancellation and join all source work before returning.
 type Source func(context.Context, *ingest.Hub, uint64) error
 
-// Config binds one trusted camera to its transport and WebRTC input. Accept
-// and Bind must support successive acquisitions and obey New's isolation rules.
+// Config binds one trusted camera. For recording only, set Record and Source
+// and omit Secret, Accept and Bind together. Otherwise both adapters are
+// required and must support successive acquisitions and New's isolation rules.
 type Config struct {
 	Hub    *ingest.Hub
 	Secret string
@@ -33,6 +34,10 @@ type Config struct {
 	// Source transfers exclusive hub ownership to this task. If nil, the
 	// external owner must reset the hub before each acquisition as before.
 	Source Source
+}
+
+func (c Config) recordingOnly() bool {
+	return c.Record && c.Source != nil && c.Secret == "" && c.Accept == nil && c.Bind == nil
 }
 
 type binding struct {
@@ -52,7 +57,8 @@ func NewFactory(nodeID, root string, configs map[int64]Config, limits recorder.R
 	hubs := make(map[int64]*ingest.Hub, len(configs))
 	enabled := make(map[int64]bool, len(configs))
 	for id, cfg := range configs {
-		if id > math.MaxUint32 || strings.TrimSpace(cfg.Secret) == "" || cfg.Accept == nil || cfg.Bind == nil {
+		adapters := strings.TrimSpace(cfg.Secret) != "" && cfg.Accept != nil && cfg.Bind != nil
+		if id > math.MaxUint32 || (!adapters && !cfg.recordingOnly()) {
 			return nil, recorder.ErrBinding
 		}
 		bindings[id] = &binding{Config: cfg, stopTimeout: stopTimeout}
