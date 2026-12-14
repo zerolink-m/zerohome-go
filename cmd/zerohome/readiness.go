@@ -10,9 +10,13 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
+type startupReadiness interface{ ready() bool }
+
 // A successful claim query (including an empty queue) establishes startup,
 // not delivery, ongoing queue health or provider reachability.
 type queueReadiness struct{ polled atomic.Bool }
+
+func (q *queueReadiness) ready() bool { return q == nil || q.polled.Load() }
 
 type observedQueue struct {
 	standaloneRepository
@@ -29,7 +33,7 @@ func (q observedQueue) ClaimNotificationJobs(ctx context.Context, node string, n
 
 // Install only inside the post-startup serve callback. Its lifetime is canceled
 // on shutdown or terminal worker failure, before HTTP drains.
-func ordinaryReadiness(lifetime context.Context, next http.Handler, db *sql.DB, poll *queueReadiness) http.Handler {
+func ordinaryReadiness(lifetime context.Context, next http.Handler, db *sql.DB, startup startupReadiness) http.Handler {
 	var ping func(context.Context) error
 	if db != nil {
 		ping = db.PingContext
@@ -45,7 +49,7 @@ func ordinaryReadiness(lifetime context.Context, next http.Handler, db *sql.DB, 
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if !dependenciesReady(r.Context(), lifetime, ping, poll) {
+		if !dependenciesReady(r.Context(), lifetime, ping, startup) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -53,8 +57,8 @@ func ordinaryReadiness(lifetime context.Context, next http.Handler, db *sql.DB, 
 	})
 }
 
-func dependenciesReady(request, lifetime context.Context, ping func(context.Context) error, poll *queueReadiness) bool {
-	if lifetime.Err() != nil || request.Err() != nil || poll != nil && !poll.polled.Load() {
+func dependenciesReady(request, lifetime context.Context, ping func(context.Context) error, startup startupReadiness) bool {
+	if lifetime.Err() != nil || request.Err() != nil || startup != nil && !startup.ready() {
 		return false
 	}
 	if ping == nil {
@@ -64,5 +68,5 @@ func dependenciesReady(request, lifetime context.Context, ping func(context.Cont
 	defer cancel()
 	stop := context.AfterFunc(lifetime, cancel)
 	defer stop()
-	return ping(ctx) == nil && ctx.Err() == nil && lifetime.Err() == nil
+	return ping(ctx) == nil && ctx.Err() == nil && lifetime.Err() == nil && (startup == nil || startup.ready())
 }
