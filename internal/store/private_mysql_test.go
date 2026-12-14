@@ -22,6 +22,7 @@ func TestPrivateMySQL(t *testing.T) {
 		name string
 		run  func(*testing.T, context.Context, *sql.DB)
 	}{
+		{"auth_lifecycle", testAuthLifecycleMySQL},
 		{"camera_patch", testCameraPatchMySQL},
 		{"switch_patch", testSwitchPatchMySQL},
 		{"connection_create", testCreateDisabledConnectionMySQL},

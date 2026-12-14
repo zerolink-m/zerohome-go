@@ -219,6 +219,11 @@ func TestAuthLifecycleMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	testAuthLifecycleMySQL(t, ctx, db)
+}
+
+func testAuthLifecycleMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	exec := func(stmt string, args ...any) {
