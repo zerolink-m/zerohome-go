@@ -28,6 +28,12 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/" ./cmd/zerohome ./cmd/zerohome-media-worker
+      - name: Cross-compile server and media worker for Linux ARM64
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: go build -mod=readonly -trimpath -buildvcs=false -o /dev/null ./cmd/zerohome ./cmd/zerohome-media-worker
       - name: Check offline media gate controls
         run: python3 -I scripts/staging/test_local_media_regression.py
   synthetic-media:
