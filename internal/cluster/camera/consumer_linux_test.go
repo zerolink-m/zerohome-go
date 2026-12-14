@@ -1,6 +1,7 @@
 package camera_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/media/recorder"
 	"github.com/zerolink-m/zerohome-go/internal/media/relay"
 	"github.com/zerolink-m/zerohome-go/internal/store"
+	"github.com/zerolink-m/zerohome-go/internal/testmysql"
 )
 
 type repository struct {
@@ -694,6 +696,11 @@ func TestRecordingOnlyTaskHooks(t *testing.T) {
 	})
 }
 
+// Two GOPs without a trailer rotate one complete clip and leave another pending.
+func syntheticGOPs(ctx context.Context) ([]byte, error) {
+	return exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10", "-t", "2", "-c:v", "libx264", "-threads:v", "1", "-g", "10", "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1").Output()
+}
+
 func TestRecordingOnlyFFmpeg(t *testing.T) {
 	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
 		t.Skip("set ZEROHOME_TEST_FFMPEG=1")
@@ -707,7 +714,7 @@ func TestRecordingOnlyFFmpeg(t *testing.T) {
 	defer stop()
 	h := ingest.New(0, 0)
 	cfg := camera.Config{Hub: h, Record: true, Source: func(ctx context.Context, h *ingest.Hub, gen uint64) error {
-		media, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10", "-t", "2", "-c:v", "libx264", "-threads:v", "1", "-g", "10", "-movflags", "frag_keyframe+empty_moov+default_base_moof+skip_trailer", "-f", "mp4", "pipe:1").Output()
+		media, err := syntheticGOPs(ctx)
 		if err != nil {
 			return err
 		}
@@ -748,5 +755,170 @@ func TestRecordingOnlyFFmpeg(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+// Requires ZEROHOME_TEST_FFMPEG=1 and ZEROHOME_STORE_TEST_MYSQLD=/absolute/path/to/mysqld.
+func TestRunNodeRecordingOnlyMySQL(t *testing.T) {
+	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
+		t.Skip("set ZEROHOME_TEST_FFMPEG=1")
+	}
+	server := testmysql.Start(t)
+	if _, err := server.Admin.ExecContext(t.Context(), "CREATE DATABASE camera_test"); err != nil {
+		t.Fatal(err)
+	}
+	db := server.Open(t, "camera_test")
+	for _, stmt := range []string{
+		`CREATE TABLE nodes (node_id VARCHAR(64) PRIMARY KEY, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, capabilities JSON, configuration JSON, version VARCHAR(64), address VARCHAR(255))`,
+		"CREATE TABLE camera_assignment_locks (`function` VARCHAR(32) PRIMARY KEY, sequence BIGINT NOT NULL)",
+		"INSERT INTO camera_assignment_locks VALUES ('ingest',0)",
+		`CREATE TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT, PRIMARY KEY (node_id, capability))`,
+		`CREATE TABLE cams (id INT PRIMARY KEY, enabled BOOLEAN, connection_resource_id INT, address VARCHAR(64))`,
+		`INSERT INTO cams VALUES (7,1,NULL,'local')`,
+		"CREATE TABLE assignments (id BIGINT PRIMARY KEY AUTO_INCREMENT, `function` VARCHAR(32) NOT NULL," + `
+			resource_id INT NOT NULL, owner_node_id VARCHAR(64), generation BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, holder VARCHAR(64),
+			motion_active BOOLEAN NOT NULL DEFAULT FALSE, transfer_node_id VARCHAR(64), transfer_expires_at BIGINT,
+			UNIQUE KEY (` + "`function`" + `, resource_id)) ENGINE=InnoDB`,
+	} {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	node := runtime.NodeConfig{IdentityPath: filepath.Join(t.TempDir(), "identity"), NodeID: "node",
+		Advertisement:     store.ClusterNodeAdvertisement{Version: "test", Capabilities: map[string]bool{"ingest": true}},
+		HeartbeatInterval: time.Second, WriteTimeout: time.Second, ReconcileInterval: 50 * time.Millisecond, SnapshotTimeout: time.Second,
+		TTL: 12 * time.Second, RenewInterval: 3 * time.Second, StopTimeout: 3 * time.Second}
+	var generation int64
+	for _, tc := range []struct {
+		name string
+		want error
+	}{{"cancel", context.Canceled}, {"lease_loss", worker.ErrLeaseLost}} {
+		t.Run(tc.name, func(t *testing.T) {
+			generation++
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			root := t.TempDir()
+			dir := filepath.Join(root, "7")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			h := ingest.New(0, 0)
+			started := make(chan store.ClusterLease, 1)
+			lateFeed := make(chan error, 1)
+			cfg := camera.Config{Hub: h, Record: true, Source: func(work context.Context, hub *ingest.Hub, gen uint64) error {
+				lease, ok := worker.CurrentLease(work)
+				if !ok || hub != h || h.Viewers() != 1 {
+					return errors.New("missing live lease or recorder subscription")
+				}
+				started <- lease
+				media, err := syntheticGOPs(work)
+				if err != nil {
+					return err
+				}
+				if err := hub.Feed(gen, media); err != nil {
+					return err
+				}
+				<-work.Done()
+				// Only probe once the local worker has detected the loss, not
+				// in the interval between the SQL update and the next renewal.
+				lateFeed <- hub.Feed(gen, media)
+				return work.Err()
+			}}
+			limits := recorder.Rotation{TargetDuration: time.Second, MaxBytes: recorder.MaxInputBytes, MaxClips: 2}
+			factory, err := camera.NewFactory(node.NodeID, root, map[int64]camera.Config{7: cfg}, limits, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var result error
+			go func() {
+				defer close(done)
+				result = runtime.RunNode(ctx, db, node, map[string]runtime.Factory{"ingest": factory})
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("node did not exit")
+				}
+			}()
+			var lease store.ClusterLease
+			select {
+			case lease = <-started:
+			case <-done:
+				t.Fatalf("early node exit: %v", result)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			const key = " WHERE `function`='ingest' AND resource_id=7"
+			var live bool
+			err = db.QueryRowContext(ctx, "SELECT owner_node_id=? AND holder=? AND generation=? AND expires_at>UNIX_TIMESTAMP() FROM assignments"+key, node.NodeID, lease.Holder, generation).Scan(&live)
+			if err != nil || !live || lease.Function != "ingest" || lease.ResourceID != 7 || lease.OwnerNodeID != node.NodeID || lease.Holder == "" || lease.Generation != generation {
+				t.Fatalf("unexpected acquisition: %+v live=%v err=%v", lease, live, err)
+			}
+			var clip string
+			for clip == "" {
+				select {
+				case <-done:
+					t.Fatalf("exit before publication: %v", result)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(20 * time.Millisecond):
+					paths, err := filepath.Glob(filepath.Join(dir, "*.mp4"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(paths) > 0 {
+						clip = paths[0]
+					}
+				}
+			}
+			before, err := os.ReadFile(clip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames, err := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-f", "mov", "-i", clip, "-map", "0:v:0", "-threads:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1").Output()
+			if err != nil || len(frames) != 128*72*10 {
+				t.Fatalf("decode: %d bytes, %v", len(frames), err)
+			}
+			condition := "owner_node_id IS NULL AND holder IS NULL AND expires_at=0 AND generation=?"
+			if tc.want == context.Canceled {
+				cancel()
+			} else {
+				if _, err := db.ExecContext(ctx, "UPDATE assignments SET owner_node_id='peer',holder='replacement',generation=generation+1"+key); err != nil {
+					t.Fatal(err)
+				}
+				condition = "owner_node_id='peer' AND holder='replacement' AND generation=?+1"
+			}
+			select {
+			case <-done:
+			case <-time.After(6 * time.Second):
+				t.Fatal("node did not join recorder")
+			}
+			if !errors.Is(result, tc.want) || h.Viewers() != 0 {
+				t.Fatalf("unexpected shutdown: %v viewers=%d", result, h.Viewers())
+			}
+			select {
+			case err := <-lateFeed:
+				if !errors.Is(err, ingest.ErrStaleProducer) {
+					t.Fatalf("late publish was not fenced: %v", err)
+				}
+			default:
+				t.Fatal("node exited without joining source cleanup")
+			}
+			var intact bool
+			if err := db.QueryRowContext(t.Context(), "SELECT "+condition+" FROM assignments"+key, generation).Scan(&intact); err != nil || !intact {
+				t.Fatalf("wrong assignment after stop: %v", err)
+			}
+			paths, err := filepath.Glob(filepath.Join(dir, "*.mp4"))
+			if err != nil || len(paths) != 1 || paths[0] != clip {
+				t.Fatalf("unexpected publication: %v %v", paths, err)
+			}
+			if after, err := os.ReadFile(clip); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("completed clip changed: %v", err)
+			}
+		})
 	}
 }
