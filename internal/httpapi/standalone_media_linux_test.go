@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
@@ -37,7 +38,7 @@ func TestStandaloneMediaWorkersMySQL(t *testing.T) {
 	}
 	db := mysql.Open(t, "media")
 	repo := store.Store{DB: db}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	execSQL := func(stmt string, args ...any) {
 		t.Helper()
@@ -144,6 +145,99 @@ func TestStandaloneMediaWorkersMySQL(t *testing.T) {
 		t.Fatalf("unexpected supervisor results: %v", err)
 	}
 
+	// Hold the synthetic launcher at the generation boundary. No viewers,
+	// producer callbacks or worker exits can trigger these cancellations.
+	execSQL(`UPDATE cams SET owner=5 WHERE id=42`)
+	for _, change := range []string{"owner", "password", "cluster", "database unavailable", "shutdown"} {
+		t.Run(change, func(t *testing.T) {
+			parent, shutdown := context.WithCancel(ctx)
+			defer shutdown()
+			entered := make(chan struct{}, 2)
+			var peer context.Context
+			released := make(chan int64, 2)
+			tr := StandaloneMediaTransport{
+				Pin: func(_ context.Context, c store.StandaloneCamera, src store.CameraStreamSource) (workersupervisor.Generation, error) {
+					header, err := workerpipe.EncodeHeader(c.CameraID, src)
+					return workersupervisor.Generation{Binding: header, Feed: func(context.Context, io.Writer) error { return nil }, Release: func() error {
+						released <- c.CameraID
+						if change == "password" {
+							return io.ErrClosedPipe
+						}
+						return nil
+					}}, err
+				},
+				Launcher: func(attempt context.Context, camera store.StandaloneCamera) (*exec.Cmd, error) {
+					if camera.CameraID == 43 {
+						peer = attempt
+					}
+					entered <- struct{}{}
+					<-attempt.Done()
+					return nil, attempt.Err()
+				},
+			}
+			cameras := list[:1]
+			if change == "owner" {
+				cameras = list
+			}
+			_, start := build(cameras, tr)
+			done := make(chan error, 1)
+			go func() { done <- start(parent) }()
+			for range cameras {
+				select {
+				case <-entered:
+				case <-time.After(4 * time.Second):
+					t.Fatal("idle generation did not start")
+				}
+			}
+			want := workersupervisor.ErrBinding
+			switch change {
+			case "owner":
+				execSQL(`UPDATE cams SET owner=9 WHERE id=42`)
+			case "password":
+				execSQL(`UPDATE cams SET password='rotated' WHERE id=42`)
+				want = workersupervisor.ErrCleanup
+			case "cluster":
+				execSQL(`UPDATE global_settings SET value='true'`)
+			case "database unavailable":
+				// Temporarily exhaust the pool, without stopping the private server.
+				db.SetMaxOpenConns(1)
+				defer db.SetMaxOpenConns(0)
+				conn, err := db.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+			case "shutdown":
+				want = context.Canceled
+				shutdown()
+			}
+			select {
+			case id := <-released:
+				if id != 42 {
+					t.Fatal("wrong camera stopped")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("idle lease was not revoked")
+			}
+			if change == "owner" {
+				if peer == nil || peer.Err() != nil {
+					t.Fatal("peer stopped")
+				}
+				shutdown()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, want) || len(released) != len(cameras)-1 {
+					t.Fatalf("shutdown: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("monitor did not join")
+			}
+		})
+		execSQL(`UPDATE cams SET owner=5, password='' WHERE id=42`)
+		execSQL(`UPDATE global_settings SET value='false'`)
+	}
+
 	// Mutations during pinning must prevent launch and release the lease.
 	for _, stmt := range []string{`UPDATE cams SET password='changed' WHERE id=43`, `UPDATE global_settings SET value='true'`, "pin error", "cleanup error", `DROP TABLE cams`} {
 		tr := transport
@@ -175,4 +269,52 @@ func TestStandaloneMediaWorkersMySQL(t *testing.T) {
 		execSQL(`UPDATE cams SET password='never-echo' WHERE id=43`)
 		execSQL(`UPDATE global_settings SET value='false'`)
 	}
+}
+
+func TestStandaloneMediaMonitorRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, revoke := context.WithCancelCause(t.Context())
+		defer revoke(nil)
+		checking := make(chan struct{})
+		joined := false
+		release := monitorSource(parent, func(check context.Context) error {
+			close(checking)
+			<-check.Done()
+			joined = true
+			return check.Err()
+		}, revoke, func() error {
+			if !joined {
+				t.Fatal("released before probe joined")
+			}
+			return io.ErrClosedPipe
+		})
+		<-checking
+		if err := release(); err != io.ErrClosedPipe || parent.Err() != nil {
+			t.Fatal("normal release revoked supervisor or lost cleanup failure")
+		}
+	})
+}
+
+func TestStandaloneMediaMonitorPeriodic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, revoke := context.WithCancelCause(t.Context())
+		defer revoke(nil)
+		checks := 0
+		release := monitorSource(parent, func(probe context.Context) error {
+			checks++
+			if checks < 3 {
+				return nil
+			}
+			<-probe.Done()
+			return probe.Err()
+		}, revoke, func() error { return nil })
+		select {
+		case <-parent.Done():
+		case <-time.After(6 * time.Second):
+			t.Fatal("periodic checks did not time out")
+		}
+		if release() != nil || checks != 3 || context.Cause(parent) != workersupervisor.ErrBinding {
+			t.Fatal("expected terminal revocation after consecutive healthy checks")
+		}
+	})
 }
