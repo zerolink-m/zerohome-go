@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	cursedapi "github.com/zerolink-m/cursedapi-go"
@@ -51,20 +50,8 @@ func (s *server) switchDiscoveryOperation(detail bool) object {
 	child := fields(maps.Clone(props))
 	props["children"] = object{"type": []string{"array", "null"}, "items": child}
 	item := fields(props)
-	codes := []string{"167", "170", "177", "321"}
 	if detail {
-		return s.discoveryOperation("Метаданные выключателя", "000", fields(object{"switch": item}), append(codes, "215", "269")...)
+		return s.discoveryOperation("Метаданные выключателя", "000", discoveryObject(object{"switch": item}, "switch"), "167", "170", "177", "321", "215", "269")
 	}
-	settings := fields(object{
-		"total": integer, "limit": integer, "offset": integer, "order": text, "sort_by": optionalText,
-		"search": optionalText, "search_column": optionalText, "search_method": optionalText, "filter": object{"type": "null"},
-	})
-	data := fields(object{"switches": object{"type": "array", "items": item}, "settings": settings})
-	codes = append(codes, "066", "125", "127", "129", "153", "158", "297", "300", "351")
-	shape := s.discoveryOperation("Метаданные выключателей", "000", data, codes...)
-	s.addDiscoveryResponse(shape["responses"].(map[string][]object), "019", "result_019", "Пустая страница", data)
-	query := readDiscoveryQuery(strings.Join(switchColumns, ", "))
-	query["order"] = optionalDiscoveryString("asc или desc для всех полей или через запятую для каждого. Без sort_by: id asc; без order все поля по возрастанию.")
-	shape["query"] = query
-	return shape
+	return s.runtimeListDiscovery("Метаданные выключателей", "switches", switchColumns, item)
 }

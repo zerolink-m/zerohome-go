@@ -265,6 +265,14 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 				return nil, err
 			}
 		}
+		if _, ok := repo.(cameraReadRepository); ok {
+			if err := s.registerReadDiscovery("/v1/cams", "", s.cameraDiscoveryOperation(false), nil); err != nil {
+				return nil, err
+			}
+			if err := s.registerReadDiscovery("/v1/cams/{id}", "id", s.cameraDiscoveryOperation(true), s.checkCameraDiscovery); err != nil {
+				return nil, err
+			}
+		}
 		if _, ok := repo.(motionReadRepository); ok {
 			if err := s.registerMotionDiscovery(); err != nil {
 				return nil, err

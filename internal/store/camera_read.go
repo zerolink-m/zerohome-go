@@ -98,6 +98,23 @@ func cameraOwnerColumn(column string) string {
 	return "CASE WHEN cam.owner = ? THEN " + column + " END"
 }
 
+// CheckCameraDiscovery uses the read grant without projecting camera sources or credentials.
+func (s Store) CheckCameraDiscovery(ctx context.Context, p Principal, id int64) error {
+	if p.UserID <= 0 {
+		return ErrForbidden
+	}
+	if s.DB == nil {
+		return ErrNoDB
+	}
+	where, args := cameraVisibility(p)
+	var one int
+	err := s.DB.QueryRowContext(ctx, `SELECT 1`+where+` AND cam.id = ?`, append(args, id)...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrCameraNotFound
+	}
+	return err
+}
+
 func (s Store) ReadCameraMetadata(ctx context.Context, p Principal, id int64) (CameraMetadata, error) {
 	if p.UserID <= 0 {
 		return CameraMetadata{}, ErrForbidden
