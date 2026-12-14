@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +21,7 @@ import (
 
 func TestFFmpegRotatedRecordingHTTP(t *testing.T) {
 	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
-		t.Skip("set ZEROHOME_TEST_FFMPEG=1 to test with FFmpeg")
+		t.Skip("set ZEROHOME_TEST_FFMPEG=1 to test with FFmpeg and ffprobe")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -92,6 +93,22 @@ func TestFFmpegRotatedRecordingHTTP(t *testing.T) {
 	for _, row := range rows {
 		discovered = append(discovered, row.(map[string]any)["id"].(string))
 	}
+	snapshot := func(id, query string) []byte {
+		t.Helper()
+		w := get("42", "/"+id+"/snapshot"+query, "")
+		if w.Code != 200 || w.Header().Get("Content-Type") != "image/jpeg" || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("snapshot %s%s: %d %v", id, query, w.Code, w.Header())
+		}
+		img, err := jpeg.Decode(bytes.NewReader(w.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("decode snapshot %s%s: %v", id, query, err)
+		}
+		if bounds := img.Bounds(); bounds.Dx() != 128 || bounds.Dy() != 96 {
+			t.Fatalf("snapshot %s%s: unexpected bounds %v", id, query, bounds)
+		}
+		return w.Body.Bytes()
+	}
+	var previous []byte
 	for _, id := range ids {
 		if !slices.Contains(discovered, id) {
 			t.Fatalf("missing %s in %v", id, discovered)
@@ -121,9 +138,31 @@ func TestFFmpegRotatedRecordingHTTP(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("decode served %s: %v: %s", id, err, out)
 		}
+
+		// Each GOP has ten frames at 10 fps. Verify that the default one-second
+		// seek is at EOF, then compare the fallback with an explicit first frame.
+		probe := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "pipe", "-f", "mov",
+			"-select_streams", "v:0", "-show_entries", "stream=start_time,duration", "-of", "csv=p=0", "pipe:0")
+		probe.Env = []string{"LC_ALL=C"}
+		probe.Stdin = bytes.NewReader(clip)
+		if out, err := probe.CombinedOutput(); err != nil || string(out) != "0.000000,1.000000\n" {
+			t.Fatalf("expected one-second clip %s starting at zero: %v, %q", id, err, out)
+		}
+		got := snapshot(id, "")
+		if !bytes.Equal(got, snapshot(id, "?at=0")) {
+			t.Fatalf("default snapshot did not fall back to frame zero for %s", id)
+		}
+		if bytes.Equal(got, previous) {
+			t.Fatal("distinct rotated clips served identical snapshots")
+		}
+		previous = got
 	}
 	checkDenied := func(camera string) {
 		t.Helper()
+		for _, id := range ids {
+			w := get(camera, "/"+id+"/snapshot", "")
+			checkSessionItemEnvelope(t, w, 404, "215")
+		}
 		for _, suffix := range []string{"", "/" + ids[0], "/" + ids[0] + "/file"} {
 			w := get(camera, suffix, "bytes=32-127")
 			checkSessionItemEnvelope(t, w, 404, "215")
