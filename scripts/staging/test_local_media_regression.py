@@ -16,6 +16,8 @@ class MediaGateTest(unittest.TestCase):
         def simulate(args, **kwargs):
             package = 'github.com/zerolink-m/zerohome-go/' + args[-1].removeprefix('./')
             names = args[args.index('-run') + 1][2:-2].split('|')
+            if 'TestLiveMotionWorker' in names:
+                names = ['TestLiveMotionWorker/cancel', 'TestLiveMotionWorker/lease_loss', *names]
             events = [dict(Package=package, Action='pass', Test=name) for name in names]
             events.append(dict(Package=package, Action='pass'))
             if change:
@@ -29,6 +31,11 @@ class MediaGateTest(unittest.TestCase):
 
     def test_complete(self):
         self.assertEqual(self.run_gate(), 0)
+
+    def test_parent_pass_without_lease_loss(self):
+        def omit_lease_loss(events):
+            events[:] = [e for e in events if e.get('Test') != 'TestLiveMotionWorker/lease_loss']
+        self.assertNotEqual(self.run_gate(omit_lease_loss), 0)
 
     def test_nonzero_exit(self):
         self.assertNotEqual(self.run_gate(exit_code=1), 0)

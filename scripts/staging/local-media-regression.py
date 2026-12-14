@@ -12,6 +12,8 @@ CASES = {
                          'TestMediaWorkerWire', 'TestMediaWorkerDelivery',
                          'TestMediaWorkerIdentity', 'TestMediaWorkerWriteFailures'),
     'internal/cluster/relay': ('TestRecordingRelayWorkerLifecycle',),
+    'internal/cluster/motion': ('TestLiveMotionWorker', 'TestLiveMotionWorker/cancel',
+                                'TestLiveMotionWorker/lease_loss'),
     'internal/media/motionframes': ('TestSyntheticGenerationLoss', 'TestIdleShutdown',
                                     'TestLiveSubscriptionSkipsCachedVideo'),
     'internal/media/workerpipe': ('TestRejectStaleGeneration',
@@ -25,8 +27,10 @@ def main():
     env.update(GOWORK='off', GOFLAGS='', GOPROXY='off', GOTOOLCHAIN='local',
                ZEROHOME_TEST_FFMPEG='1')
     for package, names in CASES.items():
+        # Go splits -run at slashes. Select parents and verify subtests in the event stream.
+        parents = [name for name in names if '/' not in name]
         run = subprocess.run(['go', 'test', '-mod=readonly', '-race', '-json', '-count=1',
-                              '-tags=webrtc_fixture', '-timeout=180s', '-run', '^(' + '|'.join(names) + ')$', './' + package],
+                              '-tags=webrtc_fixture', '-timeout=180s', '-run', '^(' + '|'.join(parents) + ')$', './' + package],
                              cwd=ROOT, env=env, stdout=subprocess.PIPE, check=False)
         passed = set()
         package_passed = False
