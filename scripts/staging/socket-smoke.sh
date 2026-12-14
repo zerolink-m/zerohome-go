@@ -3,7 +3,8 @@ set -euo pipefail
 
 usage() {
     printf '%s\n' \
-        "Usage: ${0##*/} [--startup-only TRUSTED_SHA256] --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        "Usage: ${0##*/} [--startup-only TRUSTED_SHA256 | --media TRUSTED_SHA256] --disposable-dump /absolute/schema.sql --provenance /absolute/schema.provenance" \
+        'Media: require an independent digest, private loopback namespace and FFmpeg; run startup then synthetic playback.' \
         'Startup only: require an independent digest; skip auth and ICE fixtures and probes.' \
         'Supply only a reviewed, schema-only export from a verified, freshly migrated disposable database.' \
         'No implicit dump, database connection information, Docker, or custom HTTP bind address is accepted.' \
@@ -14,10 +15,14 @@ die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage; exit 0; fi
 mode=full
-if [[ ${1:-} == --startup-only ]]; then
-    [[ ${2:-} =~ ^[0-9a-f]{64}$ ]] || die 'Startup gate requires an independently reviewed SHA-256'
-    trusted_digest=$2
+if [[ ${1:-} == --startup-only || ${1:-} == --media ]]; then
     mode=startup
+    if [[ $1 == --media ]]; then
+        mode=media
+        [[ $# == 6 && -s ${4:-} && -s ${6:-} ]] || { printf '%s\n' 'ordinary-media=BLOCKED: reviewed migrated export, provenance and independent SHA-256 required' >&2; exit 2; }
+    fi
+    [[ ${2:-} =~ ^[0-9a-f]{64}$ ]] || die 'Launch gate requires an independently reviewed SHA-256'
+    trusted_digest=$2
     shift 2
 fi
 if [[ $# != 4 || ${1:-} != --disposable-dump || ${3:-} != --provenance ]]; then
@@ -41,7 +46,7 @@ mapfile -t provenance < "$4"
     ${provenance[5]} == "alembic_head=$schema" &&
     ${provenance[6]} =~ ^sha256=([0-9a-f]{64})$ ]] || die 'Provenance does not match the pinned migration source; see docs/staging-socket-smoke.md'
 digest=${BASH_REMATCH[1]}
-if [[ $mode == startup ]]; then
+if [[ $mode != full ]]; then
     [[ $trusted_digest == "$digest" ]] || die 'Provenance does not match the independently reviewed SHA-256'
 fi
 
@@ -80,7 +85,9 @@ cleanup() {
     if [[ -n $go_pid ]]; then stop_child "$go_pid" || rc=1; fi
     if [[ -n $mysql_pid ]]; then stop_child "$mysql_pid" || rc=1; fi
     rm -rf -- "$work" || rc=1
-    if (( rc == 0 && passed == 1 )) && [[ $mode == startup ]]; then
+    if (( rc == 0 && passed == 1 )) && [[ $mode == media ]]; then
+        printf '%s\n' 'PASS: ordinary Go CLI startup and authenticated synthetic fMP4/HLS playback only. Full staging remains BLOCKED.'
+    elif (( rc == 0 && passed == 1 )) && [[ $mode == startup ]]; then
         printf '%s\n' 'PASS: ordinary Go CLI startup, socket SQL, health and SIGTERM only.'
     elif (( rc == 0 && passed == 1 )); then
         printf '%s\n' 'PASS: disposable socket MySQL and loopback Go/auth/ICE-config smoke only. Full Go staging remains BLOCKED.'
@@ -101,6 +108,10 @@ actual=$(sha256sum < "$work/schema.sql")
 [[ ${actual%% *} == "$digest" ]] || die 'Schema SHA-256 does not match the reviewed provenance'
 
 clean() { env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C "$@"; }
+if [[ $mode == media ]]; then
+    command -v ffmpeg >/dev/null || die 'Missing tool: ffmpeg'
+    clean python3 -I -c 'import socket, sys; sys.exit([n for _, n in socket.if_nameindex()] != ["lo"])' || die 'Media requires a private loopback-only network namespace'
+fi
 server_version=$(clean mysqld --no-defaults --version)
 [[ $server_version != *MariaDB* && $server_version =~ [[:space:]]Ver[[:space:]]8\.4\.([0-9]+)[^0-9] &&
     ${BASH_REMATCH[1]} -ge 8 ]] || die 'Host mysqld must be MySQL 8.4.8 or a newer 8.4 patch release'
@@ -114,7 +125,10 @@ printf '%s\n' 'Building current cmd/zerohome offline.'
             GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' CGO_ENABLED=0 go "$@"
     }
     [[ $(go_offline env GOVERSION) == go1.26.8 ]] || die 'Go 1.26.8 is required'
-    go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome" ./cmd/zerohome
+    go_offline build -mod=readonly -trimpath -buildvcs=false -o "$work/zerohome" ./cmd/zerohome || exit 1
+    if [[ $mode == media ]]; then
+        go_offline test -c -mod=readonly -trimpath -buildvcs=false -o "$work/media.test" ./cmd/zerohome
+    fi
 ) || die 'Offline Go build failed; check the pinned toolchain and local module cache'
 
 socket=$work/mysql.sock
@@ -161,7 +175,7 @@ cli=(env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" LC_ALL=C HOST=127.
 
 # --no-data leaves the revision table empty. The ordinary CLI must refuse
 # this database before listening, then accept the same DB with the pinned row.
-if [[ $mode == startup ]]; then
+if [[ $mode != full ]]; then
     rc=0
     timeout --kill-after=5s 20s "${cli[@]}" "$work/zerohome" >"$work/reject.log" 2>&1 || rc=$?
     [[ $rc == 1 ]] && grep -Fq "does not have the expected Alembic revision $schema" "$work/reject.log" &&
@@ -211,7 +225,7 @@ class LoopbackConnection(http.client.HTTPConnection):
         super().__init__("127.0.0.1", int(port), *args, **kwargs)
 
 http.client.HTTPConnection = LoopbackConnection
-if mode == "startup":
+if mode != "full":
     runpy.run_path(probe)["check_health"]()
 else:
     runpy.run_path(probe, run_name="__main__")
@@ -220,7 +234,7 @@ PY
 cli_connections() {
     mysql_local --user=root --execute="SELECT COUNT(*) FROM performance_schema.threads WHERE PROCESSLIST_USER='staging_go' AND PROCESSLIST_DB='staging_go'"
 }
-if [[ $mode == startup ]]; then
+if [[ $mode != full ]]; then
     [[ $(cli_connections) =~ ^[1-9][0-9]*$ ]] || die 'Missing CLI SQL connection'
 fi
 kill -0 "$go_pid" 2>/dev/null || die 'Go exited before SIGTERM'
@@ -228,7 +242,24 @@ rc=0
 stop_child "$go_pid" || rc=$?
 go_pid=
 (( rc == 0 )) || die 'Go did not exit cleanly on SIGTERM'
-if [[ $mode == startup ]]; then
+if [[ $mode != full ]]; then
     [[ $(cli_connections) == 0 ]] || die 'CLI SQL connection remained after shutdown'
+fi
+if [[ $mode == media ]]; then
+    # Synthetic DML only, using the ordinary application account and real tables.
+    mysql_local --user=staging_go --password=staging-only-mysql --database=staging_go <<'SQL'
+INSERT INTO users (id,name,surname,email,password,role,updated_at,added_at)
+VALUES (7,'A','B','owner@example.test','','user',1,1);
+INSERT INTO cams (id,owner,name,enabled,notify,protocol,address,port,path,username,password,updated_at,added_at)
+VALUES (42,7,'Synthetic',1,0,'rtsp','127.0.0.1',554,'/live','user','fixture-only',1,1);
+INSERT INTO sessions (uid,ua,ip,last_login,last_seen,added_at,updated_at,token_hash)
+VALUES (7,'fixture-UA','127.0.0.1',1,UNIX_TIMESTAMP(),1,1,SHA2(REPEAT('c',43),256));
+SQL
+    (
+        cd -- "$work" || exit 1
+        clean timeout --kill-after=5s 45s env ZH_TEST_MEDIA_LAUNCH=1 "$work/media.test" \
+            -test.run='^TestMediaLaunch$' -test.v -test.timeout=40s
+    ) >"$work/media.log" 2>&1 && grep -q '^--- PASS: TestMediaLaunch ' "$work/media.log" || die 'Ordinary CLI media launch, playback or shutdown failed'
+    [[ $(cli_connections) == 0 ]] || die 'Media CLI SQL connection remained after shutdown'
 fi
 passed=1

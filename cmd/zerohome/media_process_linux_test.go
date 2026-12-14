@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -97,7 +98,7 @@ func TestMediaProcess(t *testing.T) {
 				}
 			}()
 			r.Close()
-			src := store.CameraStreamSource{Address: "127.0.0.1", Port: 554, Path: "/live", Username: "user", Password: "fixture-only"}
+			src := mediaFixtureSource()
 			var hub *ingest.Hub
 			if mode == "produce" {
 				hub = produceMedia(t, ctx, w, src)
@@ -129,6 +130,118 @@ func TestMediaProcess(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func mediaFixtureSource() store.CameraStreamSource {
+	return store.CameraStreamSource{Address: "127.0.0.1", Port: 554, Path: "/live", Username: "user", Password: "fixture-only"}
+}
+
+func mediaRequest(t *testing.T, ctx context.Context, base, token string) func(string) *http.Response {
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return func(path string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("User-Agent", "fixture-UA")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Header.Get("Cache-Control") != "private, no-store" {
+			resp.Body.Close()
+			t.Fatal("cacheable media response")
+		}
+		return resp
+	}
+}
+
+func checkMediaAuth(t *testing.T, ctx context.Context, base, segment string) {
+	t.Helper()
+	anonymous := mediaRequest(t, ctx, base, "")
+	for _, path := range []string{"/v1/cams/42/stream", "/v1/cams/42/hls/playlist.m3u8", segment} {
+		resp := anonymous(path)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("anonymous %s: status=%d", path, resp.StatusCode)
+		}
+	}
+}
+
+// TestMediaLaunch is the socket-smoke.sh --media driver, not a server.
+// Only the separately built ordinary binary receives the socket DSN and fd 3.
+func TestMediaLaunch(t *testing.T) {
+	if os.Getenv("ZH_TEST_MEDIA_LAUNCH") != "1" {
+		t.Skip("requires socket-smoke.sh --media and a reviewed migration export")
+	}
+	dir, err := os.Getwd()
+	if err != nil || !strings.HasPrefix(dir, "/tmp/zerohome-socket.") || filepath.Dir(dir) != "/tmp" || os.Geteuid() == 0 {
+		t.Fatal("expected private socket smoke directory and ordinary user")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	t.Cleanup(cancel)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "zerohome"))
+	cmd.Env = []string{"HOST=127.0.0.1", "PORT=0", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_MEDIA_CAMERA_ID=42",
+		"ZEROHOME_MYSQL_DSN=staging_go:staging-only-mysql@unix(" + filepath.Join(dir, "mysql.sock") + ")/staging_go"}
+	cmd.ExtraFiles = []*os.File{r}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	logs, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	r.Close()
+	hub := produceMedia(t, ctx, w, mediaFixtureSource())
+	defer hub.Reset(nil)
+	scan := bufio.NewScanner(logs)
+	var base string
+	for scan.Scan() {
+		if _, port, ok := strings.Cut(scan.Text(), "zerohome listening on 127.0.0.1:"); ok {
+			n, err := strconv.ParseUint(port, 10, 16)
+			if err != nil || n == 0 {
+				t.Fatal("invalid CLI listener")
+			}
+			base = fmt.Sprintf("http://127.0.0.1:%d", n)
+			break
+		}
+	}
+	if base == "" {
+		t.Fatal("ordinary media CLI did not listen")
+	}
+	request := mediaRequest(t, ctx, base, strings.Repeat("c", 43))
+	segment := decodeMedia(t, ctx, request, "/v1/cams/42/stream", "/v1/cams/42/hls/playlist.m3u8")
+	checkMediaAuth(t, ctx, base, segment)
+	// Keep the worker alive through graceful shutdown; early EOF is fatal.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	for scan.Scan() {
+	}
+	if err := scan.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -293,27 +406,8 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	}
 	srv := httptest.NewServer(h)
 	defer srv.Close()
-	client := srv.Client()
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	const stream = "/v1/cams/42/stream"
-	request := func(path string) *http.Response {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("User-Agent", "fixture-UA")
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resp.Header.Get("Cache-Control") != "private, no-store" {
-			resp.Body.Close()
-			t.Fatal("cacheable media response")
-		}
-		return resp
-	}
+	request := mediaRequest(t, ctx, srv.URL, token)
 	get := func(path string, want []byte) {
 		t.Helper()
 		resp := request(path)
@@ -338,6 +432,7 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	var segment string
 	if mode == "produce" {
 		segment = decodeMedia(t, ctx, request, stream, playlist)
+		checkMediaAuth(t, ctx, srv.URL, segment)
 		select {
 		case <-pipe.Done():
 			t.Fatalf("worker ended before generation reset: %v", pipe.Err())
