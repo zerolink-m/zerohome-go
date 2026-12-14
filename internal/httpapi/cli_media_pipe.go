@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cursedapi "github.com/zerolink-m/cursedapi-go"
@@ -380,10 +381,15 @@ func newWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, conf
 	if runtime == nil || runtime.stream == nil || runtime.hls == nil {
 		return nil, errors.New("CLI media pipe runtime is required")
 	}
-	return newPipeHTTP(version, repo, config, media, func() *CLIMediaPipe { return runtime })
+	active := new(atomic.Pointer[CLIMediaPipe])
+	active.Store(runtime)
+	return newPipeHTTP(version, repo, config, media, cameraPipes{runtime.stream.id: active})
 }
 
-func newPipeHTTP(version string, repo SessionRepository, config AuthConfig, media MediaConfig, current func() *CLIMediaPipe) (http.Handler, error) {
+// Membership is immutable. Only the owning supervisor publishes into a slot.
+type cameraPipes map[int64]*atomic.Pointer[CLIMediaPipe]
+
+func newPipeHTTP(version string, repo SessionRepository, config AuthConfig, media MediaConfig, pipes cameraPipes) (http.Handler, error) {
 	if _, ok := repo.(cameraStreamRepository); !ok {
 		return nil, errors.New("CLI media requires a camera stream repository")
 	}
@@ -394,21 +400,39 @@ func newPipeHTTP(version string, repo SessionRepository, config AuthConfig, medi
 	if err != nil {
 		return nil, err
 	}
-	runtime := current()
-	s.fixtureCameraStream = runtime.stream
-	s.localHLS = runtime.hls
-	if err := s.api.Action(http.MethodGet, clientConfigStreamsPath, s.withMetadata(func(ctx *cursedapi.Context) (any, error) { return current().supportedStreams(ctx) })); err != nil {
+	// Enable routes without making any camera the fallback. Gaps and unknown
+	// IDs still pass through the same authentication and rate buckets.
+	gap := newPipeGeneration(context.Background(), 0, nil)
+	gap.cancel()
+	gap.stream.verifySource = func(store.CameraStreamSource) bool { return false }
+	s.fixtureCameraStream = gap.stream
+	s.localHLS = gap.hls
+	h := &cliMediaHTTP{server: s, pipes: pipes, gap: gap, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}
+	if err := s.api.Action(http.MethodGet, clientConfigStreamsPath, s.withMetadata(h.supportedStreams)); err != nil {
 		return nil, err
 	}
 	s.clientSupportedStreams = true
-	return &cliMediaHTTP{server: s, current: current, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}, nil
+	return h, nil
 }
 
-func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
+func (h *cliMediaHTTP) current(id int64) *CLIMediaPipe {
+	if slot := h.pipes[id]; slot != nil {
+		if m := slot.Load(); m != nil && m.stream.id == id {
+			return m
+		}
+	}
+	return h.gap
+}
+
+func (h *cliMediaHTTP) supportedStreams(*cursedapi.Context) (any, error) {
 	streams := []cursedapi.Record{}
-	select {
-	case <-m.ready:
-		if m.stream.ctx.Err() == nil {
+	for id := range h.pipes {
+		m := h.current(id)
+		select {
+		case <-m.ready:
+			if m.stream.ctx.Err() != nil {
+				continue
+			}
 			// Python 2d9667f, app/routers/config.py. The unchanged frontend
 			// uses Bearer for fMP4 but query auth for HLS, which this CLI rejects.
 			streams = append(streams, cursedapi.Record{
@@ -417,8 +441,10 @@ func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
 				"latency": "2-5s", "endpoint": "/v1/cams/{id}/stream", "mime_type": "video/mp4",
 				"features": []string{"low_latency", "seek", "pause"},
 			})
+		default:
+			continue
 		}
-	default:
+		break
 	}
 	return cursedapi.Result{
 		Headers: http.Header{"Cache-Control": {"private, no-store"}},
@@ -428,7 +454,8 @@ func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
 
 type cliMediaHTTP struct {
 	server         *server
-	current        func() *CLIMediaPipe
+	pipes          cameraPipes
+	gap            *CLIMediaPipe
 	hlsClients     chan struct{}
 	streamLifetime time.Duration
 }
@@ -455,7 +482,10 @@ func (h *cliMediaHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
-	runtime := h.current()
+	runtime := h.gap
+	if cameraID, err := strconv.ParseInt(id, 10, 64); err == nil && cameraID > 0 && strconv.FormatInt(cameraID, 10) == id && r.URL.EscapedPath() == r.URL.Path {
+		runtime = h.current(cameraID)
+	}
 	ctx = context.WithValue(ctx, mediaReadKey{}, mediaRead{runtime.stream, runtime.hls})
 	lifetime := runtime.stream.ctx
 	if lifetime.Err() == nil {
