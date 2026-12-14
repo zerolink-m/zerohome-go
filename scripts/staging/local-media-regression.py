@@ -31,6 +31,7 @@ CASES = {
 MYSQL_CASES = {
     'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
                      'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker'),
+    'internal/cluster/runtime': ('TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff'),
     'internal/cluster/motion': ('TestLivePreferencesMySQL', 'TestPhotoFactoryMySQL',
                                 'TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
                                 'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out',
@@ -68,7 +69,8 @@ def main(argv=()):
         return 1
     if binary is None:
         return 0
-    env.update(ZEROHOME_STORE_TEST_MYSQLD=str(binary), ZEROHOME_NOTIFY_TEST_MYSQLD=str(binary))
+    env.update(ZEROHOME_STORE_TEST_MYSQLD=str(binary), ZEROHOME_NOTIFY_TEST_MYSQLD=str(binary),
+               ZEROHOME_RUNTIME_TEST_MYSQLD=str(binary))
     cases = MYSQL_CASES.copy()
     if args.worker_kill:
         env['ZEROHOME_TEST_WORKER_KILL'] = '1'

@@ -53,6 +53,7 @@ class MediaGateTest(unittest.TestCase):
                 self.assertFalse(any(flag.startswith('-tags') for flag in args))
                 self.assertEqual(env['ZEROHOME_STORE_TEST_MYSQLD'], '/bin/true')
                 self.assertEqual(env['ZEROHOME_NOTIFY_TEST_MYSQLD'], '/bin/true')
+                self.assertEqual(env['ZEROHOME_RUNTIME_TEST_MYSQLD'], '/bin/true')
                 seen.add(package)
             names = gate['MYSQL_CASES' if private else 'CASES'][package]
             path = 'github.com/zerolink-m/zerohome-go/' + package
@@ -67,11 +68,13 @@ class MediaGateTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
-            self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion', 'internal/notify'})
+            self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion',
+                                    'internal/cluster/runtime', 'internal/notify'})
             # The simulated results omit worker-kill even when explicitly requested.
             self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true', '--worker-kill']), 0)
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
+                            'TestNodePrivateMySQL', 'TestRuntimePrivateMySQLHandoff',
                             'TestLiveMotionPhotosMySQL/opt_out', 'TestS3PhotoWriterMySQL/stale',
                             'TestS3PhotoTelegramMySQL/opt_out', 'TestS3PhotoTelegramMySQL/cancel_get',
                             'TestTelegramWorkerMySQL/claim_expires_between_recipients'):
