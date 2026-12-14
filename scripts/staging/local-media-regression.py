@@ -27,19 +27,23 @@ def main():
                               '-tags=webrtc_fixture', '-timeout=180s', '-run', '^(' + '|'.join(names) + ')$', './' + package],
                              cwd=ROOT, env=env, stdout=subprocess.PIPE, check=False)
         passed = set()
+        package_passed = False
         for line in run.stdout.splitlines():
             event = json.loads(line)
             name = event.get('Test', '')
-            if event['Action'] == 'pass' and name in names:
-                passed.add(name)
-            if event['Action'] == 'skip':
-                print(f'{package}: skipped {name}', file=sys.stderr)
+            if event['Action'] == 'pass' and event.get('Package') == 'github.com/zerolink-m/zerohome-go/' + package:
+                if not name:
+                    package_passed = True
+                elif name in names:
+                    passed.add(name)
+            if event['Action'] in ('skip', 'fail'):
+                print(f"{package}: {event['Action']} {name}", file=sys.stderr)
                 return 1
             if event['Action'] in ('output', 'build-output') and run.returncode:
                 print(event.get('Output', ''), end='', file=sys.stderr)
         missing = sorted(set(names) - passed)
-        if run.returncode or missing:
-            print(f'{package}: exit={run.returncode}, unconfirmed={missing}', file=sys.stderr)
+        if run.returncode or missing or not package_passed:
+            print(f'{package}: exit={run.returncode}, package_passed={package_passed}, unconfirmed={missing}', file=sys.stderr)
             return 1
         print(f'{package}: {len(passed)} named tests passed')
     return 0
