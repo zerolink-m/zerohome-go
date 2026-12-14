@@ -101,6 +101,23 @@ type connectionQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+// CheckConnectionDiscovery checks detail visibility without reading provider metadata.
+func (s Store) CheckConnectionDiscovery(ctx context.Context, p Principal, id int64) error {
+	if p.UserID <= 0 {
+		return ErrForbidden
+	}
+	if s.DB == nil {
+		return ErrNoDB
+	}
+	visible, args := connectionVisibility(p)
+	var one int
+	err := s.DB.QueryRowContext(ctx, `SELECT 1`+connectionFrom+visible+` AND c.id = ?`, append(args, id)...).Scan(&one)
+	if err == sql.ErrNoRows {
+		return ErrConnectionNotFound
+	}
+	return err
+}
+
 func (s Store) GetConnections(ctx context.Context, p Principal, ids []int64) ([]ConnectionMetadata, error) {
 	if p.UserID <= 0 {
 		return nil, ErrForbidden

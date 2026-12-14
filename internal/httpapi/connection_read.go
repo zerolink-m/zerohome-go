@@ -26,11 +26,15 @@ var connectionListColumns = []string{"id", "provider", "name", "enabled", "added
 
 func (s *server) serveConnectionRead(w http.ResponseWriter, r *http.Request) bool {
 	repo, ok := s.sessions.(connectionReadRepository)
-	if !ok || r.Method != http.MethodGet {
+	if !ok {
+		return false
+	}
+	target, schema := discoveryTarget(r.URL.Path)
+	if !schema && r.Method != http.MethodOptions && r.Method != http.MethodGet {
 		return false
 	}
 	const base = "/v1/connections"
-	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
+	path, trailingSlash := strings.CutSuffix(target, "/")
 	var raw string
 	var bulk bool
 	if path != base {
@@ -42,6 +46,18 @@ func (s *server) serveConnectionRead(w http.ResponseWriter, r *http.Request) boo
 		if raw == "" || strings.ContainsRune(raw, '/') {
 			return false
 		}
+	}
+	if schema || r.Method == http.MethodOptions {
+		if bulk || raw == "bulk" || trailingSlash || strings.Count(r.URL.EscapedPath(), "/") != strings.Count(r.URL.Path, "/") {
+			return false
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if schema {
+			s.serveEndpointSchema(w, r)
+		} else {
+			s.api.ServeHTTP(w, r)
+		}
+		return true
 	}
 	if trailingSlash {
 		target := *r.URL
