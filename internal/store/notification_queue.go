@@ -16,6 +16,37 @@ const (
 	ErrNotificationQueueDB      Error = "notification queue database operation failed"
 )
 
+const notificationModeSQL = "SELECT `key`, value FROM global_settings WHERE `key` IN ('CLUSTER_ENABLED', 'NOTIFY_ENABLED')"
+
+// StandaloneNotificationsEnabled requires both exact JSON booleans. Missing,
+// duplicate, ambiguous or unreadable settings never authorize a sender.
+func (s Store) StandaloneNotificationsEnabled(ctx context.Context) bool {
+	if s.DB == nil {
+		return false
+	}
+	rows, err := s.DB.QueryContext(ctx, notificationModeSQL)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	var standalone, enabled bool
+	for rows.Next() {
+		var key, value string
+		if rows.Scan(&key, &value) != nil {
+			return false
+		}
+		switch {
+		case key == "CLUSTER_ENABLED" && value == "false" && !standalone:
+			standalone = true
+		case key == "NOTIFY_ENABLED" && value == "true" && !enabled:
+			enabled = true
+		default:
+			return false
+		}
+	}
+	return rows.Err() == nil && standalone && enabled
+}
+
 // NotificationClaim is the write fence for one claim of an existing job. As in
 // the pinned Python queue, Generation is the attempt count after claiming.
 // This persistence API does not expose message, photo, or payload contents.

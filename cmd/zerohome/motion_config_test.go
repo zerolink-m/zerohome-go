@@ -32,7 +32,7 @@ func TestMotionS3Config(t *testing.T) {
 	if _, _, err := configure("", ""); err == nil || !strings.Contains(err.Error(), "ZEROHOME_MYSQL_DSN") {
 		t.Fatal("missing database accepted")
 	}
-	if _, _, _, err := configureService(t.Context(), "", "fixture", &stagingCLIConfig{}, nil); err == nil || !strings.Contains(err.Error(), "staging") {
+	if _, _, _, _, err := configureService(t.Context(), "", "fixture", &stagingCLIConfig{}, nil); err == nil || !strings.Contains(err.Error(), "staging") {
 		t.Fatal("staging accepted S3")
 	}
 	for _, key := range []string{stagingCLIEnableEnv, stagingClusterEnableEnv} {

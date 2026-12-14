@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"math"
@@ -261,5 +262,32 @@ func TestNotificationQueueMySQL(t *testing.T) {
 	var payloadIsNull bool
 	if err := db.QueryRowContext(ctx, `SELECT payload IS NULL FROM notification_jobs WHERE id=4`).Scan(&payloadIsNull); err != nil || !payloadIsNull {
 		t.Fatal("terminal failure without progress must preserve SQL NULL payload")
+	}
+}
+
+func TestStandaloneNotificationsEnabled(t *testing.T) {
+	standalone := []driver.Value{"CLUSTER_ENABLED", []byte("false")}
+	enabled := []driver.Value{"NOTIFY_ENABLED", []byte("true")}
+	for _, tc := range []struct {
+		name string
+		rows [][]driver.Value
+		err  error
+		want bool
+	}{
+		{"standalone", [][]driver.Value{enabled, standalone}, nil, true},
+		{"cluster", [][]driver.Value{enabled, {"CLUSTER_ENABLED", "true"}}, nil, false},
+		{"ambiguous", [][]driver.Value{enabled, {"CLUSTER_ENABLED", `"false"`}}, nil, false},
+		{"duplicate", [][]driver.Value{enabled, standalone, standalone}, nil, false},
+		{"missing mode", [][]driver.Value{enabled}, nil, false},
+		{"missing notify", [][]driver.Value{standalone}, nil, false},
+		{"disabled", [][]driver.Value{standalone, {"NOTIFY_ENABLED", "false"}}, nil, false},
+		{"read error", nil, errors.New("private detail"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t, step{kind: "query", query: notificationModeSQL, data: tc.rows, err: tc.err})
+			if s.StandaloneNotificationsEnabled(t.Context()) != tc.want {
+				t.Fatal("unexpected authorization")
+			}
+		})
 	}
 }
