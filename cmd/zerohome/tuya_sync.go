@@ -47,15 +47,22 @@ func tuyaSyncRequested(env []string, dsn string, incompatible bool) (bool, error
 	if dsn == "" {
 		return false, errors.New("Tuya sync requires ZEROHOME_MYSQL_DSN")
 	}
+	if err := validateTuyaKey(key); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func validateTuyaKey(key string) error {
 	var decoded [32]byte
 	defer clear(decoded[:])
 	if len(key) != 64 {
-		return false, store.ErrConnectionKeyUnavailable
+		return store.ErrConnectionKeyUnavailable
 	}
 	if _, err := hex.Decode(decoded[:], []byte(key)); err != nil {
-		return false, store.ErrConnectionKeyUnavailable
+		return store.ErrConnectionKeyUnavailable
 	}
-	return true, nil
+	return nil
 }
 
 // A plain Store deliberately lacks SyncConnection. No startup or periodic sync.

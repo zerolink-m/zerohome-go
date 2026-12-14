@@ -264,6 +264,13 @@ type notificationFactory func(context.Context, *sql.DB, notify.ScopedPhotoReader
 
 func runWithNotifications(factory notificationFactory, poll *queueReadiness) error {
 	env := os.Environ()
+	cluster, err := connectionClusterConfig(env)
+	if err != nil {
+		return err
+	}
+	if cluster != nil && (factory != nil || poll != nil) {
+		return errors.New("cluster sync disallows standalone notifications")
+	}
 	// Reject conflicting modes before dispatching to a supervisor or adopting pipes.
 	if _, err := tuyaSyncRequested(env, os.Getenv("ZEROHOME_MYSQL_DSN"), false); err != nil {
 		return err
@@ -314,6 +321,12 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 	}
 	if err != nil {
 		return err
+	}
+	if cluster != nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		startupCtx = ctx
 	}
 	if pipe != nil {
 		defer pipe.Close()
@@ -380,6 +393,12 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 		if err := reportStagingCLIReady(ln.Addr().String()); err != nil {
 			return err
 		}
+	}
+	if cluster != nil {
+		return runConnectionCluster(ctx, db, *cluster, newTuyaTransport, func(ctx context.Context, ready startupReadiness) error {
+			srv.Handler = ordinaryReadiness(ctx, handler, db, ready)
+			return serveHTTP(ctx, srv, ln, nil, nil)
+		})
 	}
 	return runReadyService(ctx, db, photos, factory, func(ctx context.Context) error {
 		if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
