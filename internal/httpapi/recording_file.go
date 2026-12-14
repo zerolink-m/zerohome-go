@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -42,13 +43,39 @@ func (s *server) serveRecordingFile(w http.ResponseWriter, r *http.Request) bool
 	// All byte and error responses are private so subsequent requests must
 	// pass the live authorization checks, including share revocation.
 	w.Header().Set("Cache-Control", "private, no-store")
-	file, err := s.openRecordingFile(r, repo, cameraID, name)
-	if err != nil {
+	if err := s.writeRecordingFile(w, r, repo, cameraID, name); err != nil {
 		s.writeRecordingError(w, r, err)
-		return true
+	}
+	return true
+}
+
+func (s *server) writeRecordingFile(w http.ResponseWriter, r *http.Request, repo recordingFileRepository, rawID, name string) error {
+	now := s.now()
+	const capacity, refill = 20, 20.0 / 60
+	remaining, retry := s.recordingFileLimit.take(s.clientIP(r), now, capacity, refill)
+	if retry > 0 {
+		info := r.Context().Value(requestKey{}).(requestInfo)
+		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
+		return s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+
+	dir, err := s.authorizeRecordingDirectory(ctx, r, repo, rawID, name, now)
+	if err != nil {
+		cancel()
+		return err
+	}
+	defer s.recordingReaders.begin(dir, name)()
+	file, err := recording.OpenFile(ctx, s.recordingRoot, dir, name)
+	cancel()
+	switch {
+	case errors.Is(err, recording.ErrNotFound), errors.Is(err, recording.ErrDirectory):
+		return s.sessionError("215", "Recording not found", nil)
+	case err != nil:
+		return s.sessionFailure("open recording file")
 	}
 	defer file.Close()
-	if err := rangehttp.Serve(w, r, file.File, rangehttp.Representation{
+	if err := rangehttp.Serve(w, r, requestReaderAt{r.Context(), file.File}, rangehttp.Representation{
 		Size: file.Size, ContentType: "video/mp4", ETag: file.ETag,
 		LastModified: file.Modified.UTC().Format(http.TimeFormat),
 		Headers:      http.Header{"Content-Disposition": {mime.FormatMediaType("attachment", map[string]string{"filename": name})}},
@@ -58,33 +85,21 @@ func (s *server) serveRecordingFile(w http.ResponseWriter, r *http.Request) bool
 			s.writeSessionItems(w, r, cursedapi.Result{}, s.sessionFailure("serve recording file"))
 		}
 	}
-	return true
+	return nil
 }
 
-func (s *server) openRecordingFile(r *http.Request, repo recordingFileRepository, rawID, name string) (recording.File, error) {
-	now := s.now()
-	const capacity, refill = 20, 20.0 / 60
-	remaining, retry := s.recordingFileLimit.take(s.clientIP(r), now, capacity, refill)
-	if retry > 0 {
-		info := r.Context().Value(requestKey{}).(requestInfo)
-		writeLimitHeaders(info.overrides, now, remaining, retry, capacity, refill)
-		return recording.File{}, s.sessionError("321", "Слишком много запросов, попробуйте позже", nil)
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+// Stop fetching further chunks on cancellation, but never drop the reader
+// registration until the current I/O returns and the file closes.
+type requestReaderAt struct {
+	ctx context.Context
+	src io.ReaderAt
+}
 
-	dir, err := s.authorizeRecordingDirectory(ctx, r, repo, rawID, name, now)
-	if err != nil {
-		return recording.File{}, err
+func (r requestReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	file, err := recording.OpenFile(ctx, s.recordingRoot, dir, name)
-	switch {
-	case errors.Is(err, recording.ErrNotFound), errors.Is(err, recording.ErrDirectory):
-		return recording.File{}, s.sessionError("215", "Recording not found", nil)
-	case err != nil:
-		return recording.File{}, s.sessionFailure("open recording file")
-	}
-	return file, nil
+	return r.src.ReadAt(p, off)
 }
 
 func (s *server) writeRecordingError(w http.ResponseWriter, r *http.Request, err error) {

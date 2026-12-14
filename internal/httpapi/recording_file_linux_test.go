@@ -137,7 +137,7 @@ func TestRecordingFileAccess(t *testing.T) {
 			}
 			s.authConfig.ShareSecret = shareAccessTestSecret
 			if !tc.noRoot {
-				s.recordingRoot = root
+				configureRecordingReaders(t, s, root)
 			}
 			id, filename := tc.id, tc.filename
 			if id == "" {

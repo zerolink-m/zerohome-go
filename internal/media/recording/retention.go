@@ -3,6 +3,7 @@ package recording
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"strings"
 	"time"
@@ -35,13 +36,41 @@ type ActivitySnapshot struct {
 	Serving, Creating []string
 }
 
-// ActiveIDs combines both sets without modifying the source's slices.
-func (a ActivitySnapshot) ActiveIDs(cameraID int64) ([]string, error) {
+func (a ActivitySnapshot) validate(cameraID int64) error {
 	if a.CameraID != cameraID || a.Serving == nil || a.Creating == nil {
-		return nil, ErrRetentionPolicy
+		return ErrRetentionPolicy
 	}
 	if len(a.Serving) > maxRetentionIDs-len(a.Creating) {
-		return nil, ErrRetentionLimit
+		return ErrRetentionLimit
+	}
+	return nil
+}
+
+// WithReaders adds scoped local readers without treating unknown external
+// readers or writers as idle. Bound the copy even for a busy server.
+func (a ActivitySnapshot) WithReaders(cameraID int64, readers iter.Seq[string]) (ActivitySnapshot, error) {
+	if err := a.validate(cameraID); err != nil {
+		return ActivitySnapshot{}, err
+	}
+	if readers == nil {
+		return ActivitySnapshot{}, ErrRetentionPolicy
+	}
+	a.Serving = slices.Clone(a.Serving)
+	a.Creating = slices.Clone(a.Creating)
+	for id := range readers {
+		if len(a.Serving)+len(a.Creating) >= maxRetentionIDs {
+			return ActivitySnapshot{}, ErrRetentionLimit
+		}
+		a.Serving = append(a.Serving, id)
+	}
+	slices.Sort(a.Serving)
+	return a, nil
+}
+
+// ActiveIDs combines both sets without modifying the source's slices.
+func (a ActivitySnapshot) ActiveIDs(cameraID int64) ([]string, error) {
+	if err := a.validate(cameraID); err != nil {
+		return nil, err
 	}
 	active := make([]string, 0, len(a.Serving)+len(a.Creating))
 	active = append(active, a.Serving...)

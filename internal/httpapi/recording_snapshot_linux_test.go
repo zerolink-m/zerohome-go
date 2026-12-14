@@ -33,7 +33,7 @@ func snapshotTestServer(t *testing.T, root string) (*server, *recordingFileTestR
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.recordingRoot = root
+	configureRecordingReaders(t, s, root)
 	s.authConfig.ShareSecret = shareAccessTestSecret
 	claims := jwt.MapClaims{"sha_id": 7, "user_id": 11, "type": "record", "device_type": "cams", "device_id": 42,
 		"filename": snapshotFilename, "iat": now.Unix(), "exp": now.Unix() + 100}

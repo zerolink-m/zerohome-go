@@ -36,7 +36,7 @@ func TestFFmpegRotatedRecordingHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.recordingRoot = root
+	configureRecordingReaders(t, s, root)
 	get := func(camera, suffix, byteRange string) *httptest.ResponseRecorder {
 		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/cams/"+camera+"/recordings"+suffix, nil)
 		r.Header.Set("Authorization", "Bearer "+recordingTestBearer)
