@@ -31,7 +31,8 @@ CASES = {
 MYSQL_CASES = {
     'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
                      'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker'),
-    'internal/cluster/motion': ('TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
+    'internal/cluster/motion': ('TestLivePreferencesMySQL', 'TestPhotoFactoryMySQL',
+                                'TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
                                 'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out',
                                 'TestRunNodeMotionMySQL', 'TestRunNodeMotionMySQL/cancel',
                                 'TestRunNodeMotionMySQL/lease_loss', 'TestMotionPhotoBeforeRenewalMySQL',
