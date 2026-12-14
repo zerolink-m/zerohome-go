@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/ivf"
@@ -183,6 +184,10 @@ func (p *webRTCFixturePeer) CreateOffer(ctx context.Context) (webrtcsignal.Messa
 
 func (p *webRTCFixturePeer) HandleSignal(msg webrtcsignal.Message) error {
 	return p.peer.HandleSignal(msg)
+}
+
+func (p *webRTCFixturePeer) BindConnectionCounter(counter *atomic.Int64) {
+	p.peer.BindConnectionCounter(counter)
 }
 
 func (p *webRTCFixturePeer) Close() error {

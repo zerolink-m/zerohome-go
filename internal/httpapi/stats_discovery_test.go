@@ -99,7 +99,7 @@ func TestStatsDiscovery(t *testing.T) {
 			}
 		case "streams":
 			active := props[section].(object)["properties"].(object)["active_streams"].(object)["properties"].(object)
-			assertSessionItemJSON(t, active, `{"hls":{"type":"null"},"legacy":{"type":"null"},"webrtc":{"type":"null"},"fmp4":{"type":"integer"},"total":{"type":"integer"}}`)
+			assertSessionItemJSON(t, active, `{"hls":{"type":"null"},"legacy":{"type":"null"},"webrtc":{"type":"integer"},"fmp4":{"type":"integer"},"total":{"type":"integer"}}`)
 		}
 	}
 	if repo.gotToken != "" || len(repo.calls) != 0 {

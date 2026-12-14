@@ -130,6 +130,7 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			stats := &h.(*server).stats
 			srv := httptest.NewServer(h)
 			defer srv.Close()
 			base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/cams/"
@@ -154,6 +155,9 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 			offer := readWebRTCTestSignal(t, conn)
 			if strings.Contains(offer.SDP, "m=audio ") != cfg.Audio || len(repo.calls) != 0 {
 				t.Fatal("unexpected audio or premature telemetry")
+			}
+			if stats.activeWebRTC.Load() != 0 {
+				t.Fatal("unauthorized or unanswered peer counted")
 			}
 			var peer *liveWebRTCPeer
 			in.source.mu.Lock()
@@ -222,6 +226,9 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 					t.Fatal(ctx.Err())
 				}
 			}
+			if cause != "generation before answer" {
+				assertSessionItemJSON(t, stats.streams(), `{"active_streams":{"hls":null,"webrtc":1,"legacy":null,"fmp4":0,"total":1},"total_clients":1}`)
+			}
 			switch cause {
 			case "lease":
 				cancel()
@@ -234,6 +241,12 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 			case <-peer.Done():
 			case <-ctx.Done():
 				t.Fatal("peer leaked")
+			}
+			if err := peer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := stats.activeWebRTC.Load(); got != 0 {
+				t.Fatalf("after termination and repeated close: %d peers", got)
 			}
 			if cause != "disconnect" {
 				if err := in.WriteVP8([]byte{2}, time.Second); err == nil {

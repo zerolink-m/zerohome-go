@@ -12,6 +12,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -76,6 +77,10 @@ type Peer struct {
 	answered bool
 	pending  []webrtc.ICECandidateInit
 	writeMu  sync.Mutex
+
+	counterMu sync.Mutex
+	counter   *atomic.Int64
+	counted   bool
 
 	connected  chan struct{}
 	failed     chan struct{}
@@ -153,6 +158,7 @@ func New(opts Options) (*Peer, error) {
 	}
 	var connectedOnce, failedOnce sync.Once
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		p.updateConnectionCount()
 		switch state {
 		case webrtc.PeerConnectionStateConnected:
 			connectedOnce.Do(func() { close(p.connected) })
@@ -343,6 +349,41 @@ func localCandidate(c *webrtcsignal.Candidate, enableAudio bool) (webrtc.ICECand
 	return webrtc.ICECandidateInit{Candidate: "candidate:" + candidate.Marshal()}, nil
 }
 
+// BindConnectionCounter attaches a process-local gauge before signaling.
+// The peer owns its contribution until disconnect or Close.
+func (p *Peer) BindConnectionCounter(counter *atomic.Int64) {
+	p.counterMu.Lock()
+	defer p.counterMu.Unlock()
+	if p.counter == nil && !p.isClosed() {
+		p.counter = counter
+		p.syncConnectionCount()
+	}
+}
+
+func (p *Peer) updateConnectionCount() {
+	p.counterMu.Lock()
+	defer p.counterMu.Unlock()
+	p.syncConnectionCount()
+}
+
+// Pion callbacks can arrive out of order. Under counterMu, reconcile against
+// current state rather than applying deltas for individual notifications.
+func (p *Peer) syncConnectionCount() {
+	if p.counter == nil {
+		return
+	}
+	active := !p.isClosed() && p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected
+	if active == p.counted {
+		return
+	}
+	if active {
+		p.counter.Add(1)
+	} else {
+		p.counter.Add(-1)
+	}
+	p.counted = active
+}
+
 // WaitConnected waits for the first successful connection, a terminal failure,
 // closure, or context cancellation. It does not wait for reconnection.
 func (p *Peer) WaitConnected(ctx context.Context) error {
@@ -452,6 +493,7 @@ func (p *Peer) isClosed() bool {
 func (p *Peer) Close() error {
 	p.closeOnce.Do(func() {
 		close(p.closed)
+		p.updateConnectionCount()
 		p.signalMu.Lock()
 		defer p.signalMu.Unlock()
 		p.writeMu.Lock()

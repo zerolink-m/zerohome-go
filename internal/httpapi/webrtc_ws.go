@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -119,7 +120,7 @@ func (s *server) serveWebRTCWS(w http.ResponseWriter, r *http.Request, source We
 			ctx, expire = context.WithTimeout(ctx, time.Unix(access.Share.ExpiresAt, 0).Sub(s.now()))
 			defer expire()
 		}
-		runWebRTCWS(ctx, conn, source, id, webRTCWSAnswerTimeout, s.webRTCWatchHook(ctx, id, access))
+		s.runWebRTCWS(ctx, conn, source, id, webRTCWSAnswerTimeout, s.webRTCWatchHook(ctx, id, access))
 	}
 	return true
 }
@@ -188,7 +189,7 @@ func (w webRTCWSWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-func runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSource, id int64, answerTimeout time.Duration, onFirstVideoFrame func()) {
+func (s *server) runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSource, id int64, answerTimeout time.Duration, onFirstVideoFrame func()) {
 	ctx, cancel := context.WithTimeout(parent, webRTCWSLifetime)
 	defer cancel()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -202,6 +203,11 @@ func runWebRTCWS(parent context.Context, conn *websocket.Conn, source WebRTCSour
 	if err != nil || peer == nil || setup.Err() != nil {
 		webRTCWSFail(conn, websocket.CloseInternalServerErr, "WebRTC peer unavailable")
 		return
+	}
+	// Only authorized peers with actual transport state contribute. Opening
+	// a signaling socket or exchanging SDP is not a connection.
+	if measured, ok := peer.(interface{ BindConnectionCounter(*atomic.Int64) }); ok {
+		measured.BindConnectionCounter(&s.stats.activeWebRTC)
 	}
 	// Live ownership loss or playout failure must interrupt even an idle
 	// signaling read. A peer can terminate before an answer arrives.
