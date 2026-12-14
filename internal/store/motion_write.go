@@ -39,10 +39,15 @@ type MotionWriteResult struct {
 	PhotoKey       string
 }
 
+const eligibleMotionCamera = `c.id = ? AND c.enabled = 1 AND c.connection_resource_id IS NULL
+  AND c.motion_paused IS FALSE AND o.motion_detection_allowed = 1`
+
 const lockMotionWriteCamera = `SELECT c.owner, c.name FROM cams AS c
 JOIN users AS o ON o.id = c.owner
-WHERE c.id = ? AND c.enabled = 1 AND c.connection_resource_id IS NULL
-  AND c.motion_paused IS FALSE AND o.motion_detection_allowed = 1 FOR SHARE`
+WHERE ` + eligibleMotionCamera + ` FOR SHARE`
+
+const motionDirectGrant = `SELECT 1 FROM invitations AS i WHERE i.device_type = 'cams' AND i.device_id = p.device_id
+      AND i.status = 'accepted' AND ` + directRecipientMatch
 
 // The flag column appended below is chosen exclusively by the object-type
 // allowlist. Match the cluster's direct-invitation rule, not history access
@@ -53,11 +58,7 @@ JOIN users AS u ON u.id = p.user_id
 WHERE p.device_type = 'cams' AND p.device_id = ? AND u.id > 0 AND p.motion_detection_enabled = 1
   AND p.motion_min_confidence BETWEEN 0 AND CAST(? AS FLOAT)
   AND p.motion_min_object_size BETWEEN 0 AND CAST(? AS FLOAT)
-  AND (u.id = ? OR u.role = 'admin' OR EXISTS (
-    SELECT 1 FROM invitations AS i WHERE i.device_type = 'cams' AND i.device_id = p.device_id
-      AND i.status = 'accepted' AND ` + directRecipientMatch + `
-    FOR SHARE
-  )) AND p.motion_detect_`
+  AND (u.id = ? OR u.role = 'admin' OR EXISTS (` + motionDirectGrant + ` FOR SHARE)) AND p.motion_detect_`
 
 const insertMotionEvent = `INSERT INTO motion_events
 (cam_id, detected_at, object_type, confidence, object_size, license_plate,
