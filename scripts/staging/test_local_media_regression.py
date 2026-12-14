@@ -63,7 +63,8 @@ class MediaGateTest(unittest.TestCase):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion', 'internal/notify'})
-            for missing in ('TestMediaProcess/produce', 'TestLiveMotionPhotosMySQL/opt_out',
+            for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
+                            'TestLiveMotionPhotosMySQL/opt_out',
                             'TestTelegramWorkerMySQL/claim_expires_between_recipients'):
                 with self.subTest(missing=missing):
                     self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)

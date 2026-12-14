@@ -26,7 +26,7 @@ CASES = {
 # Run separately without fixture build tags: the ordinary CLI must be exercised.
 MYSQL_CASES = {
     'cmd/zerohome': ('TestMediaProcess', 'TestMediaProcess/startup', 'TestMediaProcess/EOF',
-                     'TestMediaProcess/source', 'TestMediaProcess/produce'),
+                     'TestMediaProcess/source', 'TestMediaProcess/produce', 'TestMediaProcess/worker'),
     'internal/cluster/motion': ('TestLiveMotionPhotosMySQL', 'TestLiveMotionPhotosMySQL/before_write',
                                 'TestLiveMotionPhotosMySQL/after_write', 'TestLiveMotionPhotosMySQL/opt_out'),
     'internal/notify': ('TestTelegramWorkerMySQL', 'TestTelegramWorkerMySQL/revoke_and_retry',

@@ -41,7 +41,7 @@ func TestMediaProcess(t *testing.T) {
 		}
 		cfg := mysql.NewConfig()
 		cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "unix", filepath.Join(dir, "s"), "media_fixture"
-		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source" && mode != "produce") {
+		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source" && mode != "produce" && mode != "worker") {
 			t.Fatal("expected private media fixture")
 		}
 		if mode == "startup" {
@@ -62,10 +62,22 @@ func TestMediaProcess(t *testing.T) {
 	}
 	dir := t.TempDir()
 	dsn := mediaFixtureDB(t, binary, dir)
-	for _, mode := range []string{"startup", "EOF", "source", "produce"} {
+	for _, mode := range []string{"startup", "EOF", "source", "produce", "worker"} {
 		t.Run(mode, func(t *testing.T) {
-			if mode == "produce" && os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
+			playback := mode == "produce" || mode == "worker"
+			if playback && os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
 				t.Skip("set ZEROHOME_TEST_FFMPEG=1 to test with FFmpeg")
+			}
+			var worker string
+			if mode == "worker" {
+				worker = filepath.Join(t.TempDir(), "zerohome-media-worker")
+				buildCtx, stop := context.WithTimeout(t.Context(), time.Minute)
+				defer stop()
+				build := exec.CommandContext(buildCtx, "go", "build", "-o", worker, "../zerohome-media-worker")
+				build.Env = append(os.Environ(), "GOPROXY=off", "GOMAXPROCS=2")
+				if out, err := build.CombinedOutput(); err != nil {
+					t.Fatalf("build worker: %v: %s", err, out)
+				}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -79,7 +91,7 @@ func TestMediaProcess(t *testing.T) {
 			cmd.Dir = dir
 			cmd.Env = []string{"HOST=127.0.0.1", "PORT=0", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_MEDIA_CAMERA_ID=42",
 				"ZEROHOME_MYSQL_DSN=" + dsn, "ZH_TEST_MEDIA_CHILD=" + mode, "GOMAXPROCS=2"}
-			if mode == "produce" {
+			if playback {
 				cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"), "TMPDIR="+dir)
 			}
 			cmd.ExtraFiles = []*os.File{r}
@@ -100,7 +112,10 @@ func TestMediaProcess(t *testing.T) {
 			r.Close()
 			src := mediaFixtureSource()
 			var hub *ingest.Hub
-			if mode == "produce" {
+			var stopWorker func()
+			if mode == "worker" {
+				stopWorker = startFixtureWorker(t, ctx, worker, w, src)
+			} else if mode == "produce" {
 				hub = produceMedia(t, ctx, w, src)
 			} else {
 				writer, err := workerpipe.NewPipeWriter(ctx, w, time.Second, 42, src)
@@ -117,6 +132,9 @@ func TestMediaProcess(t *testing.T) {
 			for scan.Scan() {
 				if scan.Text() == "reset generation" && mode == "produce" {
 					hub.Reset(nil)
+				} else if scan.Text() == "terminate worker" && mode == "worker" {
+					stopWorker()
+					stopWorker = nil
 				} else if scan.Text() == "close worker" && mode == "EOF" {
 					w.Close()
 				} else {
@@ -128,6 +146,9 @@ func TestMediaProcess(t *testing.T) {
 			}
 			if err := cmd.Wait(); err != nil {
 				t.Fatal(err)
+			}
+			if stopWorker != nil {
+				t.Fatal("adapter did not request worker termination")
 			}
 		})
 	}
@@ -245,7 +266,7 @@ func TestMediaLaunch(t *testing.T) {
 	}
 }
 
-func produceMedia(t *testing.T, ctx context.Context, w *os.File, src store.CameraStreamSource) *ingest.Hub {
+func generateMedia(t *testing.T, ctx context.Context) []byte {
 	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error",
@@ -256,6 +277,77 @@ func produceMedia(t *testing.T, ctx context.Context, w *os.File, src store.Camer
 	if err != nil {
 		t.Fatal(err)
 	}
+	return data
+}
+
+// Only the worker holds the bridge writer after Start. Keep its input alive
+// through playback so the adapter must fence on worker death, not input EOF.
+func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge *os.File, src store.CameraStreamSource) func() {
+	t.Helper()
+	data := generateMedia(t, ctx)
+	pipe := func() (*os.File, *os.File) {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close(); w.Close() })
+		deadline, _ := ctx.Deadline()
+		if err := w.SetWriteDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		return r, w
+	}
+	media, feed := pipe()
+	private, config := pipe()
+	cmd := exec.CommandContext(ctx, binary)
+	cmd.Dir, cmd.Env = os.TempDir(), []string{"GOMAXPROCS=2"}
+	cmd.ExtraFiles = []*os.File{media, private, bridge}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			feed.Close()
+			config.Close()
+			_ = cmd.Wait()
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("worker process group remains after Wait: %v", err)
+		}
+	})
+	media.Close()
+	private.Close()
+	bridge.Close()
+	descriptor := strings.Join([]string{"ZHSRC1", "42", src.Address, strconv.Itoa(src.Port), src.Path, src.Username, src.Password}, "\x00")
+	if _, err := io.WriteString(config, descriptor); err != nil {
+		t.Fatal(err)
+	}
+	config.Close()
+	if _, err := feed.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("worker termination: %v", err)
+		}
+		if _, err := feed.Write([]byte{0}); !errors.Is(err, syscall.EPIPE) {
+			t.Fatalf("worker input reader leaked: %v", err)
+		}
+		feed.Close()
+	}
+}
+
+func produceMedia(t *testing.T, ctx context.Context, w *os.File, src store.CameraStreamSource) *ingest.Hub {
+	t.Helper()
+	data := generateMedia(t, ctx)
 	hub := ingest.New(0, 0)
 	gen := hub.Reset(nil)
 	done := make(chan struct{})
@@ -430,12 +522,12 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	const playlist = "/v1/cams/42/hls/playlist.m3u8"
 	get("/v1/cams/43/hls/playlist.m3u8", nil)
 	var segment string
-	if mode == "produce" {
+	if mode == "produce" || mode == "worker" {
 		segment = decodeMedia(t, ctx, request, stream, playlist)
 		checkMediaAuth(t, ctx, srv.URL, segment)
 		select {
 		case <-pipe.Done():
-			t.Fatalf("worker ended before generation reset: %v", pipe.Err())
+			t.Fatalf("worker ended during playback: %v", pipe.Err())
 		default:
 		}
 	} else {
@@ -447,6 +539,8 @@ func mediaHandlerChild(t *testing.T, mode string) {
 		get(segment, snap.Assets[0].TS)
 	}
 	switch mode {
+	case "worker":
+		fmt.Println("terminate worker")
 	case "produce":
 		fmt.Println("reset generation")
 	case "EOF":
