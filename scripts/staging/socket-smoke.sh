@@ -127,7 +127,8 @@ server_version=$(clean mysqld --no-defaults --version)
 # use .env, GOENV, a workspace, VCS lookups, or downloads.
 printf '%s\n' 'Building cmd/zerohome offline.'
 (
-    cd -- "$repo"
+    # This subshell is the left side of ||, so errexit is not reliable here.
+    cd -- "$repo" || exit 1
     go_offline() {
         clean timeout --kill-after=5s 300s env GOMODCACHE="$module_cache" GOCACHE="$work/cache" \
             GOMAXPROCS=2 GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOVCS='*:off' CGO_ENABLED=0 go "$@"
