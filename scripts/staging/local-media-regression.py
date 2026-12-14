@@ -29,7 +29,8 @@ CASES = {
 
 # Run separately without fixture build tags: the ordinary CLI must be exercised.
 MYSQL_CASES = {
-    'internal/httpapi': ('TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
+    'internal/httpapi': ('TestAccountPoolReopenMySQL', 'TestCameraMetadataMySQL',
+                         'TestCameraMotionControlMySQL', 'TestCameraMotionControlRunNodeMySQL',
                          'TestMotionEventDeleteMySQL', 'TestManualSwitchMySQL', 'TestDisabledConnectionMySQL'),
     'internal/cluster/connections': ('TestRunNodeMySQL',),
     'cmd/zerohome': ('TestReadinessMySQL', 'TestConnectionClusterMySQL', 'TestConnectionClusterTakeoverMySQL',
