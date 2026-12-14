@@ -30,7 +30,7 @@ type RetentionPolicy struct {
 // ActivitySnapshot covers one camera at a point in time. Each list must be
 // complete and immutable; nil means unknown, even when the other list is known.
 // Serving includes snapshot readers. Creating includes any named output still
-// in progress (the Go recorder's anonymous temporary files have no ID).
+// in progress. While a local recorder output has no ID, fail the snapshot.
 type ActivitySnapshot struct {
 	CameraID          int64
 	Serving, Creating []string
@@ -49,21 +49,38 @@ func (a ActivitySnapshot) validate(cameraID int64) error {
 // WithReaders adds scoped local readers without treating unknown external
 // readers or writers as idle. Bound the copy even for a busy server.
 func (a ActivitySnapshot) WithReaders(cameraID int64, readers iter.Seq[string]) (ActivitySnapshot, error) {
+	return a.withLocal(cameraID, readers, false)
+}
+
+// WithWriters adds local outputs to explicitly complete external activity.
+// An empty ID represents an anonymous output, never a usable partial snapshot.
+func (a ActivitySnapshot) WithWriters(cameraID int64, writers iter.Seq[string]) (ActivitySnapshot, error) {
+	return a.withLocal(cameraID, writers, true)
+}
+
+func (a ActivitySnapshot) withLocal(cameraID int64, ids iter.Seq[string], writing bool) (ActivitySnapshot, error) {
 	if err := a.validate(cameraID); err != nil {
 		return ActivitySnapshot{}, err
 	}
-	if readers == nil {
+	if ids == nil {
 		return ActivitySnapshot{}, ErrRetentionPolicy
 	}
 	a.Serving = slices.Clone(a.Serving)
 	a.Creating = slices.Clone(a.Creating)
-	for id := range readers {
+	dst := &a.Serving
+	if writing {
+		dst = &a.Creating
+	}
+	for id := range ids {
+		if id == "" {
+			return ActivitySnapshot{}, ErrRetentionPolicy
+		}
 		if len(a.Serving)+len(a.Creating) >= maxRetentionIDs {
 			return ActivitySnapshot{}, ErrRetentionLimit
 		}
-		a.Serving = append(a.Serving, id)
+		*dst = append(*dst, id)
 	}
-	slices.Sort(a.Serving)
+	slices.Sort(*dst)
 	return a, nil
 }
 

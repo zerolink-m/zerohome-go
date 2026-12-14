@@ -27,6 +27,8 @@ func recordGuarded(ctx context.Context, root string, cameraID int64, source []by
 		return "", err
 	}
 	defer unix.Close(dir)
+	pending := beginOutput(root, cameraID)
+	defer pending.finish() // after process reaping and output close
 
 	// FFmpeg receives a seekable stdout, not a path. O_TMPFILE keeps the inode
 	// inaccessible by name until the completed file is linked into place.
@@ -60,6 +62,7 @@ func recordGuarded(ctx context.Context, root string, cameraID int64, source []by
 	// The generated ID is a basename accepted by recording.ValidID. Linkat
 	// is the commit point; it fails rather than overwriting any existing entry.
 	name := fmt.Sprintf("%s-%s.mp4", time.Now().UTC().Format("20060102T150405Z"), rand.Text())
+	pending.publishing(name) // before the guard can link it, through guard return
 	procPath := fmt.Sprintf("/proc/self/fd/%d", fd)
 	link := func() error {
 		if err := runCtx.Err(); err != nil {
