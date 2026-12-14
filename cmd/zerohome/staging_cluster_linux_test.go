@@ -188,6 +188,7 @@ func TestStagingClusterHTTPAllowlist(t *testing.T) {
 		{"GET", "/v1/health", 200}, {"GET", "/v1/version", 200},
 		{"HEAD", "/v1/health", 405}, {"OPTIONS", "/v1/version", 405},
 		{"GET", "/v1/cluster", 404}, {"GET", "/v1/users", 404},
+		{"GET", "/v1/openapi.json", 404}, {"GET", "/v1/cursedapi.md", 404},
 		{"GET", "/v1/health/", 404}, {"GET", "/v1/%68ealth", 404},
 	} {
 		w := httptest.NewRecorder()

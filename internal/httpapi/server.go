@@ -127,6 +127,8 @@ type server struct {
 	sessions                   SessionRepository
 	authConfig                 AuthConfig
 	authRoutes                 map[string]struct{}
+	publicOperations           []publicOperation
+	publicDocs                 map[string]publicDocument
 
 	allowQuiescentConnectionDelete  bool
 	allowQuiescentMotionEventDelete bool
@@ -135,12 +137,12 @@ type server struct {
 
 // New constructs the Go service for the currently supported routes.
 func New(version string) (http.Handler, error) {
-	return newServer(version, time.Now, nil)
+	return ordinaryServer(newServer(version, time.Now, nil))
 }
 
 // NewWithSessions additionally enables the database-backed session list.
 func NewWithSessions(version string, repo SessionRepository) (http.Handler, error) {
-	return newServer(version, time.Now, repo)
+	return ordinaryServer(newServer(version, time.Now, repo))
 }
 
 // NewWithAccounts enables session and account routes against the same database.
@@ -159,7 +161,7 @@ func NewWithAccountsAndMedia(version string, repo SessionRepository, config Auth
 	s.allowQuiescentMotionEventDelete = media.AllowQuiescentMotionEventDelete
 	s.motionPhotoStore = media.MotionPhotoStore
 	s.motionPhotoLegacyStore = media.MotionPhotoLegacyStore
-	return s, nil
+	return ordinaryServer(s, nil)
 }
 
 func newServerWithAccountsAndMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (*server, error) {
@@ -237,6 +239,7 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 		if err := api.Action(http.MethodGet, rt.path, s.withMetadata(rt.handler)); err != nil {
 			return nil, err
 		}
+		s.publicOperations = append(s.publicOperations, publicOperation{path: rt.path, method: http.MethodGet})
 		if err := api.Action(http.MethodOptions, rt.path, s.withMetadata(serviceOptions)); err != nil {
 			return nil, err
 		}
@@ -320,6 +323,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeLimitHeaders(w.Header(), start, remaining, retry, capacity, refillPerSecond)
 	if retry > 0 {
 		s.writeError(w, r, s.api.Profile.ByNumber("314"), "Слишком много запросов, попробуйте позже")
+		return
+	}
+	if doc, ok := s.publicDocs[r.URL.Path]; ok {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")
+			return
+		}
+		w.Header().Set("Content-Type", doc.contentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(doc.body)
 		return
 	}
 	switch r.URL.Path {
