@@ -36,6 +36,20 @@ type fixtureCameraStream struct {
 	verifySource func(store.CameraStreamSource) bool
 }
 
+// Pin one generation for the entire request, including authorization and writes.
+type mediaReadKey struct{}
+type mediaRead struct {
+	stream *fixtureCameraStream
+	hls    localHLSService
+}
+
+func (s *server) requestMedia(r *http.Request) mediaRead {
+	if m, ok := r.Context().Value(mediaReadKey{}).(mediaRead); ok {
+		return m
+	}
+	return mediaRead{s.fixtureCameraStream, s.localHLS}
+}
+
 type cameraStreamViewer interface {
 	Next(context.Context) ([]byte, error)
 }
@@ -96,7 +110,7 @@ func (s *server) serveCameraStream(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	}
 
-	fixture := s.fixtureCameraStream
+	fixture := s.requestMedia(r).stream
 	if fixture != nil && id != fixture.id {
 		s.writeError(w, r, s.api.Profile.ByNumber("215"), "Camera not found")
 		return true

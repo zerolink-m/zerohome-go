@@ -73,7 +73,9 @@ func (s *server) serveLocalHLS(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	playlist := asset == "playlist.m3u8"
-	if s.fixtureCameraStream != nil && id != s.fixtureCameraStream.id {
+	media := s.requestMedia(r)
+	fixture := media.stream
+	if fixture != nil && id != fixture.id {
 		s.writeLocalHLSError(w, r, playlist, store.ErrCameraNotFound)
 		return true
 	}
@@ -81,7 +83,6 @@ func (s *server) serveLocalHLS(w http.ResponseWriter, r *http.Request) bool {
 		s.writeError(w, r, s.api.Profile.ByNumber("219"), "Segment not found")
 		return true
 	}
-	fixture := s.fixtureCameraStream
 	if fixture != nil && fixture.verifySource != nil && principal.UserID <= 0 {
 		s.writeLocalHLSError(w, r, playlist, store.ErrCameraNotFound)
 		return true
@@ -103,7 +104,7 @@ func (s *server) serveLocalHLS(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	if playlist {
-		body, err := s.localHLS.Playlist(r.Context(), id)
+		body, err := media.hls.Playlist(r.Context(), id)
 		if err != nil || body == "" {
 			if err == nil {
 				err = fs.ErrNotExist
@@ -123,7 +124,7 @@ func (s *server) serveLocalHLS(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 
-	segment, err := s.localHLS.OpenSegment(r.Context(), id, asset)
+	segment, err := media.hls.OpenSegment(r.Context(), id, asset)
 	if err != nil {
 		s.writeLocalHLSError(w, r, false, err)
 		return true

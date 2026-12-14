@@ -37,12 +37,13 @@ var errCLIMediaFD = errors.New("CLI media requires only the supervisor's anonymo
 // CLIMediaPipe owns one receive-only media bridge. It has no source or
 // restart mechanism. The supervisor must establish and verify isolation.
 type CLIMediaPipe struct {
-	stream *fixtureCameraStream
-	hls    *cliHLSSnapshot
-	cancel context.CancelFunc
-	ready  chan struct{}
-	done   chan struct{}
-	err    error // published by closing done
+	stream                           *fixtureCameraStream
+	hls                              *cliHLSSnapshot
+	cancel                           context.CancelFunc
+	ready                            chan struct{}
+	haveFragment, haveHLS, published bool
+	done                             chan struct{}
+	err                              error // published by closing done
 }
 
 type cliReadPipe interface {
@@ -98,20 +99,24 @@ func StartMediaWorker(ctx context.Context, id int64) (*CLIMediaPipe, error) {
 func receiveMediaWorker(ctx context.Context, id int64, file *os.File) *CLIMediaPipe {
 	p := &workerPipe{File: file, id: id}
 	m := receiveCLIMediaPipe(ctx, id, p, stagingpipe.ReceiveOptions{})
+	m.bindSource(&p.header, m.cancel)
+	return m
+}
+
+func (m *CLIMediaPipe) bindSource(header *workerpipe.Header, invalidate func()) {
 	m.stream.verifySource = func(src store.CameraStreamSource) bool {
 		select {
 		case <-m.ready: // publishes the immutable header to HTTP readers
 		default:
 			return false
 		}
-		expected, err := workerpipe.EncodeHeader(id, src)
-		if err != nil || subtle.ConstantTimeCompare(p.header[:], expected[:]) != 1 {
-			m.cancel()
+		expected, err := workerpipe.EncodeHeader(m.stream.id, src)
+		if err != nil || subtle.ConstantTimeCompare(header[:], expected[:]) != 1 {
+			invalidate()
 			return false
 		}
 		return m.stream.ctx.Err() == nil
 	}
-	return m
 }
 
 // NewWithAccountsAndMediaWorker never accepts an unbound staging runtime.
@@ -192,38 +197,10 @@ func adoptCLIMediaPipe() (*os.File, error) {
 }
 
 func receiveCLIMediaPipe(parent context.Context, id int64, pipe cliReadPipe, opts stagingpipe.ReceiveOptions) *CLIMediaPipe {
-	ctx, cancel := context.WithCancel(parent)
-	hub := ingest.New(0, 0)
-	m := &CLIMediaPipe{
-		stream: &fixtureCameraStream{id: id, hub: hub, generation: hub.Reset(nil), ctx: ctx, viewers: make(chan struct{}, cliMediaClients)},
-		hls:    &cliHLSSnapshot{id: id, ctx: ctx},
-		cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
-	}
+	m := newPipeGeneration(parent, id, make(chan struct{}, cliMediaClients))
 	go func() {
-		var haveFragment, haveHLS, ready bool
-		err := stagingpipe.Receive(ctx, pipe, opts, func(rec stagingpipe.Record) error {
-			switch rec.Kind {
-			case stagingpipe.Init:
-				return hub.FeedRemote(m.stream.generation, rec.MP4, nil)
-			case stagingpipe.Fragment:
-				if err := hub.FeedRemote(m.stream.generation, nil, rec.MP4); err != nil {
-					return err
-				}
-				haveFragment = true
-			case stagingpipe.HLS:
-				m.hls.publish(rec.Snapshot)
-				haveHLS = true
-			}
-			if !ready && haveFragment && haveHLS {
-				ready = true
-				close(m.ready)
-			}
-			return nil
-		})
-		// Fence all HTTP readers before clearing the published generation.
-		cancel()
-		m.hls.clear()
-		hub.Reset(err)
+		err := stagingpipe.Receive(m.stream.ctx, pipe, opts, m.accept)
+		m.invalidate(err)
 		_ = pipe.Close()
 		if !errors.Is(err, context.Canceled) {
 			m.err = err
@@ -231,6 +208,44 @@ func receiveCLIMediaPipe(parent context.Context, id int64, pipe cliReadPipe, opt
 		close(m.done)
 	}()
 	return m
+}
+
+func newPipeGeneration(parent context.Context, id int64, viewers chan struct{}) *CLIMediaPipe {
+	ctx, cancel := context.WithCancel(parent)
+	hub := ingest.New(0, 0)
+	return &CLIMediaPipe{
+		stream: &fixtureCameraStream{id: id, hub: hub, generation: hub.Reset(nil), ctx: ctx, viewers: viewers},
+		hls:    &cliHLSSnapshot{id: id, ctx: ctx},
+		cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
+	}
+}
+
+// Only the single validated receiver may call accept.
+func (m *CLIMediaPipe) accept(rec stagingpipe.Record) error {
+	hub := m.stream.hub
+	switch rec.Kind {
+	case stagingpipe.Init:
+		return hub.FeedRemote(m.stream.generation, rec.MP4, nil)
+	case stagingpipe.Fragment:
+		if err := hub.FeedRemote(m.stream.generation, nil, rec.MP4); err != nil {
+			return err
+		}
+		m.haveFragment = true
+	case stagingpipe.HLS:
+		m.hls.publish(rec.Snapshot)
+		m.haveHLS = true
+	}
+	if m.haveFragment && m.haveHLS && !m.published {
+		close(m.ready)
+		m.published = true
+	}
+	return nil
+}
+
+func (m *CLIMediaPipe) invalidate(err error) {
+	m.cancel()
+	m.hls.clear()
+	m.stream.hub.Reset(err)
 }
 
 // WaitReady waits for validated init, fragment and HLS data. Canceling this
@@ -365,6 +380,10 @@ func newWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, conf
 	if runtime == nil || runtime.stream == nil || runtime.hls == nil {
 		return nil, errors.New("CLI media pipe runtime is required")
 	}
+	return newPipeHTTP(version, repo, config, media, func() *CLIMediaPipe { return runtime })
+}
+
+func newPipeHTTP(version string, repo SessionRepository, config AuthConfig, media MediaConfig, current func() *CLIMediaPipe) (http.Handler, error) {
 	if _, ok := repo.(cameraStreamRepository); !ok {
 		return nil, errors.New("CLI media requires a camera stream repository")
 	}
@@ -375,13 +394,14 @@ func newWithAccountsAndCLIMediaPipe(version string, repo SessionRepository, conf
 	if err != nil {
 		return nil, err
 	}
+	runtime := current()
 	s.fixtureCameraStream = runtime.stream
 	s.localHLS = runtime.hls
-	if err := s.api.Action(http.MethodGet, clientConfigStreamsPath, s.withMetadata(runtime.supportedStreams)); err != nil {
+	if err := s.api.Action(http.MethodGet, clientConfigStreamsPath, s.withMetadata(func(ctx *cursedapi.Context) (any, error) { return current().supportedStreams(ctx) })); err != nil {
 		return nil, err
 	}
 	s.clientSupportedStreams = true
-	return &cliMediaHTTP{server: s, runtime: runtime, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}, nil
+	return &cliMediaHTTP{server: s, current: current, hlsClients: make(chan struct{}, cliMediaClients), streamLifetime: cliStreamLifetime}, nil
 }
 
 func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
@@ -408,7 +428,7 @@ func (m *CLIMediaPipe) supportedStreams(*cursedapi.Context) (any, error) {
 
 type cliMediaHTTP struct {
 	server         *server
-	runtime        *CLIMediaPipe
+	current        func() *CLIMediaPipe
 	hlsClients     chan struct{}
 	streamLifetime time.Duration
 }
@@ -435,7 +455,9 @@ func (h *cliMediaHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
-	lifetime := h.runtime.stream.ctx
+	runtime := h.current()
+	ctx = context.WithValue(ctx, mediaReadKey{}, mediaRead{runtime.stream, runtime.hls})
+	lifetime := runtime.stream.ctx
 	if lifetime.Err() == nil {
 		// Cancel in-flight DB work and fMP4 reads, including queued replay.
 		// Requests arriving after failure still go through normal authorization.
