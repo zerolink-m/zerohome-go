@@ -335,6 +335,7 @@ def source_inventory():
     paths = [REPO / 'go.mod', REPO / 'go.sum', Path(__file__)]
     paths.extend(HERE / name for name in (
         'acceptance.sh', 'run.sh', 'probe.py', 'restore-smoke.sh', 'socket-smoke.sh',
+        'binary-rollback-smoke.py', 'local-media-regression.py',
         'media-launcher.sh', 'media-egress.sh', 'turn-smoke.sh', 'turn-smoke/main.go',
         'browser/run.sh', 'browser/build.mjs', 'browser/session.mjs', 'browser/media.sh',
         'browser/media.mjs', 'browser/audio-decode.sh', 'browser/audio-decode.mjs',
@@ -357,7 +358,8 @@ def source_inventory():
     paths.extend(REPO / path for path in (
         'internal/httpapi/frontend_versions.json', 'internal/httpapi/schema/health.json',
         'internal/httpapi/schema/version.json', 'internal/httpapi/schema/sessions.json',
-        'internal/media/webrtcsignal/testdata/messages.json', 'internal/motion/onnx_worker.py'))
+        'internal/media/webrtcsignal/testdata/messages.json', 'internal/motion/onnx_worker.py',
+        'internal/store/testdata/private_mutations.sql'))
     result = {}
     for path in sorted(set(paths)):
         if not stat.S_ISREG(path.lstat().st_mode):

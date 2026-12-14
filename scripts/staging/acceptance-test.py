@@ -42,9 +42,12 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaises(runner.Failed):
                     runner.verify_output(gate, output.replace(marker, ''))
 
-    def test_inventory_covers_embedded_onnx_worker(self):
-        path = 'internal/motion/onnx_worker.py'
-        self.assertEqual(runner.source_inventory().get(path), runner.digest(runner.REPO / path))
+    def test_inventory_covers_non_go_inputs(self):
+        inventory = runner.source_inventory()
+        for path in ('internal/motion/onnx_worker.py', 'internal/store/testdata/private_mutations.sql',
+                     'scripts/staging/binary-rollback-smoke.py', 'scripts/staging/local-media-regression.py'):
+            with self.subTest(path=path):
+                self.assertEqual(inventory.get(path), runner.digest(runner.REPO / path))
 
     def test_exact_named_events_required(self):
         for gate in runner.PACKAGES:
