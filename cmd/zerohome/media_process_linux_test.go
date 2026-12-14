@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,10 +29,12 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
 	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
 	"github.com/zerolink-m/zerohome-go/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 // ZEROHOME_STORE_TEST_MYSQLD=/usr/sbin/mysqld go test -count=1 -run '^TestMediaProcess$' ./cmd/zerohome
 // Also set ZEROHOME_TEST_FFMPEG=1 for the real producer and playback checks.
+// Additionally set ZEROHOME_TEST_WORKER_KILL=1 for worker-kill (Linux namespaces and pidfd required).
 // The checked-in schema subset has no alembic_version. Exercise run's actual
 // refusal separately from delivery through the ordinary CLI worker adapter.
 func TestMediaProcess(t *testing.T) {
@@ -41,7 +45,7 @@ func TestMediaProcess(t *testing.T) {
 		}
 		cfg := mysql.NewConfig()
 		cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "unix", filepath.Join(dir, "s"), "media_fixture"
-		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source" && mode != "produce" && mode != "worker") {
+		if os.Getenv("ZEROHOME_MYSQL_DSN") != cfg.FormatDSN() || (mode != "startup" && mode != "EOF" && mode != "source" && mode != "produce" && mode != "worker" && mode != "worker-kill") {
 			t.Fatal("expected private media fixture")
 		}
 		if mode == "startup" {
@@ -62,14 +66,18 @@ func TestMediaProcess(t *testing.T) {
 	}
 	dir := t.TempDir()
 	dsn := mediaFixtureDB(t, binary, dir)
-	for _, mode := range []string{"startup", "EOF", "source", "produce", "worker"} {
+	for _, mode := range []string{"startup", "EOF", "source", "produce", "worker", "worker-kill"} {
 		t.Run(mode, func(t *testing.T) {
-			playback := mode == "produce" || mode == "worker"
+			abrupt := mode == "worker-kill"
+			if abrupt && os.Getenv("ZEROHOME_TEST_WORKER_KILL") != "1" {
+				t.Skip("set ZEROHOME_TEST_WORKER_KILL=1 to test abrupt worker loss")
+			}
+			playback := mode == "produce" || mode == "worker" || abrupt
 			if playback && os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
 				t.Skip("set ZEROHOME_TEST_FFMPEG=1 to test with FFmpeg")
 			}
 			var worker string
-			if mode == "worker" {
+			if mode == "worker" || abrupt {
 				worker = filepath.Join(t.TempDir(), "zerohome-media-worker")
 				buildCtx, stop := context.WithTimeout(t.Context(), time.Minute)
 				defer stop()
@@ -113,8 +121,8 @@ func TestMediaProcess(t *testing.T) {
 			src := mediaFixtureSource()
 			var hub *ingest.Hub
 			var stopWorker func()
-			if mode == "worker" {
-				stopWorker = startFixtureWorker(t, ctx, worker, w, src)
+			if mode == "worker" || abrupt {
+				stopWorker = startFixtureWorker(t, ctx, worker, w, src, abrupt)
 			} else if mode == "produce" {
 				hub = produceMedia(t, ctx, w, src)
 			} else {
@@ -132,7 +140,7 @@ func TestMediaProcess(t *testing.T) {
 			for scan.Scan() {
 				if scan.Text() == "reset generation" && mode == "produce" {
 					hub.Reset(nil)
-				} else if scan.Text() == "terminate worker" && mode == "worker" {
+				} else if scan.Text() == "terminate worker" && stopWorker != nil {
 					stopWorker()
 					stopWorker = nil
 				} else if scan.Text() == "close worker" && mode == "EOF" {
@@ -233,7 +241,7 @@ func TestMediaLaunch(t *testing.T) {
 		}
 	}()
 	r.Close()
-	stopWorker := startFixtureWorker(t, ctx, filepath.Join(dir, "zerohome-media-worker"), w, mediaFixtureSource())
+	stopWorker := startFixtureWorker(t, ctx, filepath.Join(dir, "zerohome-media-worker"), w, mediaFixtureSource(), false)
 	scan := bufio.NewScanner(logs)
 	var base string
 	for scan.Scan() {
@@ -281,9 +289,35 @@ func generateMedia(t *testing.T, ctx context.Context) []byte {
 	return data
 }
 
+// Exec in place as PID 1. Linux tears down every descendant before the
+// namespace init can be reaped. The worker hardcodes /tmp and cannot run its
+// scratch cleanup on SIGKILL, so give the entire tree a disposable tmpfs.
+func TestMediaWorkerInit(t *testing.T) {
+	if os.Getenv("ZH_TEST_WORKER_INIT") != "1" {
+		t.Skip("worker namespace helper")
+	}
+	if os.Getpid() != 1 {
+		t.Fatal("BLOCKED: not private PID namespace init")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
+		t.Fatalf("BLOCKED: mount namespace: %v", err)
+	}
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		t.Fatalf("BLOCKED: private mounts: %v", err)
+	}
+	if err := unix.Mount("tmpfs", "/tmp", "tmpfs", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, "size=64m,mode=0700"); err != nil {
+		t.Fatalf("BLOCKED: private scratch: %v", err)
+	}
+	// The build directory may now be hidden by the mount.
+	unix.CloseOnExec(6)
+	t.Fatal(unix.Exec("/proc/self/fd/6", []string{"zerohome-media-worker"}, []string{"GOMAXPROCS=2"}))
+}
+
 // Only the worker holds the bridge writer after Start. Keep its input alive
 // through playback so the adapter must fence on worker death, not input EOF.
-func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge *os.File, src store.CameraStreamSource) func() {
+func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge *os.File, src store.CameraStreamSource, abrupt bool) func() {
 	t.Helper()
 	data := generateMedia(t, ctx)
 	pipe := func() (*os.File, *os.File) {
@@ -301,13 +335,38 @@ func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge
 	}
 	media, feed := pipe()
 	private, config := pipe()
-	cmd := exec.CommandContext(ctx, binary)
-	cmd.Dir, cmd.Env = os.TempDir(), []string{"GOMAXPROCS=2"}
-	cmd.ExtraFiles = []*os.File{media, private, bridge}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 3 * time.Second
+	var cmd *exec.Cmd
+	pidfd := -1
+	if abrupt {
+		exe, err := os.Open(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer exe.Close()
+		cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMediaWorkerInit$")
+		cmd.Dir, cmd.Env = "/", []string{"ZH_TEST_WORKER_INIT=1", "GOMAXPROCS=2"}
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		cmd.ExtraFiles = []*os.File{media, private, bridge, exe}
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
+			UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
+			GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
+			GidMappingsEnableSetgroups: false,
+			Pdeathsig:                  syscall.SIGKILL, PidFD: &pidfd,
+		}
+		cmd.Cancel = func() error { return unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0) }
+	} else {
+		cmd = exec.CommandContext(ctx, binary)
+		cmd.Dir, cmd.Env = os.TempDir(), []string{"GOMAXPROCS=2"}
+		cmd.ExtraFiles = []*os.File{media, private, bridge}
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 3 * time.Second
+	}
 	if err := cmd.Start(); err != nil {
+		if abrupt {
+			t.Fatalf("BLOCKED: worker namespaces/pidfd: %v", err)
+		}
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -316,10 +375,19 @@ func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge
 			config.Close()
 			_ = cmd.Wait()
 		}
+		if abrupt {
+			unix.Close(pidfd)
+			return
+		}
 		if err := syscall.Kill(-cmd.Process.Pid, 0); !errors.Is(err, syscall.ESRCH) {
 			t.Errorf("worker process group remains after Wait: %v", err)
 		}
 	})
+	if abrupt {
+		if err := unix.PidfdSendSignal(pidfd, 0, nil, 0); err != nil {
+			t.Fatalf("BLOCKED: worker pidfd: %v", err)
+		}
+	}
 	media.Close()
 	private.Close()
 	bridge.Close()
@@ -333,11 +401,22 @@ func startFixtureWorker(t *testing.T, ctx context.Context, binary string, bridge
 	}
 	return func() {
 		t.Helper()
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Wait(); err != nil {
-			t.Fatalf("worker termination: %v", err)
+		if abrupt {
+			if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil {
+				t.Fatalf("BLOCKED: worker pidfd signal: %v", err)
+			}
+			err := cmd.Wait()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || ctx.Err() != nil {
+				t.Fatalf("expected worker SIGKILL: %v (context: %v)", err, ctx.Err())
+			}
+		} else {
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("worker termination: %v", err)
+			}
 		}
 		if _, err := feed.Write([]byte{0}); !errors.Is(err, syscall.EPIPE) {
 			t.Fatalf("worker input reader leaked: %v", err)
@@ -413,6 +492,9 @@ func mediaFixtureDB(t *testing.T, binary, dir string) string {
 			_ = server.Process.Kill()
 			<-done
 			t.Error("mysqld shutdown timed out")
+		}
+		if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("private MySQL socket remains after shutdown: %v", err)
 		}
 	})
 	cfg := mysql.NewConfig()
@@ -523,7 +605,7 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	const playlist = "/v1/cams/42/hls/playlist.m3u8"
 	get("/v1/cams/43/hls/playlist.m3u8", nil)
 	var segment string
-	if mode == "produce" || mode == "worker" {
+	if mode == "produce" || mode == "worker" || mode == "worker-kill" {
 		segment = decodeMedia(t, ctx, request, stream, playlist)
 		checkMediaAuth(t, ctx, srv.URL, segment)
 		select {
@@ -539,8 +621,16 @@ func mediaHandlerChild(t *testing.T, mode string) {
 		get(playlist, []byte(snap.Playlist))
 		get(segment, snap.Assets[0].TS)
 	}
+	var live *http.Response
+	if mode == "worker-kill" {
+		live = request(stream)
+		defer live.Body.Close()
+		if live.StatusCode != http.StatusOK {
+			t.Fatalf("expected live stream before worker loss, got %d", live.StatusCode)
+		}
+	}
 	switch mode {
-	case "worker":
+	case "worker", "worker-kill":
 		fmt.Println("terminate worker")
 	case "produce":
 		fmt.Println("reset generation")
@@ -563,6 +653,26 @@ func mediaHandlerChild(t *testing.T, mode string) {
 		}
 	} else if pipe.Err() == nil {
 		t.Fatal("unexpected clean EOF")
+	}
+	if live != nil {
+		// Bytes already on the wire may drain, but the live response must end
+		// without waiting for client cancellation. Fresh requests must return
+		// only a complete refusal envelope, never cached media or a suffix.
+		if _, err := io.Copy(io.Discard, live.Body); err != nil || ctx.Err() != nil {
+			t.Fatalf("live stream did not close cleanly: %v (context: %v)", err, ctx.Err())
+		}
+		for _, path := range []string{playlist, segment, stream} {
+			resp := request(path)
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			resp.Body.Close()
+			var refusal struct {
+				Code string `json:"code"`
+			}
+			if err != nil || len(body) > 4096 || resp.StatusCode != http.StatusNotFound || json.Unmarshal(body, &refusal) != nil || refusal.Code != "215" {
+				t.Fatalf("%s after worker loss: status=%d bytes=%d error=%v", path, resp.StatusCode, len(body), err)
+			}
+		}
+		return
 	}
 	get(playlist, nil)
 	get(segment, nil)
