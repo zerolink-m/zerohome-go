@@ -61,7 +61,7 @@ func TestStatsRoutes(t *testing.T) {
 					t.Fatalf("unexpected runtime memory stats: %#v", section["memory"])
 				}
 			case "streams":
-				assertSessionItemJSON(t, section, `{"active_streams":{"hls":null,"webrtc":null,"legacy":null,"fmp4":2,"total":2},"total_clients":2}`)
+				assertSessionItemJSON(t, section, `{"active_streams":{"hls":null,"webrtc":0,"legacy":null,"fmp4":2,"total":2},"total_clients":2}`)
 			case "errors":
 				assertSessionItemJSON(t, section, `{"errors_by_type":{},"http_4xx":0,"http_5xx":0,"rtsp_failures":null,"onvif_failures":null}`)
 			case "performance":
@@ -185,6 +185,7 @@ func TestAggregateStats(t *testing.T) {
 		t.Fatalf("queries before admin and period checks: %v", repo.calls)
 	}
 	s.stats.activeFMP4.Add(3)
+	s.stats.activeWebRTC.Add(2)
 	for query, hours := range map[string]int{"": 24, "?period=1": 1, "?period=invalid&period=168.0": 168} {
 		repo.calls = nil
 		w := request(query, "secret_token")
@@ -196,9 +197,10 @@ func TestAggregateStats(t *testing.T) {
 		if strings.Join(repo.calls, ",") != "cameras,motion,users" || repo.now != now || repo.since != now.Add(-time.Duration(hours)*time.Hour) {
 			t.Fatalf("unexpected queries: %v %v %v", repo.calls, repo.now, repo.since)
 		}
-		if data["system"].(map[string]any)["uptime_seconds"] != 0.0 || data["streams"].(map[string]any)["total_clients"] != 3.0 || data["errors"].(map[string]any)["http_4xx"] != 3.0 || data["performance"].(map[string]any)["endpoints"] == nil {
+		if data["system"].(map[string]any)["uptime_seconds"] != 0.0 || data["errors"].(map[string]any)["http_4xx"] != 3.0 || data["performance"].(map[string]any)["endpoints"] == nil {
 			t.Fatalf("unexpected process data: %v", data)
 		}
+		assertSessionItemJSON(t, data["streams"], `{"active_streams":{"hls":null,"webrtc":2,"legacy":null,"fmp4":3,"total":5},"total_clients":5}`)
 		motion := data["motion"].(map[string]any)
 		if motion["period_hours"] != float64(hours) || motion["avg_confidence"] != 0.83 || data["cameras"].(map[string]any)["total"] != 7.0 || data["users"].(map[string]any)["total_users"] != 9.0 || data["recordings"] != nil {
 			t.Fatalf("unexpected database or recording data: %v", data)

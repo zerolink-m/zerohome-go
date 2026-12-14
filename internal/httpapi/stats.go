@@ -231,11 +231,12 @@ func parseStatsPeriod(rawQuery string) (int64, cursedapi.Record) {
 // statsCollector is local to one HTTP server. The middleware supplies response
 // start times and known route labels, never request URLs or auth data.
 type statsCollector struct {
-	started    time.Time
-	activeFMP4 atomic.Int64
-	mu         sync.Mutex
-	endpoints  map[string]*statsDurationWindow
-	status     [200]uint64 // 400–599, indexed by status minus 400.
+	started      time.Time
+	activeFMP4   atomic.Int64
+	activeWebRTC atomic.Int64
+	mu           sync.Mutex
+	endpoints    map[string]*statsDurationWindow
+	status       [200]uint64 // 400–599, indexed by status minus 400.
 }
 
 type statsDurationWindow struct {
@@ -341,12 +342,14 @@ func (c *statsCollector) performance() cursedapi.Record {
 }
 
 func (c *statsCollector) streams() cursedapi.Record {
-	// Totals cover only measured live fMP4 HTTP responses. Other protocols
-	// have no counters here, so their activity is unknown, not zero.
-	active := max(0, c.activeFMP4.Load())
+	// Count measured connections, not unique users. Uninstrumented
+	// protocols are unknown, not zero.
+	fmp4 := max(0, c.activeFMP4.Load())
+	peers := c.activeWebRTC.Load()
+	total := fmp4 + peers
 	return cursedapi.Record{
-		"active_streams": cursedapi.Record{"hls": nil, "webrtc": nil, "legacy": nil, "fmp4": active, "total": active},
-		"total_clients":  active,
+		"active_streams": cursedapi.Record{"hls": nil, "webrtc": peers, "legacy": nil, "fmp4": fmp4, "total": total},
+		"total_clients":  total,
 	}
 }
 

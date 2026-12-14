@@ -213,9 +213,15 @@ func testWebRTCWSLoopbackVP8(t *testing.T, share bool) {
 		t.Fatal("missing receiver candidates")
 	}
 	writeWebRTCTestSignal(t, conn, webrtcsignal.Message{Type: webrtcsignal.ICECandidate})
+	if s.stats.activeWebRTC.Load() != 0 {
+		t.Fatal("signaling counted as a connected peer")
+	}
 	writeWebRTCTestSignal(t, conn, webrtcsignal.Message{Type: webrtcsignal.Answer, SDP: strings.Join(lines, "\r\n")})
 	if err := p.WaitConnected(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if s.stats.activeWebRTC.Load() != 1 {
+		t.Fatal("connected peer not counted before video")
 	}
 	select {
 	case <-repo.calls:
@@ -278,6 +284,9 @@ func testWebRTCWSLoopbackVP8(t *testing.T, share bool) {
 	case <-handlerDone:
 	case <-ctx.Done():
 		t.Fatal("WebSocket handler waited for telemetry")
+	}
+	if s.stats.activeWebRTC.Load() != 0 {
+		t.Fatal("disconnected peer still counted")
 	}
 	if err := call.ctx.Err(); err != nil {
 		t.Fatalf("disconnect canceled telemetry: %v", err)
@@ -465,7 +474,7 @@ func TestWebRTCWSProtocolBounds(t *testing.T) {
 				if budget == 0 {
 					budget = webRTCWSAnswerTimeout
 				}
-				runWebRTCWS(r.Context(), conn, source, 42, budget, nil)
+				new(server).runWebRTCWS(r.Context(), conn, source, 42, budget, nil)
 			}))
 			defer h.Close()
 			dialer := websocket.Dialer{WriteBufferSize: 1024}

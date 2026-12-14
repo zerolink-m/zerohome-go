@@ -61,9 +61,9 @@ func statsSectionSchema(section string) object {
 		})
 	case "streams":
 		data := fields(object{"active_streams": fields(object{
-			"hls": unavailable, "webrtc": unavailable, "legacy": unavailable, "fmp4": integer, "total": integer,
+			"hls": unavailable, "webrtc": integer, "legacy": unavailable, "fmp4": integer, "total": integer,
 		}), "total_clients": integer})
-		data["description"] = "Итоги учитывают только активные HTTP-ответы live fMP4 этого процесса."
+		data["description"] = "Итоги учитывают активные HTTP-ответы live fMP4 и подключённые WebRTC-пиры этого процесса, а не уникальных пользователей."
 		return data
 	case "cameras":
 		return fields(object{"total": integer, "enabled": integer, "disabled": integer, "onvif_enabled": integer,
