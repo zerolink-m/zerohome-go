@@ -21,14 +21,15 @@ var cameraListColumns = []string{"id", "name", "address", "protocol", "enabled",
 
 func (s *server) serveCameraRead(w http.ResponseWriter, r *http.Request) bool {
 	repo, ok := s.sessions.(cameraReadRepository)
-	if !ok || r.Method != http.MethodGet {
+	target, schema := discoveryTarget(r.URL.Path)
+	if !ok || !schema && r.Method != http.MethodOptions && r.Method != http.MethodGet {
 		return false
 	}
 	const base = "/v1/cams"
 	var id string
 	var bulk bool
-	if r.URL.Path != base {
-		id, ok = strings.CutPrefix(r.URL.Path, base+"/")
+	if target != base {
+		id, ok = strings.CutPrefix(target, base+"/")
 		id, bulk = strings.CutPrefix(id, "bulk/")
 		if !ok || id == "" || strings.ContainsRune(id, '/') {
 			return false
@@ -36,6 +37,18 @@ func (s *server) serveCameraRead(w http.ResponseWriter, r *http.Request) bool {
 		if _, ok := repo.(cameraBulkRepository); bulk && !ok {
 			return false
 		}
+	}
+	if schema || r.Method == http.MethodOptions {
+		if bulk || id == "bulk" || strings.Count(r.URL.EscapedPath(), "/") != strings.Count(r.URL.Path, "/") {
+			return false
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if schema {
+			s.serveEndpointSchema(w, r)
+		} else {
+			s.api.ServeHTTP(w, r)
+		}
+		return true
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	result, err := s.readCameraMetadata(r, repo, id, bulk)

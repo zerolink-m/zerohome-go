@@ -142,3 +142,22 @@ func readDiscoveryQuery(columns string) object {
 		"search_method": optionalDiscoveryString("Один метод или по одному на каждое значение search: equals, exactly, include (по умолчанию), starts, ends, exclude."),
 	}
 }
+
+func (s *server) runtimeListDiscovery(summary, key string, columns []string, item object) object {
+	fields := func(props object) object { return discoveryObject(props, slices.Sorted(maps.Keys(props))...) }
+	integer, text := object{"type": "integer"}, object{"type": "string"}
+	optionalText := object{"type": []string{"string", "null"}}
+	codes := []string{"167", "170", "177", "321"}
+	settings := fields(object{
+		"total": integer, "limit": integer, "offset": integer, "order": text, "sort_by": optionalText,
+		"search": optionalText, "search_column": optionalText, "search_method": optionalText, "filter": object{"type": "null"},
+	})
+	data := fields(object{key: object{"type": "array", "items": item}, "settings": settings})
+	codes = append(codes, "066", "125", "127", "129", "153", "158", "297", "300", "351")
+	shape := s.discoveryOperation(summary, "000", data, codes...)
+	s.addDiscoveryResponse(shape["responses"].(map[string][]object), "019", "result_019", "Пустая страница", data)
+	query := readDiscoveryQuery(strings.Join(columns, ", "))
+	query["order"] = optionalDiscoveryString("asc или desc для всех полей или через запятую для каждого. Без sort_by: id asc; без order все поля по возрастанию.")
+	shape["query"] = query
+	return shape
+}

@@ -13,6 +13,15 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/listquery"
 )
 
+func TestCameraDiscoveryGuards(t *testing.T) {
+	if err := (Store{}).CheckCameraDiscovery(context.Background(), Principal{Role: "admin"}, 1); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("anonymous administrator: %v", err)
+	}
+	if err := (Store{}).CheckCameraDiscovery(context.Background(), Principal{UserID: 1}, 1); !errors.Is(err, ErrNoDB) {
+		t.Fatalf("missing database: %v", err)
+	}
+}
+
 func TestCameraQueryValidation(t *testing.T) {
 	p := Principal{UserID: 2, Role: "user"}
 	for _, tc := range []struct {
@@ -121,6 +130,9 @@ func testCameraReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 			for id := int64(1); id <= 17; id++ {
 				got, err := s.ReadCameraMetadata(ctx, tc.p, id)
 				want, visible := found[id]
+				if check := s.CheckCameraDiscovery(ctx, tc.p, id); visible && check != nil || !visible && !errors.Is(check, ErrCameraNotFound) {
+					t.Errorf("camera %d visible=%t, discovery returned %v", id, visible, check)
+				}
 				if !visible {
 					if !errors.Is(err, ErrCameraNotFound) {
 						t.Errorf("read invisible/missing %d: %v", id, err)
