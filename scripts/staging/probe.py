@@ -47,6 +47,15 @@ def check_health():
     require(health["status"] == "ok", "Go health payload mismatch")
     version = request("GET", "/v1/version", 200, "000")
     require(version["version"]["app"] == "staging-smoke", "Wrong Go instance/version marker")
+    # The ordinary CLI's liveness endpoint remains green during a DB outage.
+    # Readiness is a separate, empty HTTP response, not a Cursed envelope.
+    connection = http.client.HTTPConnection("go-api", 8000, timeout=5)
+    try:
+        connection.request("GET", "/readyz")
+        response = connection.getresponse()
+        require(response.status == 200 and not response.read(1), "Go readiness check failed")
+    finally:
+        connection.close()
     print("PASS: Go HTTP health and staging version marker", flush=True)
 
 
