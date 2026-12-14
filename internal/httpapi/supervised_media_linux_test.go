@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
 	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
 	"github.com/zerolink-m/zerohome-go/internal/media/workersupervisor"
+	"github.com/zerolink-m/zerohome-go/internal/store"
 	"github.com/zerolink-m/zerohome-go/internal/testmedia"
 )
 
@@ -126,7 +128,7 @@ func exerciseSupervisedHTTP(t *testing.T) {
 				case snap = <-full:
 				}
 				for {
-					if playlist, _ := h.current().hls.Playlist(attempt, 42); playlist == snap.Playlist {
+					if playlist, _ := h.current(42).hls.Playlist(attempt, 42); playlist == snap.Playlist {
 						break
 					}
 					select {
@@ -135,7 +137,7 @@ func exerciseSupervisedHTTP(t *testing.T) {
 					case <-time.After(time.Millisecond):
 					}
 				}
-				published = h.current()
+				published = h.current(42)
 				checkWorkerHTTP(t, attempt, h, released, snap, init, chunks, &oldAsset)
 				if released == 1 {
 					cancel()
@@ -144,7 +146,7 @@ func exerciseSupervisedHTTP(t *testing.T) {
 				return nil // first feed ending triggers a supervised restart
 			},
 			Release: func() error {
-				if !testmedia.Clean(t, cmd) || published == nil || published.stream.ctx.Err() == nil || published.hls.assets != nil || h.current() == published {
+				if !testmedia.Clean(t, cmd) || published == nil || published.stream.ctx.Err() == nil || published.hls.assets != nil || h.current(42) == published {
 					return workersupervisor.ErrCleanup
 				}
 				released++
@@ -296,7 +298,7 @@ func TestSupervisedMediaRestart(t *testing.T) {
 	}
 	ready := func() {
 		t.Helper()
-		for h.current().stream.ctx.Err() != nil {
+		for h.current(42).stream.ctx.Err() != nil {
 			select {
 			case <-done:
 				t.Fatalf("early exit: %v", result)
@@ -320,7 +322,7 @@ func TestSupervisedMediaRestart(t *testing.T) {
 		}
 	}
 	ready()
-	old := h.current()
+	old := h.current(42)
 	if rr := get(oldAsset, localHLSTestSession, nil); rr.Code != 200 {
 		t.Fatal("missing initial asset")
 	}
@@ -385,5 +387,199 @@ func TestSupervisedMediaRestart(t *testing.T) {
 	deny(playlist)
 	if run(ctx) != workersupervisor.ErrBinding {
 		t.Fatal("reused supervisor")
+	}
+}
+
+// Both cameras are authorized, so only routing and binding checks separate them.
+type multiWorkerRepo struct {
+	workerRepo
+	sources map[int64]store.CameraStreamSource
+}
+
+func (r *multiWorkerRepo) ReadCameraStreamSource(_ context.Context, p store.Principal, id int64) (store.CameraStreamSource, error) {
+	if src, ok := r.sources[id]; ok && p.UserID == 5 {
+		return src, nil
+	}
+	return store.CameraStreamSource{}, store.ErrCameraNotFound
+}
+
+func TestSupervisedMediaWorkersShutdown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	entered := make(chan int64, 2)
+	released := make(chan int64, 2)
+	var bindings []SupervisedMediaBinding
+	for _, id := range []int64{42, 43} {
+		src := workerTestSource()
+		src.Path += strconv.FormatInt(id, 10)
+		header, _ := workerpipe.EncodeHeader(id, src)
+		bindings = append(bindings, SupervisedMediaBinding{id, src, workersupervisor.Supervisor{
+			Pin: func(context.Context) (workersupervisor.Generation, error) {
+				return workersupervisor.Generation{Binding: header, Feed: func(context.Context, io.Writer) error { return nil }, Release: func() error { released <- id; return nil }}, nil
+			},
+			Launcher: func(attempt context.Context) (*exec.Cmd, error) {
+				entered <- id
+				<-attempt.Done()
+				return nil, attempt.Err()
+			},
+		}})
+	}
+	build := func(bs []SupervisedMediaBinding) (http.Handler, func(context.Context) error, error) {
+		return NewWithAccountsAndSupervisedMediaWorkers("", &workerRepo{}, AuthConfig{}, MediaConfig{}, bs)
+	}
+	for _, invalid := range [][]SupervisedMediaBinding{nil, {bindings[0], bindings[0]}, {bindings[0], {CameraID: 43}}} {
+		if h, run, err := build(invalid); err != workersupervisor.ErrBinding || h != nil || run != nil {
+			t.Fatal("accepted invalid bindings")
+		}
+	}
+	h, run, err := build(bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(bindings) // constructor owns an immutable snapshot
+	if rr := supervisedGET(t, ctx, h, localHLSTestBase+"playlist.m3u8", localHLSTestSession, nil); rr.Code < 400 || len(entered) != 0 {
+		t.Fatal("activated before run")
+	}
+	done := make(chan error, 1)
+	go func() { done <- run(ctx) }()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("supervisors did not start concurrently")
+		}
+	}
+	if run(ctx) != workersupervisor.ErrBinding {
+		t.Fatal("allowed concurrent run")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled || len(released) != 2 || <-released == <-released {
+			t.Fatalf("did not join both releases: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown timed out")
+	}
+}
+
+func TestSupervisedMediaWorkersRouting(t *testing.T) {
+	repo := &multiWorkerRepo{sources: map[int64]store.CameraStreamSource{}}
+	var bindings []SupervisedMediaBinding
+	for _, id := range []int64{42, 43} {
+		src := workerTestSource()
+		src.Path += strconv.FormatInt(id, 10)
+		repo.sources[id] = src
+		header, _ := workerpipe.EncodeHeader(id, src)
+		bindings = append(bindings, SupervisedMediaBinding{id, src, workersupervisor.Supervisor{
+			Pin: func(context.Context) (workersupervisor.Generation, error) {
+				return workersupervisor.Generation{Binding: header, Release: func() error { return nil }}, nil
+			},
+			Launcher: func(context.Context) (*exec.Cmd, error) { panic("unexpected launch") },
+		}})
+	}
+	handler, _, err := NewWithAccountsAndSupervisedMediaWorkers("", repo, AuthConfig{}, MediaConfig{}, bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handler.(*cliMediaHTTP)
+	h.server.now = func() time.Time { return localHLSTestNow }
+	viewers := make(chan struct{}, cliMediaClients)
+	// Exercise the supervisor's validated-record callbacks without a child.
+	start := func(b SupervisedMediaBinding, seq int) (workersupervisor.Generation, context.Context) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		t.Cleanup(func() { cancel(nil) })
+		g, err := b.mediaPin(viewers, h.pipes[b.CameraID], cancel)(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range []stagingpipe.Record{cliPipeInit(), cliPipeFragment(uint32(seq))} {
+			if err := g.Accept(ctx, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return g, ctx
+	}
+	publish := func(g workersupervisor.Generation, ctx context.Context, seq int) {
+		if err := g.Accept(ctx, cliPipeSnapshot(seq, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, ca := start(bindings[0], 1)
+	publish(a, ca, 1)
+	b, cb := start(bindings[1], 2)
+	publish(b, cb, 2)
+	defer b.Release()
+	const left = "/v1/cams/42/"
+	const right = "/v1/cams/43/"
+	const playlist = "hls/playlist.m3u8"
+	get := func(path string) *cameraStreamRecorder {
+		return supervisedGET(t, t.Context(), h, path, localHLSTestSession, nil)
+	}
+	deny := func(path string) {
+		t.Helper()
+		if rr := get(path); rr.Code < 400 {
+			t.Fatalf("served %s", path)
+		}
+	}
+	for i, base := range []string{left, right} {
+		rr := get(base + playlist)
+		if rr.Body.String() != cliPipeSnapshot(i+1, 1).Snapshot.Playlist || rr.Header().Get("Cursed-Rate-Limit-Remaining") != strconv.Itoa(capacity-1-i) {
+			t.Fatalf("wrong playlist or global bucket: %s (%d)", base, rr.Code)
+		}
+	}
+	asset := "hls/" + cliPipeSnapshot(1, 1).Snapshot.Assets[0].Name
+	deny(right + asset)
+	deny("/v1/cams/042/" + playlist)
+	deny("/v1/cams/44/" + playlist)
+	old := h.current(42)
+	if err := a.Release(); err != nil || old.stream.ctx.Err() == nil || old.hls.assets != nil {
+		t.Fatal("old generation retained")
+	}
+	deny(left + playlist)
+	a, ca = start(bindings[0], 3)
+	defer a.Release()
+	deny(left + "stream")
+	if get(right+playlist).Body.String() != cliPipeSnapshot(2, 1).Snapshot.Playlist {
+		t.Fatal("restart interrupted peer")
+	}
+	publish(a, ca, 3)
+	deny(left + asset)
+	for i, base := range []string{left, right} {
+		ctx, cancel := context.WithCancel(t.Context())
+		n := 0
+		rr := supervisedGET(t, ctx, h, base+"stream", localHLSTestSession, func() {
+			n++
+			if n == 2 {
+				cancel()
+			}
+		})
+		cancel()
+		if !bytes.Equal(rr.Body.Bytes(), append(cliPipeInit().MP4, cliPipeFragment(uint32(3-i)).MP4...)) {
+			t.Fatalf("wrong replay: %s", base)
+		}
+	}
+	// Identical segment names across cameras must still resolve independently.
+	shared := cliPipeSnapshot(3, 1)
+	shared.Snapshot.Assets[0].TS[4] = 99
+	if err := b.Accept(cb, shared); err != nil {
+		t.Fatal(err)
+	}
+	path := "hls/" + shared.Snapshot.Assets[0].Name
+	if !bytes.Equal(get(left+path).Body.Bytes(), cliPipeSnapshot(3, 1).Snapshot.Assets[0].TS) || !bytes.Equal(get(right+path).Body.Bytes(), shared.Snapshot.Assets[0].TS) {
+		t.Fatal("shared segment name crossed cameras")
+	}
+	repo.sources[42] = repo.sources[43]
+	deny(left + playlist)
+	if !errors.Is(context.Cause(ca), workersupervisor.ErrBinding) || cb.Err() != nil || get(right+playlist).Code != 200 {
+		t.Fatal("binding failure not isolated")
+	}
+	for range 9 {
+		if rr := get(left + "stream"); rr.Code < 400 || rr.Code == 429 {
+			t.Fatalf("unexpected stream status %d", rr.Code)
+		}
+	}
+	if rr := get(right + "stream"); rr.Code != 429 {
+		t.Fatalf("separate stream bucket: %d", rr.Code)
 	}
 }
