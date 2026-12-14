@@ -3,6 +3,7 @@ package camera_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"net"
 	"os"
@@ -763,32 +764,7 @@ func TestRunNodeRecordingOnlyMySQL(t *testing.T) {
 	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
 		t.Skip("set ZEROHOME_TEST_FFMPEG=1")
 	}
-	server := testmysql.Start(t)
-	if _, err := server.Admin.ExecContext(t.Context(), "CREATE DATABASE camera_test"); err != nil {
-		t.Fatal(err)
-	}
-	db := server.Open(t, "camera_test")
-	for _, stmt := range []string{
-		`CREATE TABLE nodes (node_id VARCHAR(64) PRIMARY KEY, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, capabilities JSON, configuration JSON, version VARCHAR(64), address VARCHAR(255))`,
-		"CREATE TABLE camera_assignment_locks (`function` VARCHAR(32) PRIMARY KEY, sequence BIGINT NOT NULL)",
-		"INSERT INTO camera_assignment_locks VALUES ('ingest',0)",
-		`CREATE TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT, PRIMARY KEY (node_id, capability))`,
-		`CREATE TABLE cams (id INT PRIMARY KEY, enabled BOOLEAN, connection_resource_id INT, address VARCHAR(64))`,
-		`INSERT INTO cams VALUES (7,1,NULL,'local')`,
-		"CREATE TABLE assignments (id BIGINT PRIMARY KEY AUTO_INCREMENT, `function` VARCHAR(32) NOT NULL," + `
-			resource_id INT NOT NULL, owner_node_id VARCHAR(64), generation BIGINT NOT NULL,
-			expires_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, holder VARCHAR(64),
-			motion_active BOOLEAN NOT NULL DEFAULT FALSE, transfer_node_id VARCHAR(64), transfer_expires_at BIGINT,
-			UNIQUE KEY (` + "`function`" + `, resource_id)) ENGINE=InnoDB`,
-	} {
-		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	node := runtime.NodeConfig{IdentityPath: filepath.Join(t.TempDir(), "identity"), NodeID: "node",
-		Advertisement:     store.ClusterNodeAdvertisement{Version: "test", Capabilities: map[string]bool{"ingest": true}},
-		HeartbeatInterval: time.Second, WriteTimeout: time.Second, ReconcileInterval: 50 * time.Millisecond, SnapshotTimeout: time.Second,
-		TTL: 12 * time.Second, RenewInterval: 3 * time.Second, StopTimeout: 3 * time.Second}
+	db, node := recordingNode(t)
 	var generation int64
 	for _, tc := range []struct {
 		name string
@@ -918,6 +894,177 @@ func TestRunNodeRecordingOnlyMySQL(t *testing.T) {
 			}
 			if after, err := os.ReadFile(clip); err != nil || !bytes.Equal(before, after) {
 				t.Fatalf("completed clip changed: %v", err)
+			}
+		})
+	}
+}
+
+func recordingNode(t *testing.T) (*sql.DB, runtime.NodeConfig) {
+	t.Helper()
+	server := testmysql.Start(t)
+	if _, err := server.Admin.ExecContext(t.Context(), "CREATE DATABASE camera_test"); err != nil {
+		t.Fatal(err)
+	}
+	db := server.Open(t, "camera_test")
+	for _, stmt := range []string{
+		`CREATE TABLE nodes (node_id VARCHAR(64) PRIMARY KEY, started_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL, capabilities JSON, configuration JSON, version VARCHAR(64), address VARCHAR(255))`,
+		"CREATE TABLE camera_assignment_locks (`function` VARCHAR(32) PRIMARY KEY, sequence BIGINT NOT NULL)",
+		"INSERT INTO camera_assignment_locks VALUES ('ingest',0)",
+		`CREATE TABLE node_capabilities (node_id VARCHAR(64), capability VARCHAR(64), capacity INT, PRIMARY KEY (node_id, capability))`,
+		`CREATE TABLE cams (id INT PRIMARY KEY, enabled BOOLEAN, connection_resource_id INT, address VARCHAR(64))`,
+		`INSERT INTO cams VALUES (7,1,NULL,'local')`,
+		"CREATE TABLE assignments (id BIGINT PRIMARY KEY AUTO_INCREMENT, `function` VARCHAR(32) NOT NULL," + `
+			resource_id INT NOT NULL, owner_node_id VARCHAR(64), generation BIGINT NOT NULL,
+			expires_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, holder VARCHAR(64),
+			motion_active BOOLEAN NOT NULL DEFAULT FALSE, transfer_node_id VARCHAR(64), transfer_expires_at BIGINT,
+			UNIQUE KEY (` + "`function`" + `, resource_id)) ENGINE=InnoDB`,
+	} {
+		if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	node := runtime.NodeConfig{IdentityPath: filepath.Join(t.TempDir(), "identity"), NodeID: "node",
+		Advertisement:     store.ClusterNodeAdvertisement{Version: "test", Capabilities: map[string]bool{"ingest": true}},
+		HeartbeatInterval: time.Second, WriteTimeout: time.Second, ReconcileInterval: 50 * time.Millisecond, SnapshotTimeout: time.Second,
+		TTL: 12 * time.Second, RenewInterval: 3 * time.Second, StopTimeout: 3 * time.Second}
+	return db, node
+}
+
+// The worker's acquisition token remains locally valid throughout these
+// tests. Only the final SQL publication fence can reject the completed remux.
+func TestRunNodeRecordingPublicationFence(t *testing.T) {
+	if os.Getenv("ZEROHOME_TEST_FFMPEG") != "1" {
+		t.Skip("set ZEROHOME_TEST_FFMPEG=1")
+	}
+	db, node := recordingNode(t)
+	node.TTL, node.RenewInterval = 60*time.Second, 20*time.Second
+	const key = " WHERE `function`='ingest' AND resource_id=7"
+	for _, tc := range []struct{ name, change string }{
+		{"replacement", "owner_node_id='peer', holder='replacement', generation=generation+1"},
+		{"owner", "owner_node_id='NODE'"},
+		{"holder", "holder='replacement'"},
+		{"generation", "generation=generation+1"},
+		{"expiry_after_lock_wait", "expires_at=UNIX_TIMESTAMP()+3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			node := node
+			if tc.name == "expiry_after_lock_wait" {
+				// Keep handoff scans out of the assignment lock wait.
+				node.ReconcileInterval = 5 * time.Second
+			}
+			// Each case starts with a new assignment on this private server.
+			if _, err := db.ExecContext(ctx, "DELETE FROM assignments"+key); err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			dir := filepath.Join(root, "7")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			ready, feed := make(chan struct{}), make(chan struct{})
+			h := ingest.New(0, 0)
+			cfg := camera.Config{Hub: h, Record: true, Source: func(work context.Context, hub *ingest.Hub, gen uint64) error {
+				media, err := syntheticGOPs(work)
+				if err != nil {
+					return err
+				}
+				close(ready)
+				select {
+				case <-work.Done():
+					return work.Err()
+				case <-feed:
+				}
+				if _, ok := worker.CurrentLease(work); !ok {
+					return worker.ErrFenced
+				}
+				if err := hub.Feed(gen, media); err != nil {
+					return err
+				}
+				<-work.Done()
+				return work.Err()
+			}}
+			limits := recorder.Rotation{TargetDuration: time.Second, MaxBytes: recorder.MaxInputBytes, MaxClips: 2}
+			factory, err := camera.NewFactory(node.NodeID, root, map[int64]camera.Config{7: cfg}, limits, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var result error
+			go func() {
+				defer close(done)
+				result = runtime.RunNode(ctx, db, node, map[string]runtime.Factory{"ingest": factory})
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("node did not exit")
+				}
+			}()
+			select {
+			case <-ready:
+			case <-done:
+				t.Fatalf("early node exit: %v", result)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE assignments SET "+tc.change+key); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "expiry_after_lock_wait" {
+				blocker, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer blocker.Rollback()
+				var id, expires int64
+				if err := blocker.QueryRowContext(ctx, "SELECT CONNECTION_ID(), expires_at FROM assignments"+key+" FOR UPDATE").Scan(&id, &expires); err != nil {
+					t.Fatal(err)
+				}
+				close(feed)
+				observed := false
+				for {
+					var now int64
+					var blocked bool
+					err := blocker.QueryRowContext(ctx, `SELECT UNIX_TIMESTAMP(), EXISTS(
+						SELECT 1 FROM performance_schema.data_lock_waits w
+						JOIN performance_schema.threads t ON t.THREAD_ID=w.BLOCKING_THREAD_ID
+						WHERE t.PROCESSLIST_ID=?)`, id).Scan(&now, &blocked)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if now >= expires {
+						break
+					}
+					observed = observed || blocked
+					select {
+					case <-done:
+						t.Fatalf("finished under lock: %v", result)
+					case <-time.After(25 * time.Millisecond):
+					}
+				}
+				if !observed {
+					t.Fatal("publication did not block before expiry")
+				}
+				if err := blocker.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				close(feed)
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("no rejection before renewal")
+			}
+			if !errors.Is(result, store.ErrInvalidClusterLease) || h.Viewers() != 0 {
+				t.Fatalf("publication not fenced: %v viewers=%d", result, h.Viewers())
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Fatalf("rejected remux left files: %v %v", entries, err)
 			}
 		})
 	}

@@ -33,6 +33,17 @@ type NodeConfig struct {
 // prevent early release. Factories may run concurrently for different keys.
 type Factory func(context.Context, store.ClusterLease) (func(context.Context) error, error)
 
+type ingestFenceKey struct{}
+
+type ingestFence = func(context.Context, store.ClusterLease, func() error) error
+
+// IngestFence returns the final-publication check installed by RunNode.
+// Direct TaskHooks users without a node retain their local-only guard.
+func IngestFence(ctx context.Context) ingestFence {
+	fence, _ := ctx.Value(ingestFenceKey{}).(ingestFence)
+	return fence
+}
+
 // RunNode explicitly runs one node on a caller-owned MySQL pool with the
 // migrated cluster schema. The caller must exclusively own the trusted identity
 // directory and node ID for the run. Registration is not a process lock.
@@ -125,7 +136,8 @@ func RunNode(parent context.Context, db *sql.DB, cfg NodeConfig, factories map[s
 			}
 		}
 	}()
-	err = rt.Run(ctx)
+	var fence ingestFence = s.PublishIngest
+	err = rt.Run(context.WithValue(ctx, ingestFenceKey{}, fence))
 	stop(err)
 	heartbeatErr := <-done
 	if !canceledBy(ctx, err) {
