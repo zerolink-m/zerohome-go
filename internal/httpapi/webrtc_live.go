@@ -50,8 +50,19 @@ type liveWebRTCSource struct {
 // listener, resolves no camera URLs and uses only the loopback Pion transport.
 // Normal constructors leave the route disabled. Rebuild on ownership change.
 func NewWithLiveWebRTC(version string, repo SessionRepository, auth AuthConfig, media MediaConfig, live LiveWebRTC) (http.Handler, *WebRTCEncoderInput, error) {
+	h, err := NewWithAccountsAndMedia(version, repo, auth, media)
+	if err != nil {
+		return nil, nil, err
+	}
+	return h.(*server).bindLiveWebRTC(live)
+}
+
+func (srv *server) bindLiveWebRTC(live LiveWebRTC) (http.Handler, *WebRTCEncoderInput, error) {
 	p := live.Producer
 	l := p.Lease
+	if stream := srv.fixtureCameraStream; stream != nil && (stream.id != l.ResourceID || stream.hub != p.Hub) {
+		return nil, nil, errLiveUnavailable
+	}
 	if live.Authorize == nil || p.Hub == nil || p.LeaseContext == nil || p.LeaseContext.Done() == nil ||
 		strings.TrimSpace(live.NodeID) == "" || strings.TrimSpace(live.Holder) == "" || l.OwnerNodeID != live.NodeID || l.Holder != live.Holder ||
 		l.Function != "ingest" || l.ResourceID <= 0 || l.Generation <= 0 || l.ExpiresAt <= time.Now().Unix() {
@@ -63,14 +74,10 @@ func NewWithLiveWebRTC(version string, repo SessionRepository, auth AuthConfig, 
 	if gen.Ended == nil || gen.ID != p.Generation || !s.valid() {
 		return nil, nil, errLiveUnavailable
 	}
-	h, err := NewWithAccountsAndMedia(version, repo, auth, media)
-	if err != nil {
-		return nil, nil, err
-	}
 	s.hub, s.generation = p.Hub, gen.ID
 	s.lease, s.stop = context.WithCancel(s.lease)
-	h.(*server).webRTCSource = s
-	return h, &WebRTCEncoderInput{s}, nil
+	srv.webRTCSource = s
+	return srv, &WebRTCEncoderInput{s}, nil
 }
 
 func (s *liveWebRTCSource) valid() bool {
