@@ -24,7 +24,12 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race ./...
-      - run: go build ./cmd/zerohome
+      - name: Build ordinary server and Linux media worker
+        env:
+          CGO_ENABLED: "0"
+        run: go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/" ./cmd/zerohome ./cmd/zerohome-media-worker
+      - name: Check offline media gate controls
+        run: python3 -I scripts/staging/test_local_media_regression.py
   synthetic-media:
     runs-on: ubuntu-latest
     steps:
@@ -39,4 +44,4 @@ jobs:
       - name: Exercise local synthetic inputs
         env:
           ZEROHOME_TEST_FFMPEG: "1"
-        run: go test -p 1 -race -count=1 -timeout=90s ./internal/media/...
+        run: go test -p 1 -race -count=1 -timeout=180s ./internal/media/... ./cmd/zerohome-media-worker
