@@ -31,6 +31,12 @@ func TestConnectionReadQueryValidation(t *testing.T) {
 			t.Errorf("query %+v: got %v, want %v", tc.q, err, tc.want)
 		}
 	}
+	if err := (Store{}).CheckConnectionDiscovery(ctx, Principal{Role: "admin"}, 1); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("anonymous discovery: %v", err)
+	}
+	if err := (Store{}).CheckConnectionDiscovery(ctx, p, 1); !errors.Is(err, ErrNoDB) {
+		t.Fatalf("discovery without database: %v", err)
+	}
 	if _, err := (Store{}).GetConnections(ctx, Principal{Role: "admin"}, []int64{1}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("anonymous administrator: %v", err)
 	}
@@ -107,6 +113,15 @@ func testConnectionReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 		p   Principal
 		ids []int64
 	}{{guest, []int64{1, 7, 9}}, {owner, []int64{1, 2, 3, 4, 5, 6, 9}}, {admin, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}}} {
+		for id := int64(1); id <= 10; id++ {
+			var want error = ErrConnectionNotFound
+			if slices.Contains(tc.ids, id) {
+				want = nil
+			}
+			if err := s.CheckConnectionDiscovery(ctx, tc.p, id); !errors.Is(err, want) {
+				t.Fatalf("discovery for %+v, id %d: got %v, want %v", tc.p, id, err, want)
+			}
+		}
 		rows, total, err := s.ListConnections(ctx, tc.p, RuntimeQuery{Limit: 25}, nil)
 		if err != nil || total != len(tc.ids) || !slices.Equal(idsOf(rows), tc.ids) {
 			t.Fatalf("list for principal %+v: got %v/%d, %v; want %v", tc.p, idsOf(rows), total, err, tc.ids)

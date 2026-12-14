@@ -32,6 +32,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"auth_lifecycle", testAuthLifecycleMySQL},
 		{"camera_patch", testCameraPatchMySQL},
 		{"switch_patch", testSwitchPatchMySQL},
+		{"connection_read", testConnectionReadMySQL},
 		{"connection_create", testCreateDisabledConnectionMySQL},
 		{"connection_patch", testConnectionPatchMySQL},
 		{"connection_delete", testConnectionDeleteMySQL},
