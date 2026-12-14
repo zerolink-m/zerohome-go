@@ -13,6 +13,20 @@ import (
 
 var _ Store = store.Store{}
 
+func TestPreferenceFloatBoundary(t *testing.T) {
+	s := session{prefs: []Preference{{Car: true, PlateOCR: true, MinConfidence: float64(float32(.6)), MinObjectSize: float64(float32(.1))}}}
+	d := Detection{ObjectType: "car", Confidence: .6, Box: Box{Width: 10, Height: 10}}
+	if len(s.filter(Frame{Width: 100, Height: 10}, []Detection{d}, 1000)) != 1 {
+		t.Fatal("discarded detection at stored FLOAT thresholds")
+	}
+	if match, ocr := s.match("car", .6, .1); !match || !ocr {
+		t.Fatal("missed event at stored FLOAT thresholds")
+	}
+	if match, ocr := s.match("car", .59999, .1); match || ocr {
+		t.Fatal("matched below stored threshold")
+	}
+}
+
 var epoch = time.Unix(1_700_000_000, 0)
 
 const cameraID = 42

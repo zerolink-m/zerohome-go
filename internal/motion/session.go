@@ -66,10 +66,7 @@ type Store interface {
 
 // Preference describes an already-authorized user's motion filters. It can
 // match even if push is disabled; only the store decides recipients and commits.
-type Preference struct {
-	Person, Dog, Cat, Car, PlateOCR bool
-	MinConfidence, MinObjectSize    float64
-}
+type Preference = store.MotionPreference
 
 // FrameWriter persists a matched event synchronously. The frame is borrowed
 // only for the duration of the call; never retain its pixels.
@@ -342,11 +339,11 @@ func (s *session) filter(frame Frame, detections []Detection, area float64) []De
 	for _, d := range detections {
 		b := d.Box
 		if b.X < 0 || b.Y < 0 || b.Width <= 0 || b.Height <= 0 || b.X > frame.Width-b.Width || b.Y > frame.Height-b.Height ||
-			!(d.Confidence >= 0 && d.Confidence <= 1) || d.Confidence < minConfidence || float64(b.Width*b.Height)/area < minSize {
+			!(d.Confidence >= 0 && d.Confidence <= 1) || !meetsThresholds(d.Confidence, float64(b.Width*b.Height)/area, minConfidence, minSize) {
 			continue
 		}
 		for _, p := range s.prefs {
-			if p.detects(d.ObjectType) {
+			if detects(p, d.ObjectType) {
 				filtered = append(filtered, d)
 				if len(filtered) == maxFrameDetections {
 					return filtered
@@ -360,14 +357,19 @@ func (s *session) filter(frame Frame, detections []Detection, area float64) []De
 
 func (s *session) match(kind string, confidence, size float64) (match, ocr bool) {
 	for _, p := range s.prefs {
-		if p.detects(kind) && confidence >= p.MinConfidence && size >= p.MinObjectSize {
+		if detects(p, kind) && meetsThresholds(confidence, size, p.MinConfidence, p.MinObjectSize) {
 			match, ocr = true, ocr || p.PlateOCR
 		}
 	}
 	return
 }
 
-func (p Preference) detects(kind string) bool {
+// Compare at MySQL FLOAT precision, just like PersistMotionDetection.
+func meetsThresholds(confidence, size, minConfidence, minSize float64) bool {
+	return float32(confidence) >= float32(minConfidence) && float32(size) >= float32(minSize)
+}
+
+func detects(p Preference, kind string) bool {
 	switch kind {
 	case "person":
 		return p.Person
