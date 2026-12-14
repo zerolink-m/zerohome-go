@@ -5,9 +5,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"errors"
 	"io"
 	"io/fs"
@@ -21,6 +19,7 @@ import (
 	cursedapi "github.com/zerolink-m/cursedapi-go"
 	"github.com/zerolink-m/zerohome-go/internal/media/ingest"
 	"github.com/zerolink-m/zerohome-go/internal/media/stagingpipe"
+	"github.com/zerolink-m/zerohome-go/internal/media/workerpipe"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -57,12 +56,11 @@ type cliReadPipe interface {
 // Wire: ASCII ZHMEDIA1, uint64 camera ID, 32-byte SHA-256, stagingpipe frames.
 // All integers big endian. Hash the first 16 bytes followed by address, decimal
 // port, path, username and password (each uint64 byte length + exact DB bytes).
-const workerMagic = "ZHMEDIA1"
 
 type workerPipe struct {
 	*os.File
 	id          int64
-	digest      [sha256.Size]byte
+	header      workerpipe.Header
 	initialized bool
 }
 
@@ -70,27 +68,15 @@ type workerPipe struct {
 // cover a partial header. Raw staging fixtures cannot activate a worker pipe.
 func (p *workerPipe) Read(b []byte) (int, error) {
 	if !p.initialized {
-		var header [16 + sha256.Size]byte
-		if _, err := io.ReadFull(p.File, header[:]); err != nil {
+		if _, err := io.ReadFull(p.File, p.header[:]); err != nil {
 			return 0, err
 		}
-		if string(header[:8]) != workerMagic || binary.BigEndian.Uint64(header[8:16]) != uint64(p.id) {
+		if !p.header.ValidIdentity(p.id) {
 			return 0, errors.New("invalid media worker identity")
 		}
-		copy(p.digest[:], header[16:])
 		p.initialized = true
 	}
 	return p.File.Read(b)
-}
-
-func workerSourceDigest(id int64, src store.CameraStreamSource) []byte {
-	h := sha256.New()
-	h.Write(binary.BigEndian.AppendUint64([]byte(workerMagic), uint64(id)))
-	for _, v := range []string{src.Address, strconv.Itoa(src.Port), src.Path, src.Username, src.Password} {
-		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(v))))
-		io.WriteString(h, v)
-	}
-	return h.Sum(nil)
 }
 
 // StartMediaWorker adopts only the inherited anonymous read end, before DB or
@@ -118,7 +104,8 @@ func receiveMediaWorker(ctx context.Context, id int64, file *os.File) *CLIMediaP
 		default:
 			return false
 		}
-		if subtle.ConstantTimeCompare(p.digest[:], workerSourceDigest(id, src)) != 1 {
+		expected, err := workerpipe.EncodeHeader(id, src)
+		if err != nil || subtle.ConstantTimeCompare(p.header[:], expected[:]) != 1 {
 			m.cancel()
 			return false
 		}
