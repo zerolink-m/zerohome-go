@@ -130,6 +130,7 @@ type server struct {
 
 	allowQuiescentConnectionDelete  bool
 	allowQuiescentMotionEventDelete bool
+	enableCameraMotionControl       bool
 }
 
 // New constructs the Go service for the currently supported routes.
@@ -147,13 +148,14 @@ func NewWithAccounts(version string, repo SessionRepository, config AuthConfig) 
 	return NewWithAccountsAndMedia(version, repo, config, MediaConfig{})
 }
 
-// NewWithAccountsAndMedia enables explicitly configured media reads.
+// NewWithAccountsAndMedia enables ordinary-mode media and database opt-ins.
 func NewWithAccountsAndMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (http.Handler, error) {
-	s, err := newServerWithAccountsAndMedia(version, repo, config, media)
+	s, err := newAccountServer(version, repo, config, media)
 	if err != nil {
 		return nil, err
 	}
-	// Staging constructors share the base server, not ordinary motion storage or deletion.
+	// Staging and isolated media constructors must not inherit ordinary motion opt-ins.
+	s.enableCameraMotionControl = media.EnableCameraMotionControl
 	s.allowQuiescentMotionEventDelete = media.AllowQuiescentMotionEventDelete
 	s.motionPhotoStore = media.MotionPhotoStore
 	s.motionPhotoLegacyStore = media.MotionPhotoLegacyStore
@@ -161,6 +163,13 @@ func NewWithAccountsAndMedia(version string, repo SessionRepository, config Auth
 }
 
 func newServerWithAccountsAndMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (*server, error) {
+	if media.EnableCameraMotionControl {
+		return nil, fmt.Errorf("camera motion control requires ordinary mode")
+	}
+	return newAccountServer(version, repo, config, media)
+}
+
+func newAccountServer(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (*server, error) {
 	media, err := media.Resolve()
 	if err != nil {
 		return nil, err
@@ -332,6 +341,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.serveClientConfig(w, r) || s.serveAuth(w, r) ||
 			s.serveSessionItems(w, r) || s.serveSessions(w, r) ||
 			s.serveRuntimePatch(w, r) || s.serveRuntimeRead(w, r) || s.serveNodePatch(w, r) || s.serveNodeRead(w, r) ||
+			s.enableCameraMotionControl && s.serveCameraMotionControl(w, r) ||
 			s.allowQuiescentMotionEventDelete && s.serveMotionEventDelete(w, r) ||
 			s.serveMotionPhoto(w, r) || s.serveMotionRead(w, r) || s.serveRecordingSnapshot(w, r) || s.serveRecordingFile(w, r) || s.serveRecordingRead(w, r) || s.serveCameraSnapshot(w, r) || s.serveCameraStream(w, r) || s.serveUfanetHLSFixture(w, r, s.fixtureUfanetHLS) || s.serveLocalHLS(w, r) || s.serveWebRTCWS(w, r, s.webRTCSource) ||
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
