@@ -63,7 +63,6 @@ func TestConnectionReadMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	setupConnectionMySQL(t, ctx, db)
 	testConnectionReadMySQL(t, ctx, db)
 }
 
@@ -98,6 +97,7 @@ func setupConnectionMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 }
 
 func testConnectionReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	setupConnectionMySQL(t, ctx, db)
 	s := Store{DB: db}
 	guest := Principal{UserID: 2, Role: "user"}
 	owner := Principal{UserID: 1, Role: "user"}
