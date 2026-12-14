@@ -56,7 +56,7 @@ func (m *Manager) Status(cameraID int64) (Status, bool) {
 // are available. Run owns opened sources; the caller owns the detector and must
 // keep it available until completion. Shared dependencies must be concurrency-safe.
 func (m *Manager) Start(owner context.Context, cameraID int64, cfg Config) (uint64, error) {
-	if err := cfg.validate(cameraID); err != nil {
+	if err := cfg.Validate(cameraID); err != nil {
 		return 0, err
 	}
 	m.mu.Lock()

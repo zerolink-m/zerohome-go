@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -93,8 +94,22 @@ type Config struct {
 	RestartLimit int           // zero uses the pinned 5 consecutive empty attempts
 }
 
-func (cfg Config) validate(cameraID int64) error {
-	if cameraID <= 0 || cameraID > math.MaxInt32 || cfg.Detector == nil || cfg.Store == nil ||
+// Detect typed nil dependencies before dispatching to a session goroutine.
+func missingDependency(dep any) bool {
+	v := reflect.ValueOf(dep)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Pointer, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+// Validate checks session configuration without opening a source or starting work.
+func (cfg Config) Validate(cameraID int64) error {
+	if cameraID <= 0 || cameraID > math.MaxInt32 || missingDependency(cfg.Detector) || missingDependency(cfg.Store) ||
+		(cfg.Clock != nil && missingDependency(cfg.Clock)) ||
 		cfg.OpenFrames == nil || cfg.LoadPreferences == nil || cfg.MaxFrameAge < 0 || cfg.RestartLimit < 0 {
 		return errors.New("invalid motion session configuration")
 	}
@@ -110,7 +125,7 @@ func Run(ctx context.Context, cameraID int64, cfg Config) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := cfg.validate(cameraID); err != nil {
+	if err := cfg.Validate(cameraID); err != nil {
 		return err
 	}
 	if cfg.Clock == nil {
@@ -183,6 +198,9 @@ func (s *session) runSource(ctx context.Context) (received, retry bool, err erro
 	source, err := s.cfg.OpenFrames(ctx, s.cameraID)
 	if err != nil {
 		return false, retrySource(err), err
+	}
+	if missingDependency(source) {
+		return false, false, errors.New("missing motion frame source")
 	}
 	defer source.Close()
 	for ctx.Err() == nil {
