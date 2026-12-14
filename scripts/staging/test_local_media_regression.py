@@ -68,6 +68,9 @@ class MediaGateTest(unittest.TestCase):
             missing = None
             self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion', 'internal/notify'})
+            # The simulated results omit worker-kill even when explicitly requested.
+            self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true', '--worker-kill']), 0)
+            self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
             for missing in ('TestMediaProcess/produce', 'TestMediaProcess/worker',
                             'TestLiveMotionPhotosMySQL/opt_out',
                             'TestTelegramWorkerMySQL/claim_expires_between_recipients'):

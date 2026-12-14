@@ -44,7 +44,12 @@ MYSQL_CASES = {
 def main(argv=()):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--private-mysqld', type=Path, help='absolute path to trusted local MySQL 8.4 server')
-    binary = parser.parse_args(argv).private_mysqld
+    parser.add_argument('--worker-kill', action='store_true',
+                        help='require abrupt loss of the isolated synthetic worker (Linux namespaces and pidfd)')
+    args = parser.parse_args(argv)
+    binary = args.private_mysqld
+    if args.worker_kill and binary is None:
+        parser.error('--worker-kill requires --private-mysqld')
     if binary is not None and not (binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)):
         parser.error('expected an executable absolute mysqld path')
     # The test binaries set child-mode selectors themselves. Never inherit them.
@@ -57,7 +62,11 @@ def main(argv=()):
     if binary is None:
         return 0
     env.update(ZEROHOME_STORE_TEST_MYSQLD=str(binary), ZEROHOME_NOTIFY_TEST_MYSQLD=str(binary))
-    return run_cases(MYSQL_CASES, env, [])
+    cases = MYSQL_CASES.copy()
+    if args.worker_kill:
+        env['ZEROHOME_TEST_WORKER_KILL'] = '1'
+        cases['cmd/zerohome'] += ('TestMediaProcess/worker-kill',)
+    return run_cases(cases, env, [])
 
 
 def run_cases(cases, env, flags):
