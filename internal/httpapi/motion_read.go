@@ -23,12 +23,13 @@ var motionListColumns = []string{"id", "detected_at", "object_type", "confidence
 
 func (s *server) serveMotionRead(w http.ResponseWriter, r *http.Request) bool {
 	repo, ok := s.sessions.(motionReadRepository)
-	if !ok || r.Method != http.MethodGet {
+	if !ok {
 		return false
 	}
-	rawID, detail := strings.CutPrefix(r.URL.Path, "/v1/motion_events/")
+	target, schema := discoveryTarget(r.URL.Path)
+	rawID, detail := strings.CutPrefix(target, "/v1/motion_events/")
 	if !detail {
-		path, ok := strings.CutPrefix(r.URL.Path, "/v1/cams/")
+		path, ok := strings.CutPrefix(target, "/v1/cams/")
 		if !ok {
 			return false
 		}
@@ -39,6 +40,21 @@ func (s *server) serveMotionRead(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	if rawID == "" || strings.ContainsRune(rawID, '/') {
+		return false
+	}
+	if schema || r.Method == http.MethodOptions {
+		if strings.Count(r.URL.EscapedPath(), "/") != strings.Count(r.URL.Path, "/") {
+			return false
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if schema {
+			s.serveEndpointSchema(w, r)
+		} else {
+			s.api.ServeHTTP(w, r)
+		}
+		return true
+	}
+	if r.Method != http.MethodGet {
 		return false
 	}
 	w.Header().Set("Cache-Control", "private, no-store")

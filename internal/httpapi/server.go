@@ -238,6 +238,11 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 		}
 	}
 	if repo != nil {
+		if _, ok := repo.(motionReadRepository); ok {
+			if err := s.registerMotionDiscovery(); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.registerStatsDiscovery(); err != nil {
 			return nil, err
 		}

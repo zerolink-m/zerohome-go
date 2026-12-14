@@ -126,6 +126,12 @@ func testMotionReadMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
 			if readID == 12 {
 				readID = 22 // an existing event whose camera no longer exists
 			}
+			if err := s.CheckMotionDiscovery(ctx, tc.p, tc.id, false); !errors.Is(err, tc.want) {
+				t.Fatalf("list discovery: %v, want %v", err, tc.want)
+			}
+			if err := s.CheckMotionDiscovery(ctx, tc.p, readID, true); !errors.Is(err, tc.want) {
+				t.Fatalf("detail discovery: %v, want %v", err, tc.want)
+			}
 			e, err := s.ReadMotionEvent(ctx, tc.p, readID)
 			if !errors.Is(err, tc.want) || (tc.want != nil && e != (MotionEventMetadata{})) {
 				t.Fatalf("detail: %v, want %v", err, tc.want)
