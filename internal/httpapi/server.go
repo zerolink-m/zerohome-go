@@ -255,6 +255,16 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 				return nil, err
 			}
 		}
+		if _, ok := repo.(switchReadRepository); ok {
+			if err := s.registerReadDiscovery("/v1/switches", "", s.switchDiscoveryOperation(false), nil); err != nil {
+				return nil, err
+			}
+		}
+		if _, ok := repo.(switchItemRepository); ok {
+			if err := s.registerReadDiscovery("/v1/switches/{switch_id}", "switch_id", s.switchDiscoveryOperation(true), s.checkSwitchDiscovery); err != nil {
+				return nil, err
+			}
+		}
 		if _, ok := repo.(motionReadRepository); ok {
 			if err := s.registerMotionDiscovery(); err != nil {
 				return nil, err

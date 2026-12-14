@@ -28,19 +28,21 @@ type switchItemRepository interface {
 var switchColumns = []string{"id", "name", "enabled", "control_protocol", "state", "added_at", "updated_at"}
 
 func (s *server) serveSwitchRead(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method != http.MethodGet {
+	target, schema := discoveryTarget(r.URL.Path)
+	if !schema && r.Method != http.MethodOptions && r.Method != http.MethodGet {
 		return false
 	}
 	const collection = "/v1/switches"
-	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
+	path, trailingSlash := strings.CutSuffix(target, "/")
 	var rawIDs, rawID string
 	if path != collection {
-		var ok bool
-		if rawIDs, ok = strings.CutPrefix(path, collection+"/bulk/"); ok {
+		if ids, bulk := strings.CutPrefix(path, collection+"/bulk/"); bulk {
+			rawIDs = ids
 			if rawIDs == "" || strings.ContainsRune(rawIDs, '/') {
 				return false
 			}
 		} else {
+			var ok bool
 			rawID, ok = strings.CutPrefix(path, collection+"/")
 			if !ok || rawID == "" || strings.ContainsRune(rawID, '/') {
 				return false
@@ -51,6 +53,18 @@ func (s *server) serveSwitchRead(w http.ResponseWriter, r *http.Request) bool {
 	item, _ := s.sessions.(switchItemRepository)
 	if rawID == "" && repo == nil || rawID != "" && item == nil {
 		return false
+	}
+	if schema || r.Method == http.MethodOptions {
+		if rawIDs != "" || rawID == "bulk" || trailingSlash || strings.Count(r.URL.EscapedPath(), "/") != strings.Count(r.URL.Path, "/") {
+			return false
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if schema {
+			s.serveEndpointSchema(w, r)
+		} else {
+			s.api.ServeHTTP(w, r)
+		}
+		return true
 	}
 	if rawID != "" {
 		w.Header().Set("Cache-Control", "private, no-store")

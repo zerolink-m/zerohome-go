@@ -167,6 +167,23 @@ func (s Store) ListSwitches(ctx context.Context, p Principal, q RuntimeQuery) ([
 	return rows, total, nil
 }
 
+// CheckSwitchDiscovery checks item visibility without projecting control data or children.
+func (s Store) CheckSwitchDiscovery(ctx context.Context, p Principal, id int64) error {
+	if p.UserID <= 0 {
+		return ErrForbidden
+	}
+	if s.DB == nil {
+		return ErrNoDB
+	}
+	visible, args := switchVisibility(p)
+	var one int
+	err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM switches AS sw WHERE `+visible+` AND sw.id = ?`, append(args, id)...).Scan(&one)
+	if err == sql.ErrNoRows {
+		return ErrSwitchNotFound
+	}
+	return err
+}
+
 // GetSwitches reads every requested switch in input order or returns a single
 // not-found error, without distinguishing missing from inaccessible IDs.
 func (s Store) GetSwitches(ctx context.Context, p Principal, ids []int64) ([]SwitchMetadata, error) {

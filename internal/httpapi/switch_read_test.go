@@ -132,7 +132,7 @@ func TestSwitchReadDispatchAndSharedBudget(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/v1/switches/2"}, {http.MethodGet, "/v1/switches/2/state"},
 		{http.MethodPost, "/v1/switches/2/open"}, {http.MethodPost, "/v1/switches"},
-		{http.MethodDelete, "/v1/switches/bulk/2"}, {http.MethodOptions, "/v1/switches"},
+		{http.MethodDelete, "/v1/switches/bulk/2"}, {http.MethodOptions, "/v1/switches/2"},
 	} {
 		if _, handled := dispatchSwitchRead(s, httptest.NewRequest(tc.method, tc.path, nil)); handled {
 			t.Fatalf("switch read intercepted %s %s", tc.method, tc.path)
