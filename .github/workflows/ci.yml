@@ -24,6 +24,8 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Check tagged WebRTC peer accounting and camera binding
+        run: go test -mod=readonly -tags webrtc_fixture -race -count=1 -run '^(TestWebRTCLiveLoopback|TestCameraCapabilities)$' ./internal/httpapi
       - name: Build ordinary server and Linux media worker
         env:
           CGO_ENABLED: "0"
