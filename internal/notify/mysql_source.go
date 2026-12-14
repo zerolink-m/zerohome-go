@@ -20,6 +20,18 @@ type ScopedPhotoReader interface {
 	GetScoped(cameraID int64, key string) ([]byte, error)
 }
 
+// Remote readers can interrupt in-flight reads when the worker loses its claim.
+type contextualPhotoReader interface {
+	GetScopedContext(context.Context, int64, string) ([]byte, error)
+}
+
+func readScopedPhoto(ctx context.Context, photos ScopedPhotoReader, id int64, key string) ([]byte, error) {
+	if reader, ok := photos.(contextualPhotoReader); ok {
+		return reader.GetScopedContext(ctx, id, key)
+	}
+	return photos.GetScoped(id, key)
+}
+
 // MySQLSource adapts the private store read to Source. With no photo reader
 // only inline photos are prepared. No transaction spans object storage I/O.
 type MySQLSource struct {
@@ -44,7 +56,7 @@ func (s MySQLSource) Load(ctx context.Context, claim store.NotificationClaim) (J
 		job.Kind == "motion" && job.DeviceType == "cams" && job.PhotoKey != "" {
 		name := job.PhotoKey[strings.LastIndexByte(job.PhotoKey, '/')+1:]
 		if key, err := motionstore.Key(job.DeviceID, name); err == nil && key == job.PhotoKey {
-			photo, err := s.Photos.GetScoped(job.DeviceID, key)
+			photo, err := readScopedPhoto(ctx, s.Photos, job.DeviceID, key)
 			if ctx.Err() != nil {
 				return Job{}, ctx.Err()
 			}

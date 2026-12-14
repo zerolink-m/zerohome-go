@@ -1,6 +1,7 @@
 package motionstore_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
@@ -31,6 +33,34 @@ func openFake(t *testing.T, fn transportFunc) *motionstore.S3 {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestS3ScopedContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		calls := 0
+		s := openFake(t, func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Method != http.MethodGet || r.URL.Path != "/prefix/photos/"+photoKey || r.Header.Get("Authorization") == "" {
+				t.Fatal("expected signed scoped GET")
+			}
+			<-r.Context().Done()
+			return nil, errors.New("private transport error")
+		})
+		if _, err := s.GetScopedContext(ctx, 8, photoKey); err != motionstore.ErrInvalidKey {
+			t.Fatalf("cross-camera read: %v", err)
+		}
+		start := time.Now()
+		for range 2 { // The second call is already expired and must not reach transport.
+			if data, err := s.GetScopedContext(ctx, 7, photoKey); data != nil || err != context.DeadlineExceeded {
+				t.Fatalf("expired read returned %d bytes, err=%v", len(data), err)
+			}
+		}
+		if calls != 1 || time.Since(start) != time.Second {
+			t.Fatalf("calls=%d elapsed=%v", calls, time.Since(start))
+		}
+	})
 }
 
 func TestS3Lifecycle(t *testing.T) {

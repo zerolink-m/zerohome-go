@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
 	"github.com/zerolink-m/zerohome-go/internal/store"
@@ -41,6 +43,66 @@ func TestTelegramWorkerRequiresDependencies(t *testing.T) {
 		if w, err := NewTelegramWorker(tc.repo, tc.photos, tc.transport, "node", 1); w != nil || err != ErrInvalidWorker {
 			t.Fatal("accepted missing dependency")
 		}
+	}
+}
+
+func TestTelegramWorkerInterruptsS3Read(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		want    error
+		elapsed time.Duration
+	}{
+		{"caller canceled", context.Canceled, time.Second},
+		{"claim lost", ErrClaimLost, renewInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				claim := store.NotificationClaim{ID: 8, NodeID: "node", Generation: 3}
+				var renewals, reads int
+				// No lookup or settlement is valid after interruption; leave those stubs nil.
+				repo := telegramRepo{queueStub: queueStub{
+					claim: func(context.Context, string, int64, int, int64) ([]store.NotificationClaim, error) {
+						return []store.NotificationClaim{claim}, nil
+					},
+					renew: func(context.Context, store.NotificationClaim, int64, int64) (bool, error) {
+						renewals++
+						return renewals == 1, nil
+					},
+				}}
+				repo.load = func(context.Context, store.NotificationClaim) (store.NotificationDeliveryJob, error) {
+					return store.NotificationDeliveryJob{Kind: "motion", DeviceType: "cams", DeviceID: 5, PhotoKey: "motion/5/event.jpg", RecipientIDs: []int64{7}}, nil
+				}
+				photos, err := motionstore.OpenS3("https://store.invalid", "photos", "access", "secret", "", 1024, telegramRoundTrip(func(r *http.Request) (*http.Response, error) {
+					reads++
+					if tc.want == context.Canceled {
+						time.AfterFunc(time.Second, cancel)
+					}
+					<-r.Context().Done()
+					if r.Context().Err() != context.Canceled {
+						t.Error("GET reached storage timeout instead of worker cancellation")
+					}
+					// Even a successful response racing cancellation must not trigger a send.
+					return &http.Response{StatusCode: 200, ContentLength: 4, Body: io.NopCloser(strings.NewReader("jpeg"))}, nil
+				}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, err := NewTelegramWorker(repo, photos, telegramRoundTrip(func(*http.Request) (*http.Response, error) {
+					t.Error("late Telegram send")
+					return telegramReply(200, `{"ok":true}`), nil
+				}), "node", 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := time.Now()
+				n, err := w.DeliverBatch(ctx)
+				if n != 0 || !errors.Is(err, tc.want) || reads != 1 || time.Since(start) != tc.elapsed {
+					t.Fatalf("handled=%d err=%v reads=%d elapsed=%v", n, err, reads, time.Since(start))
+				}
+			})
+		})
 	}
 }
 
