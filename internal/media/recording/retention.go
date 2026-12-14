@@ -26,6 +26,29 @@ type RetentionPolicy struct {
 	ActiveIDs []string
 }
 
+// ActivitySnapshot covers one camera at a point in time. Each list must be
+// complete and immutable; nil means unknown, even when the other list is known.
+// Serving includes snapshot readers. Creating includes any named output still
+// in progress (the Go recorder's anonymous temporary files have no ID).
+type ActivitySnapshot struct {
+	CameraID          int64
+	Serving, Creating []string
+}
+
+// ActiveIDs combines both sets without modifying the source's slices.
+func (a ActivitySnapshot) ActiveIDs(cameraID int64) ([]string, error) {
+	if a.CameraID != cameraID || a.Serving == nil || a.Creating == nil {
+		return nil, ErrRetentionPolicy
+	}
+	if len(a.Serving) > maxRetentionIDs-len(a.Creating) {
+		return nil, ErrRetentionLimit
+	}
+	active := make([]string, 0, len(a.Serving)+len(a.Creating))
+	active = append(active, a.Serving...)
+	active = append(active, a.Creating...)
+	return active, nil
+}
+
 // RetentionCandidates previews one positive camera ID's direct children, oldest
 // mtime first, then by ID. Both publication time and full-resolution mtime must
 // precede AsOf-MaxAge. Only current Go recorder names qualify: the recorder

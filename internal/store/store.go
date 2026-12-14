@@ -18,8 +18,8 @@ import (
 // Store uses a caller-managed database connection pool.
 type Store struct {
 	DB *sql.DB
-	// RecordingRoot bounds filesystem checks for issuing local recording shares.
-	// Empty disables those checks rather than opening arbitrary camera paths.
+	// RecordingRoot bounds local recording share checks and retention previews.
+	// Empty disables filesystem access for both.
 	RecordingRoot string
 }
 
