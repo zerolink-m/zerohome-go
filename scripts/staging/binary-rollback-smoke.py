@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable public-only CLI release rehearsal. No deployment inputs."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -58,8 +59,14 @@ def build(revision, scratch, env):
                 os.killpg(builder.pid, signal.SIGKILL)
         if builder.returncode:
             raise RuntimeError(f"build failed: {revision}")
-    print(f"Built {revision}", flush=True)
-    return release
+    digest = sha256(release / "zerohome")
+    print(f"Built {revision} sha256={digest}", flush=True)
+    return release, digest
+
+
+def sha256(path):
+    with path.open("rb") as binary:
+        return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
 def get(port, path):
@@ -101,14 +108,19 @@ def probe(child, log, executable):
     get(port, "/readyz")
     if get(port, "/v1/health")["status"] != "ok":
         raise RuntimeError("health mismatch")
-    return get(port, "/v1/version")["version"]["app"]
+    version = get(port, "/v1/version")["version"]["app"]
+    return version, sha256(Path(f"/proc/{child.pid}/exe"))
+
+
+class WrongExecutable(RuntimeError):
+    pass
 
 
 class WrongVersion(RuntimeError):
     pass
 
 
-def activate(release, env):
+def activate(release, env, expected_digest):
     check_interrupt()
     scratch = release.parent
     current = scratch / "current"
@@ -125,7 +137,7 @@ def activate(release, env):
         env=dict(env, HOST=HOST, PORT="0", ZEROHOME_APP_VERSION=marker),
     ) as child:
         try:
-            observed = probe(child, log, release / "zerohome")
+            observed, digest = probe(child, log, release / "zerohome")
         finally:
             if child.poll() is not None:
                 raise RuntimeError("CLI exited before SIGTERM")
@@ -139,8 +151,12 @@ def activate(release, env):
                 raise RuntimeError(f"SIGTERM exit status: {status}")
     check_interrupt()
     if observed != release.name:
+        if digest != expected_digest:
+            raise RuntimeError("both version and executable mismatched")
         raise WrongVersion(observed)
-    print(f"{release.name}: ready, healthy, version matched, SIGTERM exit 0", flush=True)
+    if digest != expected_digest:
+        raise WrongExecutable(digest)
+    print(f"{release.name}: ready, healthy, version and SHA-256 matched, SIGTERM exit 0", flush=True)
 
 
 def rehearse(scratch):
@@ -153,8 +169,10 @@ def rehearse(scratch):
                                    cwd=ROOT, env=env, text=True, timeout=10).strip()
     if head == BASE:
         raise RuntimeError("need two distinct revisions")
-    old = build(BASE, scratch, env)
-    new = build(head, scratch, env)
+    old, old_digest = build(BASE, scratch, env)
+    new, new_digest = build(head, scratch, env)
+    if old_digest == new_digest:
+        raise RuntimeError("wrong-binary rehearsal requires distinct build hashes")
     for release in (old, new):
         (release / "version").write_text(release.name)
     bad = scratch / "candidate"
@@ -162,19 +180,32 @@ def rehearse(scratch):
     shutil.copy2(new / "zerohome", bad / "zerohome")
     (bad / "version").write_text("intentional-mismatch")
 
-    activate(old, runtime)
-    activate(new, runtime)
+    activate(old, runtime, old_digest)
+    activate(new, runtime, new_digest)
     previous = (scratch / "current").resolve(strict=True)
     try:
-        activate(bad, runtime)
+        activate(bad, runtime, new_digest)
     except WrongVersion as error:
         if error.args != ("intentional-mismatch",):
             raise
         print("Rejected intentional version mismatch; restoring previous release", flush=True)
-        activate(previous, runtime)
+        activate(previous, runtime, new_digest)
     else:
         raise RuntimeError("bad candidate unexpectedly passed")
-    activate(old, runtime)
+
+    # Same release path and correct marker, but the wrong binary was packaged.
+    shutil.copy2(old / "zerohome", bad / "zerohome")
+    (bad / "version").write_text(bad.name)
+    try:
+        activate(bad, runtime, new_digest)
+    except WrongExecutable as error:
+        if error.args != (old_digest,):
+            raise
+        print("Rejected old executable despite matching version; restoring HEAD", flush=True)
+        activate(previous, runtime, new_digest)
+    else:
+        raise RuntimeError("wrong executable unexpectedly passed")
+    activate(old, runtime, old_digest)
 
 
 if __name__ == "__main__":
