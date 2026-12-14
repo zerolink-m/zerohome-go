@@ -3,13 +3,51 @@ package stagingpipe
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// CollectSnapshot reads one advancing window from a live HLS process. An
+// unchanged playlist or concurrent eviction yields no batch. The writer still
+// validates TS framing, window continuity and immutability before publication.
+func CollectSnapshot(text string, previous uint64, open func(string) (*os.File, error)) (*Snapshot, uint64, error) {
+	if text == "" {
+		return nil, previous, nil
+	}
+	if len(text) > MaxPlaylistBytes {
+		return nil, previous, ErrSize
+	}
+	p, ok := parsePlaylist(text)
+	if !ok || p.next < previous {
+		return nil, previous, ErrSnapshot
+	}
+	if p.next == previous {
+		return nil, previous, nil
+	}
+	snap := &Snapshot{Playlist: text}
+	for _, name := range p.names[:p.next-p.first] {
+		f, err := open(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, previous, nil
+		}
+		if err != nil {
+			return nil, previous, ErrSnapshot
+		}
+		data, err := io.ReadAll(io.LimitReader(f, MaxTSBytes+1))
+		closeErr := f.Close()
+		if err != nil || closeErr != nil || len(data) == 0 || len(data) > MaxTSBytes {
+			return nil, previous, ErrSnapshot
+		}
+		snap.Assets = append(snap.Assets, Asset{Name: name, TS: data})
+	}
+	return snap, p.next, nil
+}
 
 func snapshotSize(s *Snapshot) (int, error) {
 	if len(s.Playlist) == 0 || len(s.Playlist) > MaxPlaylistBytes || len(s.Assets) == 0 || len(s.Assets) > MaxAssets {
