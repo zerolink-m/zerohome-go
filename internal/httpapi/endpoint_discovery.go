@@ -72,33 +72,38 @@ type discoveryAuthenticator interface {
 }
 
 func (s *server) checkDiscoveryBearer(r *http.Request, access discoveryAccess) error {
+	p, err := s.discoveryPrincipal(r)
+	if err == nil && access == discoveryAdmin && p.Role != "admin" {
+		return s.sessionError("186", "Доступ только для администраторов", nil)
+	}
+	return err
+}
+
+func (s *server) discoveryPrincipal(r *http.Request) (store.Principal, error) {
 	token, err := s.extractBearer(r)
 	if err != nil {
-		return err
+		return store.Principal{}, err
 	}
 	// Never fall back to AuthenticateRequest: it can refresh or revoke a
 	// session. Repositories without lookup support fail closed.
 	repo, ok := s.sessions.(discoveryAuthenticator)
 	if !ok {
-		return s.sessionError("167", "Токен невалиден или отозван", nil)
+		return store.Principal{}, s.sessionError("167", "Токен невалиден или отозван", nil)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	p, err := repo.AuthenticateDiscovery(ctx, token, r.UserAgent(), s.now())
 	switch {
 	case err == nil && p.UserID > 0 && p.SessionID > 0:
-		if access == discoveryAdmin && p.Role != "admin" {
-			return s.sessionError("186", "Доступ только для администраторов", nil)
-		}
-		return nil
+		return p, nil
 	case err == nil, errors.Is(err, store.ErrTokenInvalid):
-		return s.sessionError("167", "Токен невалиден или отозван", nil)
+		return store.Principal{}, s.sessionError("167", "Токен невалиден или отозван", nil)
 	case errors.Is(err, store.ErrUserAgentMismatch):
-		return s.sessionError("167", "User-Agent не совпадает с сессией", nil)
+		return store.Principal{}, s.sessionError("167", "User-Agent не совпадает с сессией", nil)
 	case errors.Is(err, store.ErrTokenExpired):
-		return s.sessionError("170", "Сессия истекла", nil)
+		return store.Principal{}, s.sessionError("170", "Сессия истекла", nil)
 	default:
-		return s.sessionFailure("authenticate discovery")
+		return store.Principal{}, s.sessionFailure("authenticate discovery")
 	}
 }
 

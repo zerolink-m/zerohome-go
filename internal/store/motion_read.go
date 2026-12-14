@@ -106,6 +106,32 @@ func checkMotionCameraAccess(ctx context.Context, tx *sql.Tx, p Principal, camer
 	return ErrForbidden
 }
 
+// CheckMotionDiscovery uses the history ACL without loading event metadata or photos.
+func (s Store) CheckMotionDiscovery(ctx context.Context, p Principal, id int64, detail bool) error {
+	if p.UserID <= 0 {
+		return ErrForbidden
+	}
+	if s.DB == nil {
+		return ErrNoDB
+	}
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cameraID := id
+	if detail {
+		err = tx.QueryRowContext(ctx, `SELECT cam_id FROM motion_events WHERE id = ?`, id).Scan(&cameraID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMotionEventNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return checkMotionCameraAccess(ctx, tx, p, cameraID)
+}
+
 func (s Store) ReadMotionEvent(ctx context.Context, p Principal, id int64) (MotionEventMetadata, error) {
 	if p.UserID <= 0 {
 		return MotionEventMetadata{}, ErrForbidden
