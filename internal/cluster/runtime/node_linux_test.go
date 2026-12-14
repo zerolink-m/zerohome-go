@@ -158,6 +158,52 @@ func TestNodePrivateMySQL(t *testing.T) {
 	wait(launch(donorCfg, "ingest", factory), store.ErrClusterNodeMissing)
 	global := nodeConfig(t, "global", "healthcheck")
 	global.ReconcileInterval = time.Minute
+	stopGlobal := func(p *process, lease store.ClusterLease) {
+		t.Helper()
+		p.cancel()
+		wait(p, context.Canceled)
+		var released bool
+		err := db.QueryRowContext(ctx, "SELECT owner_node_id IS NULL AND holder IS NULL AND expires_at=0 AND generation=? FROM assignments WHERE `function`='healthcheck' AND resource_id=0", lease.Generation).Scan(&released)
+		if err != nil || !released || active[0].Load() {
+			t.Fatalf("global shutdown generation %d: released=%v active=%v err=%v", lease.Generation, released, active[0].Load(), err)
+		}
+	}
+	first := launch(global, "healthcheck", factory)
+	old := next(first, "global")
+	stopGlobal(first, old)
+
+	// Reuse the registered identity. A changed version proves re-registration
+	// even when both starts fall in the same Unix second.
+	global.Advertisement.Version = "restarted"
+	restarted := launch(global, "healthcheck", factory)
+	fresh := next(restarted, "global")
+	if fresh.Holder == old.Holder || fresh.Generation != old.Generation+1 {
+		t.Fatalf("bad restart: old=%+v fresh=%+v", old, fresh)
+	}
+	if id, err := identity.Read(global.IdentityPath); err != nil || id.Pending || id.NodeID != global.NodeID {
+		t.Fatalf("restarted identity %+v: %v", id, err)
+	}
+	repo := store.ClusterLeaseDBClock{Store: store.Store{DB: db}}
+	// Also isolate the generation check from the process holder check.
+	stale := fresh
+	stale.Generation = old.Generation
+	for _, token := range []store.ClusterLease{old, stale} {
+		if renewed, err := repo.RenewClusterLease(ctx, token, 60, nil); err != nil || renewed != nil {
+			t.Fatalf("stale renewal %+v: %+v %v", token, renewed, err)
+		}
+		if released, err := repo.ReleaseClusterLease(ctx, token); err != nil || released {
+			t.Fatalf("stale release %+v: %v %v", token, released, err)
+		}
+	}
+	var version string
+	err := db.QueryRowContext(ctx, "SELECT n.version FROM nodes n JOIN assignments a ON a.owner_node_id=n.node_id "+
+		"WHERE n.node_id=? AND a.`function`='healthcheck' AND a.resource_id=0 AND a.holder=? AND a.generation=? AND a.expires_at>UNIX_TIMESTAMP()",
+		global.NodeID, fresh.Holder, fresh.Generation).Scan(&version)
+	if err != nil || version != global.Advertisement.Version || !active[0].Load() {
+		t.Fatalf("restarted lease not live: version=%q active=%v err=%v", version, active[0].Load(), err)
+	}
+	stopGlobal(restarted, fresh)
+
 	p := launch(global, "healthcheck", factory)
 	next(p, "global")
 	exec(`DELETE FROM nodes WHERE node_id='global'`)

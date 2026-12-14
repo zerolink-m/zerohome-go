@@ -30,6 +30,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"connection_delete", testConnectionDeleteMySQL},
 		{"user_delete", testDeleteUserMySQL},
 		{"user_grant_email", testUserGrantEmailMySQL},
+		{"invitation_write", testInvitationWriteMySQL},
 		{"switch_read", testSwitchReadsMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
 		{"tuya_events", testTuyaEventsMySQL},

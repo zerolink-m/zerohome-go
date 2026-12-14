@@ -69,12 +69,11 @@ func TestInvitationWriteMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	exec := func(stmt string, args ...any) {
-		t.Helper()
-		if _, err := db.ExecContext(ctx, stmt, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
+	testInvitationWriteMySQL(t, ctx, db)
+}
+
+func setupInvitationWriteMySQL(t *testing.T, exec func(string)) {
+	t.Helper()
 	for _, stmt := range []string{
 		`CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL UNIQUE, role ENUM('user','admin') NOT NULL)`,
 		`CREATE TABLE connections (id INT PRIMARY KEY, uid INT NOT NULL, enabled SMALLINT NOT NULL)`,
@@ -93,6 +92,16 @@ func TestInvitationWriteMySQL(t *testing.T) {
 	} {
 		exec(stmt)
 	}
+}
+
+func testInvitationWriteMySQL(t *testing.T, ctx context.Context, db *sql.DB) {
+	exec := func(stmt string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setupInvitationWriteMySQL(t, exec)
 	s := Store{DB: db}
 	owner := Principal{UserID: 1, Role: "user"}
 	guest := Principal{UserID: 2, Role: "user"}
@@ -127,7 +136,15 @@ func TestInvitationWriteMySQL(t *testing.T) {
 			t.Fatalf("invitation %d: got status %q recipient %+v, error %v", id, state, uid, err)
 		}
 	}
-	_, err = s.CreateInvitation(ctx, guest, NewInvitation{"cams", 21, "third@example.com"}, now)
+	accept := func(inv InvitationWrite, at, responded int64, wantChanged bool) {
+		t.Helper()
+		res, changed, err := s.AcceptInvitation(ctx, guest, inv.ID, time.Unix(at, 0))
+		if err != nil || changed != wantChanged || res.ID != inv.ID || res.Status != "accepted" || res.UpdatedAt == nil || *res.UpdatedAt != responded {
+			t.Fatalf("accept %s %d: row=%+v, changed=%t (want %t), err=%v", inv.DeviceType, inv.ID, res, changed, wantChanged, err)
+		}
+		assertRow(inv.ID, "accepted", guest.UserID)
+	}
+	_, err := s.CreateInvitation(ctx, guest, NewInvitation{"cams", 21, "third@example.com"}, now)
 	wantErr(err, ErrInvitationWriteForbidden)
 	_, err = s.CreateInvitation(ctx, owner, NewInvitation{"cams", 999, "guest@example.com"}, now)
 	wantErr(err, ErrInvitationWriteDeviceNotFound)
@@ -141,10 +158,9 @@ func TestInvitationWriteMySQL(t *testing.T) {
 	wantErr(err, ErrInvitationWriteForbidden)
 	wantErr(s.DeclineInvitation(ctx, owner, cam.ID), ErrInvitationWriteForbidden)
 	wantErr(s.DeleteInvitation(ctx, other, cam.ID), ErrInvitationWriteNotFound)
-	if _, changed, err := s.AcceptInvitation(ctx, guest, cam.ID, now); err != nil || !changed {
-		t.Fatalf("accept direct invite: changed=%t, err=%v", changed, err)
-	}
-	assertRow(cam.ID, "accepted", 2)
+	assertRow(cam.ID, "pending", 0)
+	accept(cam, 100, 100, true)
+	accept(cam, 105, 100, false)
 	aut := create(owner, "switches", 31, "guest@example.com")
 	for _, inv := range []InvitationWrite{
 		create(owner, "cams", 22, "guest@example.com"),     // wrong resource type
@@ -163,23 +179,30 @@ func TestInvitationWriteMySQL(t *testing.T) {
 	wantErr(err, ErrInvitationWriteNotFound)
 	_, _, err = s.AcceptInvitation(ctx, owner, connection.ID, now)
 	wantErr(err, ErrInvitationWriteForbidden)
-	if res, changed, err := s.AcceptInvitation(ctx, guest, connection.ID, now.Add(time.Second)); err != nil || !changed || res.Status != "accepted" || res.UpdatedAt == nil || *res.UpdatedAt != 101 {
-		t.Fatalf("accept connection: row=%+v, changed=%t, err=%v", res, changed, err)
-	}
-	assertRow(connection.ID, "accepted", 2)
+	accept(connection, 101, 101, true)
 	assertRow(cam.ID, "", 0)
 	assertRow(aut.ID, "", 0)
-	if res, changed, err := s.AcceptInvitation(ctx, guest, connection.ID, now.Add(5*time.Second)); err != nil || changed || res.UpdatedAt == nil || *res.UpdatedAt != 101 {
-		t.Fatalf("accept connection again: row=%+v, changed=%t, err=%v", res, changed, err)
-	}
+	accept(connection, 105, 101, false)
 	exec(`UPDATE users SET email = 'renamed@example.com' WHERE id = 2`)
 	_, err = s.CreateInvitation(ctx, owner, NewInvitation{"switches", 31, "renamed@example.com"}, now)
 	wantErr(err, ErrInvitationWriteCovered)
 	wantErr(s.DeleteInvitation(ctx, owner, connection.ID), nil)
 	assertRow(connection.ID, "", 0)
 	newDirect := create(owner, "switches", 31, "renamed@example.com")
+	assertRow(newDirect.ID, "pending", 0)
+	accept(newDirect, 100, 100, true)
+	accept(newDirect, 105, 100, false)
+	_, _, err = s.AcceptInvitation(ctx, other, newDirect.ID, now)
+	wantErr(err, ErrInvitationWriteNotFound)
+	wantErr(s.DeclineInvitation(ctx, other, newDirect.ID), ErrInvitationWriteNotFound)
+	wantErr(s.DeclineInvitation(ctx, owner, newDirect.ID), ErrInvitationWriteForbidden)
+	assertRow(newDirect.ID, "accepted", guest.UserID)
 	wantErr(s.DeclineInvitation(ctx, guest, newDirect.ID), nil)
 	assertRow(newDirect.ID, "", 0)
+	wantErr(s.DeclineInvitation(ctx, guest, newDirect.ID), ErrInvitationWriteNotFound)
+	pending := create(owner, "switches", 31, "renamed@example.com")
+	wantErr(s.DeclineInvitation(ctx, guest, pending.ID), nil)
+	assertRow(pending.ID, "", 0)
 	assertRow(cam.ID, "", 0) // Revocation cannot resurrect consumed direct grants.
 
 	unbound := create(owner, "connections", 12, "rénamed@example.com")
