@@ -95,7 +95,7 @@ func TestStatsRoutes(t *testing.T) {
 	checkSessionItemEnvelope(t, request("/v1/stats/not-an-endpoint"), http.StatusNotFound, "217")
 	w := statsRequest(s, http.MethodPost, "/v1/stats/system", "example")
 	checkSessionItemEnvelope(t, w, http.StatusMethodNotAllowed, "226")
-	if w.Header().Get("Allow") != http.MethodGet {
+	if w.Header().Get("Allow") != "GET, OPTIONS" {
 		t.Fatalf("unexpected Allow: %v", w.Header())
 	}
 	w = request("https://example.com/v1/stats/?period=24")

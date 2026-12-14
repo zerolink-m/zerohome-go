@@ -31,27 +31,26 @@ const (
 	statsEndpointLimit = 128  // Bound memory independently of the caller's route classification.
 )
 
+var statsSections = []string{"system", "streams", "cameras", "recordings", "motion", "users", "errors", "performance"}
+
 func statsSection(path string) (string, bool) {
 	if path == statsPath {
 		return "", true
 	}
 	section, ok := strings.CutPrefix(path, statsPath+"/")
-	if !ok {
-		return "", false
-	}
-	switch section {
-	case "system", "streams", "cameras", "recordings", "motion", "users", "errors", "performance":
-		return section, true
-	default:
-		return "", false
-	}
+	return section, ok && slices.Contains(statsSections, section)
 }
 
 func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
-	path, trailingSlash := strings.CutSuffix(r.URL.Path, "/")
+	targetPath, schema := discoveryTarget(r.URL.Path)
+	path, trailingSlash := strings.CutSuffix(targetPath, "/")
 	section, ok := statsSection(path)
-	if !ok || s.sessions == nil || r.Method == http.MethodOptions {
+	if !ok || s.sessions == nil || (schema && trailingSlash) {
 		return false
+	}
+	if schema {
+		s.serveEndpointSchema(w, r)
+		return true
 	}
 	if trailingSlash {
 		target := *r.URL
@@ -66,8 +65,12 @@ func (s *server) serveStats(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		return true
 	}
+	if r.Method == http.MethodOptions {
+		s.api.ServeHTTP(w, r)
+		return true
+	}
 	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+		w.Header().Set("Allow", "GET, OPTIONS")
 		s.writeError(w, r, s.api.Profile.ByNumber("226"), "Method Not Allowed")
 		return true
 	}
@@ -121,7 +124,7 @@ func (s *server) readStats(r *http.Request, section string) (cursedapi.Result, e
 
 	sections := []string{section}
 	if section == "" {
-		sections = []string{"system", "streams", "cameras", "recordings", "motion", "users", "errors", "performance"}
+		sections = statsSections
 	}
 	// Share one authentication, timestamp and deadline across the entire read.
 	// Missing collectors are null in the aggregate, but a failed read must

@@ -235,6 +235,9 @@ func newServer(version string, now func() time.Time, repo SessionRepository) (*s
 		}
 	}
 	if repo != nil {
+		if err := s.registerStatsDiscovery(); err != nil {
+			return nil, err
+		}
 		if err := api.Action(http.MethodGet, sessionListPath, s.withMetadata(s.listSessions)); err != nil {
 			return nil, err
 		}
