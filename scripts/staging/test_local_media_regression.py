@@ -37,6 +37,37 @@ class MediaGateTest(unittest.TestCase):
             events[:] = [e for e in events if e.get('Test') != 'TestLiveMotionWorker/lease_loss']
         self.assertNotEqual(self.run_gate(omit_lease_loss), 0)
 
+    def test_private_mysql_is_untagged_and_requires_playback(self):
+        gate = runpy.run_path(str(Path(__file__).with_name('local-media-regression.py')))
+        seen = set()
+
+        def simulate(args, **kwargs):
+            env = kwargs['env']
+            self.assertNotIn('ZEROHOME_MYSQL_DSN', env)
+            package = args[-1].removeprefix('./')
+            private = 'ZEROHOME_STORE_TEST_MYSQLD' in env
+            if private:
+                self.assertFalse(any(flag.startswith('-tags') for flag in args))
+                self.assertEqual(env['ZEROHOME_STORE_TEST_MYSQLD'], '/bin/true')
+                self.assertEqual(env['ZEROHOME_NOTIFY_TEST_MYSQLD'], '/bin/true')
+                seen.add(package)
+            names = gate['MYSQL_CASES' if private else 'CASES'][package]
+            path = 'github.com/zerolink-m/zerohome-go/' + package
+            events = [dict(Package=path, Action='pass', Test=n) for n in names if n != missing]
+            events.append(dict(Package=path, Action='pass'))
+            return subprocess.CompletedProcess(args, 0, stdout=b'\n'.join(json.dumps(e).encode() for e in events))
+
+        with patch.dict('os.environ', {'ZEROHOME_MYSQL_DSN': 'must-not-inherit'}), \
+                patch.object(subprocess, 'run', side_effect=simulate), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            missing = None
+            self.assertEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
+            self.assertEqual(seen, {'cmd/zerohome', 'internal/cluster/motion', 'internal/notify'})
+            for missing in ('TestMediaProcess/produce', 'TestLiveMotionPhotosMySQL/opt_out',
+                            'TestTelegramWorkerMySQL/claim_expires_between_recipients'):
+                with self.subTest(missing=missing):
+                    self.assertNotEqual(gate['main'](['--private-mysqld', '/bin/true']), 0)
+
     def test_nonzero_exit(self):
         self.assertNotEqual(self.run_gate(exit_code=1), 0)
 
