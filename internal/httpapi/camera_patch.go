@@ -121,6 +121,8 @@ func validCameraPatchRow(row store.CameraMetadata, id int64, p store.Principal) 
 
 func cameraPatchCause(err error) (string, string) {
 	switch {
+	case errors.Is(err, store.ErrTokenInvalid):
+		return "167", "Токен невалиден или отозван"
 	case errors.Is(err, store.ErrCameraNotFound):
 		return "215", "Camera not found"
 	case errors.Is(err, store.ErrCameraNotManageable), errors.Is(err, store.ErrForbidden):
@@ -237,12 +239,39 @@ func validateCameraPatch(props object) (store.CameraPatch, object) {
 			} else {
 				patch.Name = &name
 			}
-		case "protocol", "address", "port", "path", "username", "password", "control_protocol", "control_address",
+		case "address", "path", "username", "password":
+			v, ok := value.(string)
+			if !ok {
+				fields[key] = typeError("string", value)
+				continue
+			}
+			switch key {
+			case "address":
+				patch.Address = &v
+			case "path":
+				patch.Path = &v
+			case "username":
+				patch.Username = &v
+			case "password":
+				patch.Password = &v
+			}
+		case "port":
+			n, ok := value.(json.Number)
+			port, err := n.Int64()
+			if !ok || err != nil {
+				fields[key] = object{"error": "expected integer port"}
+			} else {
+				patch.Port = &port
+			}
+		case "protocol", "control_protocol", "control_address",
 			"control_port", "control_username", "control_password", "record_type", "record_metadata":
 			fields[key] = object{"error": "not supported by metadata-only camera PATCH"}
 		default:
 			fields[key] = object{"error": "unknown field", "unknown": true}
 		}
+	}
+	for _, key := range patch.InvalidSourceFields() {
+		fields[key] = object{"error": "invalid camera source field"}
 	}
 	if len(fields) != 0 {
 		return store.CameraPatch{}, fields

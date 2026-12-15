@@ -15,7 +15,7 @@ func TestPatchCameraTransaction(t *testing.T) {
 	id := int64(11)
 	now := time.Unix(200, 0)
 	name := "renamed"
-	allOff := CameraPatch{&name, true, true, true, true, true, true}
+	allOff := CameraPatch{Name: &name, Disable: true, DisableNotification: true, DisableRecording: true, DisableONVIF: true, DisableONVIFSnapshot: true, DisableONVIFPTZ: true}
 	lock := func(p Principal, resource any, current string, off bool) step {
 		q := `SELECT cam.owner, cam.connection_resource_id, cam.name, cam.enabled, cam.notify, cam.record,
  cam.onvif_enabled, cam.onvif_snapshot_enabled, cam.onvif_ptz_enabled, cam.updated_at` + cameraAvailable
@@ -54,6 +54,72 @@ func TestPatchCameraTransaction(t *testing.T) {
 	failedRead := read(owner, name, now.Unix())
 	failedRead.err = failure
 	begin, commit, rollback := step{kind: "begin"}, step{kind: "commit"}, step{kind: "rollback"}
+	t.Run("source", func(t *testing.T) {
+		owner, admin := owner, admin
+		owner.SessionID = 9
+		admin.SessionID = 10
+		address, port, path, user, pass := "192.0.2.1", int64(554), "/live", "user", "fixture-pass"
+		edit := CameraPatch{Address: &address, Port: &port, Path: &path, Username: &user, Password: &pass}
+		source := func(addr string) step {
+			return step{kind: "query", query: lockPatchSource, args: []any{id, owner.UserID}, data: [][]driver.Value{{addr, int64(8554), "/old", "previous", "old-pass"}}}
+		}
+		free := step{kind: "query", query: lockPatchAssignment, args: []any{id}}
+		assigned := free
+		assigned.data = [][]driver.Value{{int64(1)}}
+		session := func(p Principal) step {
+			return step{kind: "query", query: lockPatchSession, args: []any{p.SessionID, p.UserID}, data: [][]driver.Value{{p.Role, int64(199)}}}
+		}
+		clock := step{kind: "query", query: `SELECT UNIX_TIMESTAMP()`, data: [][]driver.Value{{int64(200)}}}
+		write := step{kind: "exec", query: `UPDATE cams SET address = ?, port = ?, path = ?, username = ?, password = ?, updated_at = ? WHERE id = ? AND owner = ? AND connection_resource_id IS NULL` + disabledRTSP, args: []any{address, port, path, user, pass, now.Unix(), id, owner.UserID}, affected: 1}
+		for _, p := range []Principal{owner, admin} {
+			projection := read(p, name, now.Unix())
+			projection.query += disabledRTSP
+			row, changed, err := testStore(t, begin, lock(p, nil, name, true), source("192.0.2.2"), free, session(p), clock, write, projection, commit).PatchCamera(context.Background(), p, id, edit, now)
+			if err != nil || !changed || row.Password != pass {
+				t.Fatal("source edit failed", err)
+			}
+		}
+		same := source(address)
+		same.data[0] = []driver.Value{address, port, path, user, pass}
+		projection := read(owner, name, now.Unix())
+		projection.query += disabledRTSP
+		stamp := touch
+		stamp.query += disabledRTSP
+		_, changed, err := testStore(t, begin, lock(owner, nil, name, true), same, free, session(owner), clock, stamp, projection, commit).PatchCamera(context.Background(), owner, id, CameraPatch{Password: &pass}, now)
+		if err != nil || changed {
+			t.Fatal("source no-op failed", err)
+		}
+		inactive := lock(owner, nil, name, true)
+		nonRTSP := source(address)
+		nonRTSP.data = nil
+		stale := session(admin)
+		stale.data[0][0] = "user"
+		for _, tc := range []struct {
+			p     Principal
+			steps []step
+			want  error
+		}{
+			{owner, []step{inactive, same, assigned}, ErrInvalidCameraPatch},
+			{owner, []step{inactive, nonRTSP}, ErrInvalidCameraPatch},
+			{owner, []step{inactive, source("127.0.0.1")}, ErrInvalidCameraPatch},
+			{admin, []step{lock(admin, nil, name, true), same, free, stale}, ErrTokenInvalid},
+			{admin, []step{lock(admin, int64(5), name, true)}, ErrImportedCameraReadOnly},
+		} {
+			steps := append([]step{begin}, tc.steps...)
+			row, _, err := testStore(t, append(steps, rollback)...).PatchCamera(context.Background(), tc.p, id, CameraPatch{Password: &pass}, now)
+			if !errors.Is(err, tc.want) || row.ID != 0 {
+				t.Fatal("unsafe source patch", err)
+			}
+		}
+		for _, idx := range []int{3, 5, 6, 7, 8} {
+			active := lock(owner, nil, name, true)
+			active.data[0][idx] = int64(1)
+			rows, err := testStore(t, begin, active, commit).PatchCameras(context.Background(), owner, []CameraPatchItem{{id, CameraPatch{Disable: true, Password: &pass}}}, true, now)
+			if err != nil || len(rows) != 1 || rows[0].Err != ErrInvalidCameraPatch {
+				t.Fatal("active source accepted")
+			}
+		}
+	})
 	t.Run("bulk", func(t *testing.T) {
 		second := int64(12)
 		lockSecond := func(resource any) step {
@@ -167,5 +233,29 @@ func TestPatchCameraRejectsInvalidInputBeforeSQL(t *testing.T) {
 	}
 	if _, _, err := s.PatchCamera(context.Background(), p, 0, CameraPatch{}, now); !errors.Is(err, ErrCameraNotFound) {
 		t.Fatalf("invalid ID: %v", err)
+	}
+}
+
+func TestPatchCameraUnsafeSource(t *testing.T) {
+	s := testStore(t)
+	check := func(p CameraPatch) {
+		t.Helper()
+		_, _, err := s.PatchCamera(context.Background(), Principal{UserID: 1, Role: "user", SessionID: 1}, 1, p, time.Now())
+		if err != ErrInvalidCameraPatch {
+			t.Fatal("invalid source reached DB")
+		}
+	}
+	for _, a := range []string{"localhost", "127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "fe80::1%eth0", "192.0.2.1:554", "192.0.2.1@host"} {
+		check(CameraPatch{Address: &a})
+	}
+	for _, v := range []string{"//host", "/rtsp://host", "/%2fhost", "/%00", "/a#b", "/bad%", "/a b", "/a\\b"} {
+		check(CameraPatch{Path: &v})
+	}
+	for _, v := range []string{"", "a\x00", "a\r\n", "\xff", strings.Repeat("a", 256)} {
+		check(CameraPatch{Username: &v})
+		check(CameraPatch{Password: &v})
+	}
+	for _, n := range []int64{0, -1, 65536} {
+		check(CameraPatch{Port: &n})
 	}
 }

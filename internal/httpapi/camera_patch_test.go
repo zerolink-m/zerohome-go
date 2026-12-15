@@ -62,10 +62,13 @@ func TestCameraPatchWire(t *testing.T) {
 		base  = "/v1/cams"
 		empty = `{"data":{"cam":{}}}`
 		good  = `{"data":{"cam":{"name":"fixture","enabled":0,"notify":false,"record":0,"onvif_enabled":0.0,"onvif_snapshot_enabled":false,"onvif_ptz_enabled":-0}}}`
-		bad   = `{"data":{"cam":{"name":"fixture","address":"never-return-me","path":"never-return-me","password":"never-return-me","control_password":"never-return-me","record_metadata":{"local":{"path":"never-return-me"}},"protocol":null,"owner":7}}}`
+		bad   = `{"data":{"cam":{"name":"fixture","address":"never-return-me","path":"never-return-me","password":"never-return-me\n","control_password":"never-return-me","record_metadata":{"local":{"path":"never-return-me"}},"protocol":null,"owner":7}}}`
 		flags = `{"data":{"cam":{"name":null,"enabled":1,"notify":true,"record":"0","onvif_enabled":null,"onvif_snapshot_enabled":0.1,"onvif_ptz_enabled":1e-500}}}`
 	)
 	name := "fixture"
+	address, port, path, user, pass := "192.0.2.1", int64(8554), "/live?channel=1", "camera", "never-return-me"
+	source := store.CameraPatch{Address: &address, Port: &port, Path: &path, Username: &user, Password: &pass}
+	const edit = `{"data":{"cam":{"address":"192.0.2.1","port":8554,"path":"/live?channel=1","username":"camera","password":"never-return-me"}}}`
 	allOff := store.CameraPatch{Name: &name, Disable: true, DisableNotification: true, DisableRecording: true, DisableONVIF: true, DisableONVIFSnapshot: true, DisableONVIFPTZ: true}
 	for _, tc := range []struct {
 		name, path, body, code           string
@@ -75,6 +78,10 @@ func TestCameraPatchWire(t *testing.T) {
 		changed, noAuth, admin, badOwner bool
 		fields                           []string
 	}{
+		{name: "source fields", path: "/7", body: edit, code: "002", status: 200, wantPatch: &source, changed: true},
+		{name: "source lock refused", path: "/7", body: edit, code: "269", status: 422, wantPatch: &source, repoErr: store.ErrInvalidCameraPatch},
+		{name: "source session changed", path: "/7", body: edit, code: "167", status: 401, wantPatch: &source, repoErr: store.ErrTokenInvalid},
+		{name: "invalid source values", path: "/7", body: `{"data":{"cam":{"address":"rtsp://never-return-me@192.0.2.1","path":"//never-return-me","port":1.2,"username":null,"password":{"v":"never-return-me"}}}}`, status: 422, code: "269", fields: []string{"address", "port", "path", "username", "password"}},
 		{name: "owner rename and explicit off flags", path: "/7", body: good, code: "002", status: 200, wantPatch: &allOff, changed: true},
 		{name: "admin edits foreign camera", path: "/7", body: good, code: "002", status: 200, wantPatch: &allOff, changed: true, admin: true},
 		{name: "empty patch", path: "/7", body: empty, code: "007", status: 200, wantPatch: &store.CameraPatch{}},
@@ -173,7 +180,7 @@ func TestCameraPatchBulkWire(t *testing.T) {
 		{name: "length mismatch", path: "8,8", body: two, code: "269", status: 422},
 		{name: "empty", path: "8", body: `{"data":{"cams":[]}}`, code: "073", status: 400},
 		{name: "too many", path: "8", body: `{"data":{"cams":[` + strings.Repeat(`{},`, 100) + `{}]}}`, code: "132", status: 400},
-		{name: "atomic invalid", path: "8,4", body: `{"data":{"cams":[{},{"password":"never-return-me"}]}}`, code: "269", status: 422},
+		{name: "atomic invalid", path: "8,4", body: `{"data":{"cams":[{},{"password":"never-return-me\n"}]}}`, code: "269", status: 422},
 		{name: "body false overrides query", path: "8,4?partial_allowed=true", body: `{"data":{"cams":[{},{"enabled":1}]},"options":{"partial_allowed":false}}`, code: "269", status: 422},
 		{name: "body true and mixed failures", path: "8,6,4?partial_allowed=false", body: `{"data":{"cams":[{"name":"new"},{"address":"never-return-me"},{"notify":false}]},"options":{"partial_allowed":true}}`, partial: true, code: "004", status: 200, items: pair, results: []store.CameraPatchResult{missing, row(4, 7)}, success: []float64{4}, failed: []float64{8, 6}},
 		{name: "all failed first cause", path: "8,4?partial_allowed=yes", body: two, partial: true, code: "215", status: 404, items: pair, results: []store.CameraPatchResult{missing, {ID: 4, Err: store.ErrCameraNotManageable}}, failed: []float64{8, 4}},
