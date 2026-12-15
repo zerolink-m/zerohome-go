@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -60,6 +61,7 @@ func TestDisabledConnectionMySQL(t *testing.T) {
 
 	// Check the public JSON separately from the authenticated, row-bound payload.
 	sealed := make(map[int]string)
+	revisions := make(map[int]int)
 	verify := func(row object, provider, name, public, private string) int {
 		t.Helper()
 		id := int(row["id"].(float64))
@@ -69,8 +71,8 @@ func TestDisabledConnectionMySQL(t *testing.T) {
 		assertSessionItemJSON(t, row["meta"], public)
 		var raw []byte
 		err := f.repo.DB.QueryRowContext(t.Context(), `SELECT k.credentials FROM connections c JOIN connection_credentials k ON k.connection_id=c.id
-		 WHERE c.id=? AND c.uid=7 AND c.provider=? AND c.name=? AND c.enabled=0 AND c.status='unknown' AND c.sync_revision=0
-		 AND c.last_checked_at IS NULL AND c.last_synced_at IS NULL AND c.last_sync_error IS NULL AND c.meta=CAST(? AS JSON)`, id, provider, name, public).Scan(&raw)
+		 WHERE c.id=? AND c.uid=7 AND c.provider=? AND c.name=? AND c.enabled=0 AND c.status='unknown' AND c.sync_revision=?
+		 AND c.last_checked_at IS NULL AND c.last_synced_at IS NULL AND c.last_sync_error IS NULL AND c.meta=CAST(? AS JSON)`, id, provider, name, revisions[id], public).Scan(&raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,12 +237,69 @@ func TestDisabledConnectionMySQL(t *testing.T) {
 	 AND m.owner=7 AND c.owner=7 AND m.external_id='Dev' AND c.external_id='Dev' AND m.is_main=1
 	 AND m.control_metadata=JSON_OBJECT('device_id','Dev','dp_codes',JSON_ARRAY('switch_1','switch_2'))
 	 AND c.control_metadata=JSON_OBJECT('device_id','Dev','dp_code',c.external_switch_channel)`, id)
+
+	// Replace a complete payload, never the provider or enabled state.
+	h = f.api(MediaConfig{})
+	const nextTuya = `{"endpoint":"eu","access_id":"aid","tuya_uid":"user","access_secret":"hidden-value-next"}`
+	const replaceTuya = `{"data":{"connection":{"meta":` + nextTuya + `}}}`
+	const nextDoor = `{"contract":"002","password":"fixture-password-next"}`
+	const replaceDoor = `{"data":{"connection":{"name":"Porch","meta":` + nextDoor + `}}}`
+	request("PATCH", path, owner, replaceTuya, 423, "307")
+	rows = request("POST", "/bulk", owner, bulk, 201, "039")["connections"].([]any)
+	second = verify(rows[0].(object), "tuya_cloud", "Home", tuyaPublic, tuyaPrivate)
+	third = verify(rows[1].(object), "ufanet-smart-home", "Door", `{"contract":"001"}`, ufanetPrivate)
+	door := fmt.Sprintf("/%d", third)
+	request("PATCH", door, "", replaceDoor, 401, "177")
+	request("PATCH", door, foreign, replaceDoor, 404, "215")
+	var patch store.ConnectionPatch
+	if err := patch.ReplaceCredentials(object{"contract": "002", "password": "fixture-password-next"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.repo.PatchConnection(t.Context(), store.Principal{UserID: 8, Role: "admin"}, int64(third), patch, time.Now()); err != store.ErrConnectionNotFound {
+		t.Fatal("foreign admin was not denied")
+	}
+	request("PATCH", door, owner, replaceTuya, 422, "269")
+	for _, bad := range []string{"", strings.Repeat("ab", 32)} {
+		t.Setenv("ZEROHOME_CONNECTION_KEY_HEX", bad)
+		request("PATCH", door, owner, replaceDoor, 503, "373")
+	}
+	t.Setenv("ZEROHOME_CONNECTION_KEY_HEX", hex.EncodeToString(key))
+	f.exec(`CREATE TRIGGER fail_rotation BEFORE UPDATE ON connection_credentials FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture-failure'`)
+	request("PATCH", door, owner, replaceDoor, 500, "332")
+	f.exec(`DROP TRIGGER fail_rotation`)
+	verify(rows[1].(object), "ufanet-smart-home", "Door", `{"contract":"001"}`, ufanetPrivate)
+	f.exec(`UPDATE connections SET status='online', last_checked_at=1,last_synced_at=1,last_sync_error='fixture-failure' WHERE id=?`, third)
+	rotated := request("PATCH", door, owner, replaceDoor, 200, "002")["connection"].(object)
+	delete(sealed, third)
+	revisions[third] = 1
+	verify(rotated, "ufanet-smart-home", "Porch", `{"contract":"002"}`, nextDoor)
+
+	// Disable, rotate only the secret and re-enable while discovery is in flight.
+	path = fmt.Sprintf("/%d", second)
+	f.exec(`UPDATE connections SET enabled=1 WHERE id=?`, second)
+	provider = &connectionTuyaTransport{t: t, onToken: func() {
+		f.exec(`UPDATE connections SET enabled=0 WHERE id=?`, second)
+		rotated := request("PATCH", path, owner, replaceTuya, 200, "002")["connection"].(object)
+		delete(sealed, second)
+		revisions[second] = 1
+		verify(rotated, "tuya_cloud", "Home", tuyaPublic, nextTuya)
+		f.exec(`UPDATE connections SET enabled=1 WHERE id=?`, second)
+	}}
+	h = syncAPI(provider)
+	request("POST", path+"/sync", owner, "", 503, "373")
+	if provider.calls != 4 {
+		t.Fatal("expected completed synthetic discovery")
+	}
+	f.check(`SELECT COUNT(*)=0 FROM switches WHERE connection_id=?`, second)
+	f.check(`SELECT COUNT(*)=1 FROM connections WHERE id=? AND enabled=1 AND status='unknown' AND sync_revision=1`, second)
+
 }
 
 // No fallback transport: every Tuya exchange is answered in process.
 type connectionTuyaTransport struct {
-	t     *testing.T
-	calls int
+	t       *testing.T
+	calls   int
+	onToken func()
 }
 
 func (p *connectionTuyaTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -251,6 +310,9 @@ func (p *connectionTuyaTransport) RoundTrip(r *http.Request) (*http.Response, er
 	var result string
 	switch r.URL.Path {
 	case "/v1.0/token":
+		if p.onToken != nil {
+			p.onToken()
+		}
 		result = `{"access_token":"fixture-tuya-token"}`
 	case "/v1.0/users/user/devices":
 		result = `[{"id":"Dev","uid":"user","category":"kg","name":"Lamp"}]`

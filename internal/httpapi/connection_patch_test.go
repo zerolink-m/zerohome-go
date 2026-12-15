@@ -142,6 +142,53 @@ func TestConnectionPatchWire(t *testing.T) {
 	}
 }
 
+func TestConnectionCredentialPatchWire(t *testing.T) {
+	const meta = `"meta":{"contract":"1234","password":"never-return-me"}`
+	for _, tc := range []struct {
+		label, fields string
+		status        int
+		code          string
+	}{
+		{"replace and rename", meta + `,"name":"Door"`, 200, "002"},
+		{"foreign admin projection", meta, 500, "332"},
+		{"provider reassignment", meta + `,"provider":"tuya_cloud"`, 422, "269"},
+		{"activation", meta + `,"enabled":1`, 422, "269"},
+		{"partial", `"meta":{"password":"never-return-me"}`, 422, "269"},
+		{"unknown key", `"meta":{"contract":"1234","password":"test","never-return-me":true}`, 422, "269"},
+		{"blank secret", `"meta":{"access_id":"id","access_secret":" ","endpoint":"eu"}`, 422, "269"},
+		{"nested secret", `"meta":{"access_id":"id","access_secret":"test","endpoint":"eu","tuya_uid":{"secret":"never-return-me"}}`, 422, "269"},
+		{"null", `"meta":null`, 422, "269"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			p := store.Principal{UserID: 7, Role: "admin"}
+			row := store.ConnectionMetadata{ID: 7, UID: 7, Name: "Door", Provider: "ufanet-smart-home", Status: "unknown", Meta: map[string]json.RawMessage{"contract": json.RawMessage(`"1234"`), "password": json.RawMessage(`"never-return-me"`)}}
+			if tc.status == 500 {
+				row.UID++
+			}
+			repo := &stubConnectionPatch{stubSessions: stubSessions{p: p}, row: row, changed: true}
+			s, err := newServer("", time.Now, repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := connectionPatchRequest(s, "/7", `{"data":{"connection":{`+tc.fields+`}}}`, "Bearer view")
+			if strings.Contains(w.Body.String(), "never-return-me") {
+				t.Fatal("credential leaked")
+			}
+			checkSessionItemEnvelope(t, w, tc.status, tc.code)
+			if tc.status == 422 && repo.calls != 0 {
+				t.Fatal("invalid patch reached store")
+			}
+			if tc.status == 200 {
+				var want store.ConnectionPatch
+				want.Name = &row.Name
+				if want.ReplaceCredentials(object{"contract": "1234", "password": "never-return-me"}) != nil || !reflect.DeepEqual(repo.patch, want) {
+					t.Fatal("replacement not forwarded")
+				}
+			}
+		})
+	}
+}
+
 func TestConnectionPatchWriteLimit(t *testing.T) {
 	const auth = "Bearer view"
 	const body = `{"data":{"connection":{}}}`

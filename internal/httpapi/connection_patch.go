@@ -108,7 +108,7 @@ func (s *server) patchConnection(r *http.Request, repo connectionPatchRepository
 	if err != nil {
 		return result, s.connectionPatchError(err)
 	}
-	if row.ID != id || row.UID <= 0 || p.Role != "admin" && row.UID != p.UserID {
+	if row.ID != id || row.UID <= 0 || p.Role != "admin" && row.UID != p.UserID || !patch.MatchesReplacement(p, row, changed) {
 		return result, s.sessionFailure("patch connection: invalid owner projection")
 	}
 	result.Code = "NOT_CHANGED"
@@ -125,6 +125,10 @@ func (s *server) connectionPatchError(err error) error {
 		return s.connectionReadError(err)
 	case errors.Is(err, store.ErrConnectionNotManageable):
 		return s.sessionError("189", "Изменение соединения доступно только владельцу или admin", nil)
+	case errors.Is(err, store.ErrConnectionKeyUnavailable):
+		return s.sessionError("373", "Secure credential storage is unavailable", nil)
+	case errors.Is(err, store.ErrConnectionPatchLocked):
+		return s.sessionError("307", "Credential replacement requires a disabled connection", nil)
 	case errors.Is(err, store.ErrInvalidConnectionPatch):
 		return s.sessionError("269", invalidFields, nil)
 	default:
@@ -142,14 +146,14 @@ func (s *server) readConnectionPatch(data object) (store.ConnectionPatch, error)
 	if !ok {
 		return patch, s.authFieldError(invalidFields, "connection", typeError("object", raw))
 	}
-	patch, fields := validateConnectionPatch(props)
+	patch, fields := validateConnectionPatch(props, true)
 	if len(fields) != 0 {
 		return store.ConnectionPatch{}, s.sessionError("269", invalidFields, object{"fields": fields})
 	}
 	return patch, nil
 }
 
-func validateConnectionPatch(props object) (store.ConnectionPatch, object) {
+func validateConnectionPatch(props object, allowCredentials bool) (store.ConnectionPatch, object) {
 	var patch store.ConnectionPatch
 	fields := object{}
 	for key, value := range props {
@@ -169,7 +173,16 @@ func validateConnectionPatch(props object) (store.ConnectionPatch, object) {
 			default:
 				patch.Name = &name
 			}
-		case "provider", "meta", "enabled", "credentials":
+		case "meta":
+			if allowCredentials {
+				meta, _ := value.(object)
+				if patch.ReplaceCredentials(meta) != nil {
+					fields[key] = object{"error": "invalid provider metadata"}
+				}
+				continue
+			}
+			fallthrough
+		case "provider", "enabled", "credentials":
 			fields[key] = object{"error": "not supported by metadata-only connection PATCH"}
 		default:
 			fields[key] = object{"error": "unknown field", "unknown": true}
@@ -201,7 +214,7 @@ func (s *server) readConnectionEdits(data object, partial bool) ([]store.Connect
 	for i, raw := range items {
 		var fields, detail object
 		if props, ok := raw.(object); ok {
-			patches[i], fields = validateConnectionPatch(props)
+			patches[i], fields = validateConnectionPatch(props, false)
 			if len(fields) == 0 {
 				continue
 			}

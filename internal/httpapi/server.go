@@ -103,6 +103,7 @@ type server struct {
 	switchReadLimit            pointLimiter
 	switchStateReadLimit       pointLimiter
 	switchWriteLimit           pointLimiter
+	switchControl              *switchControl
 	connectionReadLimit        pointLimiter
 	connectionWriteLimit       pointLimiter
 	personalizationReadLimit   pointLimiter

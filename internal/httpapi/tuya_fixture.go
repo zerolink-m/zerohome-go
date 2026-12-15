@@ -112,7 +112,7 @@ func (s *server) runTuyaFixture(r *http.Request, fixture *tuyaFixture, now time.
 
 	var state int64
 	if r.Method == http.MethodPost {
-		state, err = s.readTuyaFixtureCommand(r)
+		state, err = s.readSwitchCommand(r)
 		if err != nil {
 			return result, err
 		}
@@ -175,27 +175,6 @@ func (s *server) authorizeTuyaFixture(ctx context.Context, r *http.Request, id i
 		err = s.sessionFailure("check synthetic Tuya switch share")
 	}
 	return store.Principal{}, err
-}
-
-func (s *server) readTuyaFixtureCommand(r *http.Request) (int64, error) {
-	data, _, err := s.userWriteEnvelope(r)
-	if err != nil {
-		// The shared parser's error data can echo query or header values.
-		var invalid *cursedapi.Error
-		if errors.As(err, &invalid) {
-			return 0, &cursedapi.Error{Name: invalid.Name, Detail: invalid.Detail}
-		}
-		return 0, s.sessionError("063", "Invalid JSON body", nil)
-	}
-	props, ok := data["state"].(object)
-	if ok && len(data) == 1 && len(props) == 1 {
-		if n, ok := props["state"].(json.Number); ok {
-			if state, err := n.Int64(); err == nil && (state == 0 || state == 1) {
-				return state, nil
-			}
-		}
-	}
-	return 0, s.sessionError("269", "Expected only data.state.state with integer 0 or 1", nil)
 }
 
 func tuyaFixtureReadState(reply json.RawMessage) (int64, error) {

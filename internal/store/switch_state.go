@@ -106,39 +106,46 @@ func (s Store) refreshTuyaLocalSwitchState(ctx context.Context, p Principal, id 
 		return 0, err
 	}
 	at := now().Unix()
+	if err := s.persistOutlet(ctx, args, id, before, state, at, now); err != nil {
+		return 0, err
+	}
+	return state, nil
+}
+
+func (s Store) persistOutlet(ctx context.Context, args []any, id int64, before outletSnapshot, state, at int64, now func() time.Time) error {
 	if at <= before.observed {
-		return 0, ErrSwitchObservationStale
+		return ErrSwitchObservationStale
 	}
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer tx.Rollback()
 	current, err := scanOutlet(tx.QueryRowContext(ctx, refreshOutlet+` FOR UPDATE) FOR UPDATE`, args...), now)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if current != before {
-		return 0, ErrSwitchObservationStale
+		return ErrSwitchObservationStale
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return err
 	}
 	res, err := tx.ExecContext(ctx, writeTuyaState, state, at, id, current.observed)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if n != 1 {
-		return 0, ErrSwitchObservationStale
+		return ErrSwitchObservationStale
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return err
 	}
-	return state, nil
+	return nil
 }
 
 func scanOutlet(row *sql.Row, now func() time.Time) (outletSnapshot, error) {
@@ -157,22 +164,29 @@ func scanOutlet(row *sql.Row, now func() time.Time) (outletSnapshot, error) {
 	return sw, nil
 }
 
-func queryOutlet(ctx context.Context, raw []byte, transport local.Transport) (int64, error) {
+func outletMetadata(raw []byte) (local.Metadata, error) {
 	// Require the manual switch schema, not a permissive struct decode that
 	// would ignore additional channel selectors. Older rows may omit version.
 	var meta map[string]any
 	if json.Unmarshal(raw, &meta) != nil || meta == nil {
-		return 0, local.ErrMetadata
+		return local.Metadata{}, local.ErrMetadata
 	}
 	if _, present := meta["version"]; !present {
 		meta["version"] = "3.3"
 	}
 	if _, ok := manualTuyaMetadata("tuya_local", meta); !ok {
-		return 0, local.ErrMetadata
+		return local.Metadata{}, local.ErrMetadata
 	}
-	outlet := local.Metadata{
+	return local.Metadata{
 		DeviceID: meta["device_id"].(string), IP: meta["ip"].(string),
 		LocalKey: meta["local_key"].(string), Version: meta["version"].(string),
+	}, nil
+}
+
+func queryOutlet(ctx context.Context, raw []byte, transport local.Transport) (int64, error) {
+	outlet, err := outletMetadata(raw)
+	if err != nil {
+		return 0, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

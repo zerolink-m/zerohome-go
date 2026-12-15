@@ -6,10 +6,13 @@ import (
 	"crypto/aes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"maps"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -78,6 +81,9 @@ func TestRejectBeforeExchange(t *testing.T) {
 		case "version":
 			bad.Version = tc.value
 		}
+		if err := WriteBool(t.Context(), bad, tr, 1, true); err != tc.want {
+			t.Errorf("write %s: %v", tc.field, err)
+		}
 		if _, err := ReadStatus(t.Context(), bad, tr); err != tc.want {
 			t.Errorf("%s: %v", tc.field, err)
 		}
@@ -93,6 +99,15 @@ func TestRejectBeforeExchange(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := ReadStatus(ctx, m, tr); err != context.Canceled {
+		t.Error(err)
+	}
+	if err := WriteBool(ctx, m, tr, 1, true); err != context.Canceled {
+		t.Error(err)
+	}
+	if err := WriteBool(t.Context(), m, tr, 0, true); err != ErrMetadata {
+		t.Error(err)
+	}
+	if err := WriteBool(t.Context(), m, Transport{}, 1, true); err != ErrScope {
 		t.Error(err)
 	}
 }
@@ -137,6 +152,111 @@ func TestReplyValidation(t *testing.T) {
 	frame[22] = '4'
 	checksum(frame)
 	check()
+}
+
+func TestWriteBool(t *testing.T) {
+	ack, _ := hex.DecodeString("000055aa00000001000000070000000c00000000000000000000aa55")
+	checksum(ack)
+	status, _ := hex.DecodeString(replyHex)
+	echo := bytes.Clone(status)
+	echo[11] = 7
+	checksum(echo)
+	badCRC := bytes.Clone(ack)
+	badCRC[20] ^= 1
+	rejected := bytes.Clone(ack)
+	rejected[19] = 1
+	checksum(rejected)
+	for _, tc := range []struct {
+		name      string
+		id        uint8
+		value     bool
+		ack       []byte
+		calls     int
+		confirmed bool
+	}{
+		{"off", 1, false, ack, 2, true},
+		{"on", 2, true, echo, 2, true},
+		{"mismatch", 1, true, ack, 2, false},
+		{"missing", 3, false, ack, 2, false},
+		{"nonboolean", 18, false, ack, 2, false},
+		{"lost ack", 2, true, nil, 1, false},
+		{"bad crc", 2, true, badCRC, 1, false},
+		{"rejected", 2, true, rejected, 1, false},
+		{"wrong command", 2, true, status, 1, false},
+		{"write error", 2, true, ack, 1, false},
+		{"cancel", 2, true, ack, 1, false},
+		{"read error", 2, true, echo, 2, false},
+		{"repeated echo", 2, true, echo, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, tr := fixture()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			tr.Exchange = func(c context.Context, req []byte) ([]byte, error) {
+				calls++
+				if c != ctx || calls > tc.calls {
+					t.Fatal("unexpected exchange")
+				}
+				if calls == 1 {
+					checkControl(t, req, m, tc.id, tc.value)
+					if tc.name == "cancel" {
+						cancel()
+					}
+					if tc.name == "write error" {
+						return nil, errors.New(m.LocalKey)
+					}
+					return tc.ack, nil
+				}
+				if binary.BigEndian.Uint32(req[8:]) != 10 {
+					t.Fatal("expected fresh query")
+				}
+				if tc.name == "read error" {
+					return nil, errors.New(m.LocalKey)
+				}
+				if tc.name == "repeated echo" {
+					return echo, nil
+				}
+				return status, nil
+			}
+			err := WriteBool(ctx, m, tr, tc.id, tc.value)
+			if calls != tc.calls || (err == nil) != tc.confirmed {
+				t.Fatalf("calls %d, error %v", calls, err)
+			}
+			if err != nil && (!errors.Is(err, ErrUnconfirmed) || strings.Contains(err.Error(), m.LocalKey)) {
+				t.Fatal("unsafe write error")
+			}
+			if tc.name == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func checkControl(t *testing.T, req []byte, m Metadata, id uint8, value bool) {
+	t.Helper()
+	be := binary.BigEndian
+	end := len(req) - 8
+	if be.Uint32(req) != 0x55aa || be.Uint32(req[4:]) != 1 || be.Uint32(req[8:]) != 7 ||
+		int(be.Uint32(req[12:])) != len(req)-16 || string(req[16:31]) != "3.3"+strings.Repeat("\x00", 12) ||
+		be.Uint32(req[end:]) != crc32.ChecksumIEEE(req[:end]) || be.Uint32(req[end+4:]) != 0xaa55 {
+		t.Fatal("invalid CONTROL frame")
+	}
+	block, _ := aes.NewCipher([]byte(m.LocalKey))
+	data := bytes.Clone(req[31:end])
+	for i := 0; i < len(data); i += 16 {
+		block.Decrypt(data[i:], data[i:])
+	}
+	pad := int(data[len(data)-1])
+	if pad < 1 || pad > 16 || !bytes.Equal(data[len(data)-pad:], bytes.Repeat([]byte{byte(pad)}, pad)) {
+		t.Fatal("bad padding")
+	}
+	var body map[string]json.RawMessage
+	if json.Unmarshal(data[:len(data)-pad], &body) != nil || len(body) != 4 || string(body["devId"]) != `"fixture"` ||
+		string(body["uid"]) != `"fixture"` || len(body["t"]) < 3 || body["t"][0] != '"' ||
+		string(body["dps"]) != fmt.Sprintf(`{"%d":%t}`, id, value) {
+		t.Fatal("wrong CONTROL body")
+	}
 }
 
 func TestExchangeErrors(t *testing.T) {
