@@ -32,6 +32,16 @@ func NewDisabledConnection(provider, name string, meta map[string]any) (Disabled
 	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxConnectionNameLength {
 		return input, ErrInvalidConnection
 	}
+	input, err := connectionPayload(provider, meta)
+	if err != nil {
+		return DisabledConnection{}, err
+	}
+	input.name = name
+	return input, nil
+}
+
+func connectionPayload(provider string, meta map[string]any) (DisabledConnection, error) {
+	var input DisabledConnection
 	public := make(map[string]any)
 	switch provider {
 	case "tuya_cloud":
@@ -78,7 +88,7 @@ func NewDisabledConnection(provider, name string, meta map[string]any) (Disabled
 	if err != nil {
 		return input, ErrInvalidConnection
 	}
-	return DisabledConnection{provider, name, identifiers, credentials}, nil
+	return DisabledConnection{provider: provider, public: identifiers, credentials: credentials}, nil
 }
 
 // Matches checks the create projection even when an admin made the request.
@@ -106,6 +116,11 @@ func connectionBox() (cipher.AEAD, error) {
 
 func connectionAAD(owner, id int64, provider string) []byte {
 	return []byte(fmt.Sprintf("connection:v1:%d:%d:%s", owner, id, provider))
+}
+
+func (input DisabledConnection) seal(box cipher.AEAD, owner, id int64) ([]byte, error) {
+	aad := connectionAAD(owner, id, input.provider)
+	return json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, aad)})
 }
 
 // Both providers use a versioned encrypted credentials record, never the legacy plaintext format.
@@ -154,8 +169,7 @@ func (s Store) CreateDisabledConnections(ctx context.Context, p Principal, input
 		if err != nil || id <= 0 {
 			return nil, Error("missing connection insert id")
 		}
-		aad := connectionAAD(p.UserID, id, input.provider)
-		sealed, err := json.Marshal(map[string][]byte{"aes256gcm_v1": box.Seal(nil, nil, input.credentials, aad)})
+		sealed, err := input.seal(box, p.UserID, id)
 		if err != nil {
 			return nil, err
 		}

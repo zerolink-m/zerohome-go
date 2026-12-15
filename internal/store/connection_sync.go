@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -42,22 +43,30 @@ func (s *syncSnapshot) scan(row *sql.Row) error {
 	return row.Scan(&s.enabled, &s.revision, &s.meta, &s.sealed)
 }
 
-func (s syncSnapshot) tuyaCredentials(owner, id int64) (map[string]string, error) {
+func openConnectionCredentials(box cipher.AEAD, sealed sql.NullString, owner, id int64, provider string) ([]byte, error) {
 	var envelope map[string]string
-	if !s.sealed.Valid || json.Unmarshal([]byte(s.sealed.String), &envelope) != nil || len(envelope) != 1 || envelope["aes256gcm_v1"] == "" {
+	if !sealed.Valid || json.Unmarshal([]byte(sealed.String), &envelope) != nil || len(envelope) != 1 || envelope["aes256gcm_v1"] == "" {
 		return nil, ErrConnectionSync
-	}
-	box, err := connectionBox()
-	if err != nil {
-		return nil, ErrConnectionKeyUnavailable
 	}
 	ciphertext, err := base64.StdEncoding.Strict().DecodeString(envelope["aes256gcm_v1"])
 	if err != nil {
 		return nil, ErrConnectionSync
 	}
-	plain, err := box.Open(nil, nil, ciphertext, connectionAAD(owner, id, "tuya_cloud"))
+	plain, err := box.Open(nil, nil, ciphertext, connectionAAD(owner, id, provider))
 	if err != nil {
 		return nil, ErrConnectionSync
+	}
+	return plain, nil
+}
+
+func (s syncSnapshot) tuyaCredentials(owner, id int64) (map[string]string, error) {
+	box, err := connectionBox()
+	if err != nil {
+		return nil, ErrConnectionKeyUnavailable
+	}
+	plain, err := openConnectionCredentials(box, s.sealed, owner, id, "tuya_cloud")
+	if err != nil {
+		return nil, err
 	}
 	defer clear(plain)
 	var credentials, public map[string]string
