@@ -230,6 +230,7 @@ type hlsWatchEntry struct {
 	key   hlsWatchKey
 	at    time.Time
 	stamp uint64
+	retry bool // Activity persistence failed, but the segment was delivered.
 }
 
 type hlsWatchEpisodes struct {
@@ -239,20 +240,36 @@ type hlsWatchEpisodes struct {
 	stamp   uint64
 }
 
+// Expire on reads too: a quiet process may receive no further deliveries.
+func (e *hlsWatchEpisodes) count(now time.Time) int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.expireLocked(now)
+	return int64(len(e.viewers))
+}
+
+func (e *hlsWatchEpisodes) expireLocked(now time.Time) {
+	for front := e.lru.Front(); front != nil && now.Sub(front.Value.(hlsWatchEntry).at) >= hlsWatchIdle; front = e.lru.Front() {
+		e.remove(front)
+	}
+}
+
 func (e *hlsWatchEpisodes) touch(key hlsWatchKey, clock func() time.Time) (time.Time, uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// Production time.Now carries a monotonic reading. Read it under the
 	// lock so concurrent deliveries keep the list in time order.
 	now := clock()
-	for front := e.lru.Front(); front != nil && now.Sub(front.Value.(hlsWatchEntry).at) >= hlsWatchIdle; front = e.lru.Front() {
-		e.remove(front)
-	}
+	e.expireLocked(now)
 	e.stamp++
 	entry := hlsWatchEntry{key: key, at: now, stamp: e.stamp}
 	if active := e.viewers[key]; active != nil {
+		retry := active.Value.(hlsWatchEntry).retry
 		active.Value = entry
 		e.lru.MoveToBack(active)
+		if retry {
+			return now, entry.stamp
+		}
 		return now, 0
 	}
 	if e.viewers == nil {
@@ -276,15 +293,13 @@ func (e *hlsWatchEpisodes) failed(key hlsWatchKey, stamp uint64) {
 	// Retry on the next delivery only if no later delivery refreshed or
 	// replaced this entry. Stamps distinguish touches even at equal times.
 	if current := e.viewers[key]; current != nil && current.Value.(hlsWatchEntry).stamp == stamp {
-		e.remove(current)
+		entry := current.Value.(hlsWatchEntry)
+		entry.retry = true
+		current.Value = entry
 	}
 }
 
 func (s *server) finishHLSLiveSegment(w http.ResponseWriter, r *http.Request, id int64, principal store.Principal, shareID int64) {
-	recorder, ok := s.sessions.(cameraWatchRecorder)
-	if !ok {
-		return
-	}
 	key := hlsWatchKey{cameraID: id, viewerID: principal.SessionID}
 	if principal.UserID <= 0 {
 		key.viewerID, key.share = shareID, true
@@ -299,7 +314,11 @@ func (s *server) finishHLSLiveSegment(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	at, stamp := s.hlsWatchEpisodes.touch(key, s.now)
-	if stamp != 0 && !recordDeviceActivity(ctx, "camera watched", recorder.RecordCameraWatched, id, principal, at) {
+	recorder, ok := s.sessions.(cameraWatchRecorder)
+	if !ok || stamp == 0 {
+		return
+	}
+	if !recordDeviceActivity(ctx, "camera watched", recorder.RecordCameraWatched, id, principal, at) {
 		s.hlsWatchEpisodes.failed(key, stamp)
 	}
 }

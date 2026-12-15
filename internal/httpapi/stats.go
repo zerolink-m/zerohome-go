@@ -148,7 +148,7 @@ func (s *server) collectStats(ctx context.Context, principal store.Principal, se
 	case "system":
 		return s.stats.system(now), nil
 	case "streams":
-		return s.stats.streams(), nil
+		return s.stats.streams(s.hlsWatchEpisodes.count(now)), nil
 	case "errors":
 		return s.stats.errors(), nil
 	case "performance":
@@ -341,14 +341,14 @@ func (c *statsCollector) performance() cursedapi.Record {
 	return cursedapi.Record{"endpoints": endpoints, "snapshots": cursedapi.Record{}}
 }
 
-func (c *statsCollector) streams() cursedapi.Record {
-	// Count measured connections, not unique users. Uninstrumented
+func (c *statsCollector) streams(hls int64) cursedapi.Record {
+	// Count measured connections and HLS episodes, not unique people. Uninstrumented
 	// protocols are unknown, not zero.
 	fmp4 := max(0, c.activeFMP4.Load())
 	peers := c.activeWebRTC.Load()
-	total := fmp4 + peers
+	total := fmp4 + peers + hls
 	return cursedapi.Record{
-		"active_streams": cursedapi.Record{"hls": nil, "webrtc": peers, "legacy": nil, "fmp4": fmp4, "total": total},
+		"active_streams": cursedapi.Record{"hls": hls, "webrtc": peers, "legacy": nil, "fmp4": fmp4, "total": total},
 		"total_clients":  total,
 	}
 }

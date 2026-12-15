@@ -134,7 +134,7 @@ Paths use Python's parameter names. Python evidence is under `app/routers` at th
 | GET | `/v1/stats/motion` | Stub | `stats.go`; `353` |
 | GET | `/v1/stats/users` | Stub | `stats.go`; `353` |
 | GET | `/v1/stats/system` | DB | `stats.go`; Go process metrics, not host-wide Python metrics |
-| GET | `/v1/stats/streams` | DB | `stats.go`; Go fMP4 HTTP counters only |
+| GET | `/v1/stats/streams` | DB | `stats.go`; Process-local totals count live fMP4 responses, connected WebRTC peers and live HLS episodes, not unique humans. HLS counts camera/session or camera/share pairs with a successful segment delivery less than 30 seconds ago (most recent 4096); legacy is unknown (`null`). |
 | GET | `/v1/stats/errors` | DB | `stats.go`; process-local counters |
 | GET | `/v1/stats/performance` | DB | `stats.go`; process-local counters |
 | GET | `/v1/webrtc/ice` | Opt-in | `webrtc_ice.go`; `ZEROHOME_ENABLE_ICE_CONFIG=1`; does not mount WebRTC signaling |
