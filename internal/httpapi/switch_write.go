@@ -23,6 +23,12 @@ func (s *server) serveSwitchWrite(w http.ResponseWriter, r *http.Request) bool {
 	var action func() (cursedapi.Result, error)
 	switch r.Method {
 	case http.MethodPost:
+		if raw, ok := strings.CutPrefix(path, "/v1/switches/"); ok && s.switchControl != nil && r.URL.EscapedPath() == r.URL.Path {
+			if id, ok := strings.CutSuffix(raw, "/state"); ok && id != "" && !strings.ContainsRune(id, '/') {
+				action = func() (cursedapi.Result, error) { return s.commandSwitch(r, id) }
+				break
+			}
+		}
 		repo, ok := s.sessions.(switchCreateRepository)
 		if !ok || path != "/v1/switches" && path != "/v1/switches/bulk" {
 			return false
