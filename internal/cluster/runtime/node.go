@@ -25,6 +25,7 @@ type NodeConfig struct {
 	HeartbeatInterval, WriteTimeout    time.Duration
 	ReconcileInterval, SnapshotTimeout time.Duration
 	TTL, RenewInterval, StopTimeout    time.Duration
+	IngestCheck                        store.IngestCheck // optional additional publication authorization
 }
 
 // Factory constructs one blocking task after acquisition, never before. It
@@ -136,7 +137,9 @@ func RunNode(parent context.Context, db *sql.DB, cfg NodeConfig, factories map[s
 			}
 		}
 	}()
-	var fence ingestFence = s.PublishIngest
+	var fence ingestFence = func(ctx context.Context, lease store.ClusterLease, link func() error) error {
+		return s.PublishIngestChecked(ctx, lease, cfg.IngestCheck, link)
+	}
 	err = rt.Run(context.WithValue(ctx, ingestFenceKey{}, fence))
 	stop(err)
 	heartbeatErr := <-done

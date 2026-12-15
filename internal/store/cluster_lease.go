@@ -39,6 +39,16 @@ type ClusterLeaseDBClock struct{ Store Store }
 // filesystem are not one transaction. A successful link survives rollback;
 // never attempt to undo it by deleting a pathname.
 func (s Store) PublishIngest(ctx context.Context, lease ClusterLease, link func() error) error {
+	return s.PublishIngestChecked(ctx, lease, nil, link)
+}
+
+// IngestCheck may lock additional authorization rows for the final link.
+// It must not end the transaction or make changes.
+type IngestCheck func(context.Context, *sql.Tx, ClusterLease) error
+
+// PublishIngestChecked runs check under the assignment lock, before sampling
+// expiry so time spent waiting for authorization locks counts against the lease.
+func (s Store) PublishIngestChecked(ctx context.Context, lease ClusterLease, check IngestCheck, link func() error) error {
 	if lease.Function != "ingest" || lease.ResourceID <= 0 || !validClusterLeaseToken(lease) || link == nil {
 		return ErrInvalidClusterLease
 	}
@@ -56,6 +66,11 @@ func (s Store) PublishIngest(ctx context.Context, lease ClusterLease, link func(
 	}
 	if !row.matches(lease) {
 		return ErrInvalidClusterLease
+	}
+	if check != nil {
+		if err := check(ctx, tx, lease); err != nil {
+			return err
+		}
 	}
 	now, err := readClusterLeaseDBTime(ctx, tx)
 	if err != nil {

@@ -264,6 +264,9 @@ type notificationFactory func(context.Context, *sql.DB, notify.ScopedPhotoReader
 
 func runWithNotifications(factory notificationFactory, poll *queueReadiness) error {
 	env := os.Environ()
+	if handled, err := dispatchRecordingCluster(env, factory != nil || poll != nil); handled {
+		return err
+	}
 	cluster, err := connectionClusterConfig(env)
 	if err != nil {
 		return err
