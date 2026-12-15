@@ -236,6 +236,9 @@ func TestLocalHLSWatchEpisodes(t *testing.T) {
 	if len(record.calls) != 3 || record.calls[1].actor == nil || record.calls[1].actor.SessionID != 8 || record.calls[2].actor != nil {
 		t.Fatalf("unexpected session/share episode calls: %+v", record.calls)
 	}
+	if got := s.hlsWatchEpisodes.count(now); got != 3 {
+		t.Fatalf("active session/share episodes = %d, want 3", got)
+	}
 	// A failed response while active must not refresh the original episode.
 	now = now.Add(29 * time.Second)
 	get(&hlsActivityWriter{ResponseRecorder: httptest.NewRecorder(), short: true}, segment, localHLSTestSession, "")
@@ -316,6 +319,9 @@ func TestHLSWatchEpisodeFailedWrite(t *testing.T) {
 			close(release)
 			open = false
 			<-completed
+			if s.hlsWatchEpisodes.count(s.now()) != 1 {
+				t.Fatal("failed activity persistence lost a delivered episode")
+			}
 			record.onRecord, record.err = nil, nil
 			finish()
 			want := 2

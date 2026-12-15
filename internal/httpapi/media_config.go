@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"time"
+
 	"github.com/zerolink-m/zerohome-go/internal/media/motionstore"
 	"github.com/zerolink-m/zerohome-go/internal/store"
 )
@@ -11,6 +13,14 @@ type MotionPhotoReader interface {
 	GetScoped(cameraID int64, key string) ([]byte, error)
 }
 
+// RecordingRetentionPreview opts the ordinary API into a Go-only dry run.
+// External must cover every reader and writer outside the resolved tracker
+// and process-local recorder, including other handlers and processes.
+type RecordingRetentionPreview struct {
+	MaxAge   time.Duration
+	External store.RecordingActivitySource
+}
+
 // MediaConfig controls opt-in media delivery. The zero value leaves media
 // routes disabled. Use the same resolved root in the store for recording share
 // issuance.
@@ -19,6 +29,7 @@ type MediaConfig struct {
 	// Resolve initializes RecordingReaders for enabled roots. Retain the
 	// resolved config to compose ActivitySource for retention previews.
 	RecordingReaders *RecordingReaders
+	RetentionPreview *RecordingRetentionPreview
 	// EnableCameraMotionControl exposes persisted pause intent in ordinary mode only.
 	EnableCameraMotionControl bool
 	// The caller owns these stores for the handler lifetime. Only events

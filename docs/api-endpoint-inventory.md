@@ -16,7 +16,7 @@ The counts and classifications **below this section are historical**, frozen at 
 | Protected discovery | `OPTIONS` and schema GET for camera, switch, connection and motion event list/detail reads | Visibility is checked without updating the session. This does not advertise bulk changes, provider sync, motion controls or deletion. |
 | Camera media | Ordinary Linux CLI can receive one isolated worker's fMP4 and HLS; `supported_streams` advertises fMP4 when ready | No automatic camera capture. Snapshot extraction and WebRTC still need explicitly supplied sources. PTZ and Ufanet archive fixtures are not ordinary CLI integrations. |
 | Motion | Photo GET with a configured local or S3 source; ordinary `DELETE /v1/motion_events/{event_id}` with `ZEROHOME_ALLOW_QUIESCENT_MOTION_EVENT_DELETE=1` | Isolated MySQL only: metadata without photos, recipients or pending work; requires an empty notification queue including history. No storage cleanup or Python parity claim. |
-| Motion controls | `ZEROHOME_ENABLE_CAMERA_MOTION_CONTROL=1` enables `GET /v1/cams/{id}/motion/status` and `POST` to `motion/start` and `motion/stop` for eligible local cameras | Reports persisted pause intent, not worker liveness. Not available in staging or isolated worker mode. See [the provisional contract](../README.md#управление-детекцией-движения). |
+| Motion controls | `ZEROHOME_ENABLE_CAMERA_MOTION_CONTROL=1` enables `GET /v1/cams/{id}/motion/status` and `POST` to `motion/start` and `motion/stop` for eligible local cameras | Reports persisted pause intent. GET also returns the current motion lease’s `motion_active` flag (null if unknown), not worker liveness. Not available in staging or isolated worker mode. See [the provisional contract](../README.md#управление-детекцией-движения). |
 
 See the [CLI configuration](../README.md), [HTTP dispatcher](../internal/httpapi/server.go) and [startup code](../cmd/zerohome/main.go) for the distinction between an injected adapter and an enabled endpoint.
 
@@ -134,7 +134,7 @@ Paths use Python's parameter names. Python evidence is under `app/routers` at th
 | GET | `/v1/stats/motion` | Stub | `stats.go`; `353` |
 | GET | `/v1/stats/users` | Stub | `stats.go`; `353` |
 | GET | `/v1/stats/system` | DB | `stats.go`; Go process metrics, not host-wide Python metrics |
-| GET | `/v1/stats/streams` | DB | `stats.go`; Go fMP4 HTTP counters only |
+| GET | `/v1/stats/streams` | DB | `stats.go`; Process-local totals count live fMP4 responses, connected WebRTC peers and live HLS episodes, not unique humans. HLS counts camera/session or camera/share pairs with a successful segment delivery less than 30 seconds ago (most recent 4096); legacy is unknown (`null`). |
 | GET | `/v1/stats/errors` | DB | `stats.go`; process-local counters |
 | GET | `/v1/stats/performance` | DB | `stats.go`; process-local counters |
 | GET | `/v1/webrtc/ice` | Opt-in | `webrtc_ice.go`; `ZEROHOME_ENABLE_ICE_CONFIG=1`; does not mount WebRTC signaling |

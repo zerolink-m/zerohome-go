@@ -20,6 +20,7 @@ type stubCameraMotion struct {
 	stubSessions
 	accountRepository
 	paused        bool
+	active        *bool
 	reads, writes int
 	err           error
 }
@@ -31,9 +32,9 @@ func (s *stubCameraMotion) check(ctx context.Context, p store.Principal, id int6
 	return s.err
 }
 
-func (s *stubCameraMotion) ReadCameraMotionPaused(ctx context.Context, p store.Principal, id int64, token, ua string) (bool, error) {
+func (s *stubCameraMotion) ReadCameraMotionStatus(ctx context.Context, p store.Principal, id int64, token, ua string) (store.CameraMotionStatus, error) {
 	s.reads++
-	return s.paused, s.check(ctx, p, id, token, ua)
+	return store.CameraMotionStatus{Paused: s.paused, Active: s.active}, s.check(ctx, p, id, token, ua)
 }
 
 func (s *stubCameraMotion) SetCameraMotionPaused(ctx context.Context, p store.Principal, id int64, token, ua string, paused bool) error {
@@ -83,13 +84,29 @@ func TestCameraMotionControlIntent(t *testing.T) {
 		}
 		w := motionRequest(s, tc.method, motionBase+tc.action, "")
 		env := checkSessionItemEnvelope(t, w, 200, "000")
-		assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":5000000000,"motion_paused":%t}}`, tc.paused))
+		extra := ""
+		if tc.method == "GET" {
+			extra = `,"motion_active":null`
+		}
+		assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":5000000000,"motion_paused":%t%s}}`, tc.paused, extra))
 		if repo.paused != tc.paused || w.Header().Get("Cache-Control") != "private, no-store" {
 			t.Fatal(w.Body.String())
 		}
 	}
 	if repo.reads != 3 || repo.writes != 3 {
 		t.Fatal("unexpected store calls")
+	}
+}
+
+func TestCameraMotionControlAdminStatus(t *testing.T) {
+	s, repo := motionControlServer(t, true)
+	repo.p.Role = "admin"
+	for _, active := range []bool{false, true} {
+		repo.active = &active
+		repo.paused = active // Neither value can be inferred by inverting intent.
+		w := motionRequest(s, "GET", motionBase+"status", "")
+		env := checkSessionItemEnvelope(t, w, 200, "000")
+		assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":5000000000,"motion_paused":%t,"motion_active":%t}}`, active, active))
 	}
 }
 
@@ -147,7 +164,7 @@ func TestCameraMotionControlFailures(t *testing.T) {
 		repo.err = tc.err
 		for _, w := range []*httptest.ResponseRecorder{motionRequest(s, "GET", motionBase+"status", ""), motionRequest(s, "POST", motionBase+"stop", "")} {
 			checkSessionItemEnvelope(t, w, tc.status, tc.code)
-			if strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), "motion_paused") || w.Header().Get("Cache-Control") != "private, no-store" {
+			if strings.Contains(w.Body.String(), "SECRET") || strings.Contains(w.Body.String(), "motion_paused") || strings.Contains(w.Body.String(), "motion_active") || w.Header().Get("Cache-Control") != "private, no-store" {
 				t.Fatal(w.Body.String())
 			}
 		}

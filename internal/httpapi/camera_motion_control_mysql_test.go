@@ -15,6 +15,7 @@ import (
 
 type motionControlFixture struct {
 	db           *sql.DB
+	wantActive   string
 	exec         func(string, ...any)
 	owner, guest string
 	enable       func(bool)
@@ -58,7 +59,7 @@ func newMotionControlFixture(t *testing.T) *motionControlFixture {
 	exec(`CREATE TABLE camera_updates (camera_id INT NOT NULL)`)
 	exec(`CREATE TRIGGER count_camera_updates AFTER UPDATE ON cams FOR EACH ROW INSERT INTO camera_updates VALUES (NEW.id)`)
 
-	f := &motionControlFixture{db: db, exec: exec, owner: owner, guest: guest}
+	f := &motionControlFixture{wantActive: "null", db: db, exec: exec, owner: owner, guest: guest}
 	var h http.Handler
 	f.enable = func(enabled bool) {
 		t.Helper()
@@ -82,8 +83,12 @@ func newMotionControlFixture(t *testing.T) *motionControlFixture {
 		h.ServeHTTP(w, r)
 		env := checkSessionItemEnvelope(t, w, status, code)
 		if status == 200 {
-			assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":10,"motion_paused":%t}}`, paused))
-		} else if strings.Contains(w.Body.String(), "motion_paused") {
+			extra := ""
+			if action == "status" {
+				extra = `,"motion_active":` + f.wantActive
+			}
+			assertSessionItemJSON(t, env["data"], fmt.Sprintf(`{"cam":{"id":10,"motion_paused":%t%s}}`, paused, extra))
+		} else if strings.Contains(w.Body.String(), "motion_paused") || strings.Contains(w.Body.String(), "motion_active") || strings.Contains(w.Body.String(), "SECRET") {
 			t.Fatalf("%s disclosed intent on failure", action)
 		}
 		var ok bool
@@ -121,4 +126,36 @@ func TestCameraMotionControlMySQL(t *testing.T) {
 	for _, action := range actions {
 		request(action, owner, 401, "167", false, 2)
 	}
+}
+
+func TestCameraMotionControlActivityMySQL(t *testing.T) {
+	f := newMotionControlFixture(t)
+	f.enable(true)
+	status := func(want string, paused bool, writes int) {
+		t.Helper()
+		f.wantActive = want
+		f.request("status", f.owner, 200, "000", paused, writes)
+	}
+	f.exec("INSERT INTO assignments (`function`,resource_id,owner_node_id,holder,generation,updated_at,expires_at,motion_active) VALUES " + `
+ ('ingest',10,'SECRET-node','SECRET-holder',1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()+600,1),
+ ('motion',11,'SECRET-node','SECRET-holder',1,UNIX_TIMESTAMP(),UNIX_TIMESTAMP()+600,1)`)
+	status("null", false, 0)
+	f.exec(`UPDATE assignments SET resource_id=10 WHERE resource_id=11`)
+	status("true", false, 0)
+	f.request("status", f.guest, 404, "215", false, 0)
+	f.request("stop", f.owner, 200, "000", true, 1)
+	status("true", true, 1)
+	f.exec(`UPDATE assignments SET motion_active=0`)
+	status("false", true, 1)
+	f.request("start", f.owner, 200, "000", false, 2)
+	status("false", false, 2)
+	for _, invalid := range []string{"expires_at=UNIX_TIMESTAMP()", "expires_at=UNIX_TIMESTAMP()-1", "holder=NULL", "owner_node_id=''", "generation=0", "motion_active=2", "updated_at=UNIX_TIMESTAMP()+60", "`function`='Motion'"} {
+		f.exec("UPDATE assignments SET " + invalid + " WHERE `function`='motion'")
+		status("null", false, 2)
+		f.exec("UPDATE assignments SET `function`='motion', holder='SECRET-holder',owner_node_id='SECRET-node',generation=1, motion_active=1,updated_at=UNIX_TIMESTAMP(),expires_at=UNIX_TIMESTAMP()+600 WHERE `function`='motion'")
+	}
+	f.exec(`ALTER TABLE assignments DROP COLUMN motion_active`)
+	status("null", false, 2)
+	f.exec(`DROP TABLE assignments`)
+	status("null", false, 2)
 }

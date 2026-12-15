@@ -13,7 +13,7 @@ import (
 )
 
 type cameraMotionControlRepository interface {
-	ReadCameraMotionPaused(context.Context, store.Principal, int64, string, string) (bool, error)
+	ReadCameraMotionStatus(context.Context, store.Principal, int64, string, string) (store.CameraMotionStatus, error)
 	SetCameraMotionPaused(context.Context, store.Principal, int64, string, string, bool) error
 }
 
@@ -21,8 +21,7 @@ type cameraMotionControlRepository interface {
 // ZEROHOME_ENABLE_CAMERA_MOTION_CONTROL=1 enables GET /v1/cams/{id}/motion/status
 // and POST .../start (paused=false) or .../stop (paused=true). No body required.
 // All three return HTTP 200, code 000, data {"cam":{"id":42,"motion_paused":true}}
-// for a paused camera. This reports only the intent read or committed by the
-// transaction, never whether a detector is running.
+// for a paused camera. GET also includes motion_active (null if unknown).
 func (s *server) serveCameraMotionControl(w http.ResponseWriter, r *http.Request) bool {
 	repo, ok := s.sessions.(cameraMotionControlRepository)
 	if !ok || r.URL.EscapedPath() != r.URL.Path {
@@ -74,16 +73,20 @@ func (s *server) cameraMotionControl(r *http.Request, repo cameraMotionControlRe
 	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
 		return result, s.sessionError("269", "Request validation failed", itemField("path", "cam_id", object{"error": "expected a positive decimal integer", "type": "int"}))
 	}
-	var paused bool
+	cam := object{"id": id}
 	if action == "motion/status" {
-		paused, err = repo.ReadCameraMotionPaused(ctx, p, id, token, r.UserAgent())
+		var status store.CameraMotionStatus
+		status, err = repo.ReadCameraMotionStatus(ctx, p, id, token, r.UserAgent())
+		cam["motion_paused"] = status.Paused
+		cam["motion_active"] = status.Active
 	} else {
-		paused = action == "motion/stop"
+		paused := action == "motion/stop"
+		cam["motion_paused"] = paused
 		err = repo.SetCameraMotionPaused(ctx, p, id, token, r.UserAgent(), paused)
 	}
 	switch {
 	case err == nil:
-		return cursedapi.Result{Code: "SUCCESS", Data: object{"cam": object{"id": id, "motion_paused": paused}}}, nil
+		return cursedapi.Result{Code: "SUCCESS", Data: object{"cam": cam}}, nil
 	case errors.Is(err, store.ErrTokenInvalid):
 		return result, s.sessionError("167", "Токен невалиден или отозван", nil)
 	case errors.Is(err, store.ErrMotionCameraIneligible):

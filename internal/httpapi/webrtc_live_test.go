@@ -229,7 +229,7 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 			}
 			if cause != "generation before answer" {
 				// Compare the wire representation, not int64 counters with decoded float64 values.
-				payload, err := json.Marshal(stats.streams())
+				payload, err := json.Marshal(stats.streams(0))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -237,7 +237,7 @@ func TestWebRTCLiveLoopback(t *testing.T) {
 				if err := json.Unmarshal(payload, &streams); err != nil {
 					t.Fatal(err)
 				}
-				assertSessionItemJSON(t, streams, `{"active_streams":{"hls":null,"webrtc":1,"legacy":null,"fmp4":0,"total":1},"total_clients":1}`)
+				assertSessionItemJSON(t, streams, `{"active_streams":{"hls":0,"webrtc":1,"legacy":null,"fmp4":0,"total":1},"total_clients":1}`)
 			}
 			switch cause {
 			case "lease":
