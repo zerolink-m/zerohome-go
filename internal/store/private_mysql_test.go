@@ -48,6 +48,7 @@ func TestPrivateMySQL(t *testing.T) {
 		{"switch_read", testSwitchReadsMySQL},
 		{"notification_delivery", testNotificationDeliveryMySQL},
 		{"session_cleanup", testSessionCleanupMySQL},
+		{"notification_cleanup", testNotificationCleanupMySQL},
 		{"tuya_events", testTuyaEventsMySQL},
 		{"tuya_local_refresh", testTuyaLocalRefreshMySQL},
 		{"tuya_sync_events", testTuyaSyncEventsMySQL},

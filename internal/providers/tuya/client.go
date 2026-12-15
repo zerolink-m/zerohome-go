@@ -163,7 +163,7 @@ func (c *Client) Do(ctx context.Context, method, path string, query map[string]a
 
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	return c.request(ctx, Request{Method: method, Path: path, Query: query, Body: payload})
+	return c.request(ctx, Request{Method: method, Path: path, Query: query, Body: payload}, true)
 }
 
 func (c *Client) lockToken(ctx context.Context) error {
@@ -222,7 +222,7 @@ func (c *Client) fetchToken(ctx context.Context, refresh string) (*cloudToken, e
 	} else {
 		input.Path += "/" + url.PathEscape(refresh)
 	}
-	result, err := c.request(ctx, input)
+	result, err := c.request(ctx, input, true)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +247,7 @@ func (c *Client) fetchToken(ctx context.Context, refresh string) (*cloudToken, e
 	return &cloudToken{access: data.Access, refresh: data.Refresh, expires: time.Now().Add(time.Duration(seconds * float64(time.Second)))}, nil
 }
 
-func (c *Client) request(ctx context.Context, input Request) (json.RawMessage, error) {
+func (c *Client) request(ctx context.Context, input Request, allowRetry bool) (json.RawMessage, error) {
 	input.AccessID, input.AccessSecret, input.Language = c.accessID, c.secret, c.language
 	replaced := false
 	for attempt := 1; ; attempt++ {
@@ -287,7 +287,7 @@ func (c *Client) request(ctx context.Context, input Request) (json.RawMessage, e
 					if invalidateErr := c.invalidateToken(ctx, used); invalidateErr != nil {
 						return nil, invalidateErr
 					}
-					if !replaced {
+					if allowRetry && !replaced {
 						replaced = true
 						continue
 					}
@@ -296,7 +296,7 @@ func (c *Client) request(ctx context.Context, input Request) (json.RawMessage, e
 				retry = true
 			}
 		}
-		if !retry || attempt >= maxAttempts {
+		if !allowRetry || !retry || attempt >= maxAttempts {
 			return nil, err
 		}
 		delay := (500 * time.Millisecond) << (attempt - 1)

@@ -21,6 +21,7 @@ var (
 	catalogID            = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,255}$`)
 	ErrIncompleteCatalog = errors.New("tuya: incomplete device catalog")
 	ErrIncompleteStatus  = errors.New("tuya: incomplete switch status")
+	ErrCommandRejected   = errors.New("tuya: cloud declined switch command")
 )
 
 // Device is a summary, deliberately excluding local keys and network details.
@@ -132,6 +133,41 @@ type SwitchDevice struct {
 	On                 *bool
 	SpecificationError error
 	StatusError        error
+}
+
+// SetSwitchChannel sends one absolute boolean command. The caller must authorize
+// the device and channel against trusted inventory for this connection, not
+// construct device from user input. A nil error confirms cloud acceptance only;
+// it does not change observed state. Reconcile ambiguous failures before retrying.
+func (c *Client) SetSwitchChannel(ctx context.Context, device SwitchDevice, code string, on bool) error {
+	if !catalogID.MatchString(device.ID) || (device.Category != "kg" && device.Category != "cz") ||
+		device.SpecificationError != nil || len(device.Channels) > maxSwitchChannels || !ValidSwitchChannel(code) {
+		return ErrInvalidRequest
+	}
+	for _, channel := range device.Channels {
+		if channel.Code != code {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+		result, err := c.request(ctx, Request{
+			Method: http.MethodPost,
+			Path:   "/v1.0/devices/" + device.ID + "/commands",
+			Body:   Object{{"commands", []any{Object{{"code", code}, {"value", on}}}}},
+		}, false)
+		if err != nil {
+			return err
+		}
+		switch string(result) {
+		case "true":
+			return nil
+		case "false":
+			return ErrCommandRejected
+		default:
+			return ErrInvalidResponse
+		}
+	}
+	return ErrInvalidRequest
 }
 
 // DiscoverSwitches only reads details for supported devices from a complete
