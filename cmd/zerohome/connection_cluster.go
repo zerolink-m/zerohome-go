@@ -48,7 +48,7 @@ func connectionClusterConfig(env []string) (*connectionCluster, error) {
 				incompatible = true
 			}
 			values[name] = value
-		case tuyaSyncEnv, telegramEnv, "ZEROHOME_ENABLE_SESSION_CLEANUP", cameraMotionControlEnv, "ZEROHOME_ENABLE_ICE_CONFIG":
+		case tuyaSyncEnv, telegramEnv, "ZEROHOME_ENABLE_SESSION_CLEANUP", notifyCleanupEnv, cameraMotionControlEnv, "ZEROHOME_ENABLE_ICE_CONFIG":
 			if value != "" && value != "0" {
 				incompatible = true
 			}

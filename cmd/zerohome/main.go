@@ -402,8 +402,12 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 	}
 	return runReadyService(ctx, db, photos, factory, func(ctx context.Context) error {
 		if sessionCleanupRequested(os.Getenv("ZEROHOME_ENABLE_SESSION_CLEANUP"), db, staging) {
-			stopCleanup := startSessionCleanup(ctx, time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
+			stopCleanup := startCleanup(ctx, "session", time.Hour, store.Store{DB: db}.CleanupExpiredSessions)
 			defer stopCleanup()
+		}
+		if db != nil && staging == nil && pipe == nil && notifyCleanupRequested(env) {
+			stopRetention := startCleanup(ctx, "notification job", time.Hour, store.Store{DB: db}.CleanupNotificationJobs)
+			defer stopRetention()
 		}
 		if staging == nil && pipe == nil {
 			srv.Handler = ordinaryReadiness(ctx, handler, db, poll)

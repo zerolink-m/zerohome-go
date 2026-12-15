@@ -18,13 +18,13 @@ func TestSessionCleanupRequested(t *testing.T) {
 	}
 }
 
-func TestSessionCleanupRetryAndShutdown(t *testing.T) {
+func TestCleanupRetryAndShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan struct{})
 	calls := 0
 	var stopped bool
-	stop := startSessionCleanup(ctx, time.Millisecond, func(attempt context.Context, now time.Time) error {
+	stop := startCleanup(ctx, "notification job", time.Millisecond, func(attempt context.Context, now time.Time) error {
 		calls++
 		if _, ok := attempt.Deadline(); !ok || now.IsZero() {
 			t.Error("missing attempt timeout or timestamp")
@@ -50,12 +50,25 @@ func TestSessionCleanupRetryAndShutdown(t *testing.T) {
 	}
 }
 
-func TestSessionCleanupAlreadyCanceled(t *testing.T) {
+func TestCleanupAlreadyCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	stop := startSessionCleanup(ctx, time.Hour, func(context.Context, time.Time) error {
+	stop := startCleanup(ctx, "notification job", time.Hour, func(context.Context, time.Time) error {
 		t.Error("ran cleanup after cancellation")
 		return nil
 	})
 	stop()
+}
+
+func TestNotifyCleanupRequested(t *testing.T) {
+	for _, flag := range []string{"", "0", "true", " 1", "1"} {
+		if notifyCleanupRequested([]string{notifyCleanupEnv + "=" + flag}) != (flag == "1") {
+			t.Fatalf("flag %q", flag)
+		}
+	}
+	for _, conflict := range []string{"ZEROHOME_NODE_ID=x", "ZEROHOME_CLUSTER_ENABLED=1", stagingCLIEnableEnv + "=1", "ZEROHOME_MEDIA_WORKER=isolated-v1", connectionDeleteEnv + "=1"} {
+		if notifyCleanupRequested([]string{notifyCleanupEnv + "=1", conflict}) {
+			t.Fatal(conflict)
+		}
+	}
 }

@@ -48,7 +48,7 @@ func TestConnectionClusterConfig(t *testing.T) {
 	for _, bindings := range []string{"", "1", "1:2,1:3", "0:1", "1:-2", "01:2", "1:2,", "1:2:3", "1:9223372036854775808"} {
 		reject(append(base[:len(base)-1:len(base)-1], clusterBindingsEnv+"="+bindings))
 	}
-	for _, conflict := range []string{tuyaSyncEnv + "=standalone-v1", telegramEnv + "=standalone-v1", stagingCLIEnableEnv + "=1", stagingClusterEnableEnv + "=1", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_ENABLE_SESSION_CLEANUP=1", motionRootEnv + "=/tmp", recordingRootEnv + "=/tmp", cameraMotionControlEnv + "=1", connectionDeleteEnv + "=1", switchDeleteEnv + "=1", "ZEROHOME_CLUSTER_ENABLED=1", "ZEROHOME_TUYA_HOST=synthetic-private"} {
+	for _, conflict := range []string{tuyaSyncEnv + "=standalone-v1", telegramEnv + "=standalone-v1", stagingCLIEnableEnv + "=1", stagingClusterEnableEnv + "=1", "ZEROHOME_MEDIA_WORKER=isolated-v1", "ZEROHOME_ENABLE_SESSION_CLEANUP=1", notifyCleanupEnv + "=1", motionRootEnv + "=/tmp", recordingRootEnv + "=/tmp", cameraMotionControlEnv + "=1", connectionDeleteEnv + "=1", switchDeleteEnv + "=1", "ZEROHOME_CLUSTER_ENABLED=1", "ZEROHOME_TUYA_HOST=synthetic-private"} {
 		reject(append(base, conflict))
 	}
 	cfg, err := connectionClusterConfig(base)
