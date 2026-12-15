@@ -111,6 +111,6 @@ func startStagingCLI(config *stagingCLIConfig) (stagingCLIRuntime, error) {
 	return stagingCLIPipe{pipe}, nil
 }
 
-func (p stagingCLIPipe) newHandler(version string, repo store.Store, auth httpapi.AuthConfig, media httpapi.MediaConfig) (http.Handler, error) {
+func (p stagingCLIPipe) newHandler(_ context.Context, version string, repo store.Store, auth httpapi.AuthConfig, media httpapi.MediaConfig) (http.Handler, error) {
 	return httpapi.NewWithAccountsAndCLIMediaPipe(version, repo, auth, media, p.CLIMediaPipe)
 }

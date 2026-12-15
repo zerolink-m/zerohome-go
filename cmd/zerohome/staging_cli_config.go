@@ -27,7 +27,7 @@ type stagingCLIRuntime interface {
 	Done() <-chan struct{}
 	Err() error
 	Close()
-	newHandler(string, store.Store, httpapi.AuthConfig, httpapi.MediaConfig) (http.Handler, error)
+	newHandler(context.Context, string, store.Store, httpapi.AuthConfig, httpapi.MediaConfig) (http.Handler, error)
 }
 
 func loadStagingCLIConfig(host, port, dsn string) (*stagingCLIConfig, error) {

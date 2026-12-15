@@ -36,13 +36,14 @@ func ParseStandaloneAllowlist(raw string) ([]StandaloneCamera, error) {
 		}
 		list = append(list, StandaloneCamera{id, uid})
 	}
-	if !validStandaloneList(list) {
+	if !ValidStandaloneList(list) {
 		return nil, ErrStandaloneAllowlist
 	}
 	return list, nil
 }
 
-func validStandaloneList(list []StandaloneCamera) bool {
+// ValidStandaloneList checks operator bindings before descriptor adoption.
+func ValidStandaloneList(list []StandaloneCamera) bool {
 	if len(list) == 0 || len(list) > MaxStandaloneCameras {
 		return false
 	}
@@ -59,7 +60,24 @@ func validStandaloneList(list []StandaloneCamera) bool {
 // ResolveStandaloneSources resolves the entire trusted operator list or none.
 // Returned sources are for in-process use only; never log them.
 func (s Store) ResolveStandaloneSources(ctx context.Context, list []StandaloneCamera) (map[int64]CameraStreamSource, error) {
-	if !validStandaloneList(list) {
+	return s.resolveStandaloneSources(ctx, list, nil)
+}
+
+// ReadStandaloneSource checks viewer visibility and the operator grant in one
+// snapshot. A viewer (including an admin) cannot override an owner binding.
+func (s Store) ReadStandaloneSource(ctx context.Context, viewer Principal, camera StandaloneCamera) (CameraStreamSource, error) {
+	if viewer.UserID <= 0 {
+		return CameraStreamSource{}, ErrForbidden
+	}
+	sources, err := s.resolveStandaloneSources(ctx, []StandaloneCamera{camera}, &viewer)
+	if err != nil {
+		return CameraStreamSource{}, ErrCameraNotFound
+	}
+	return sources[camera.CameraID], nil
+}
+
+func (s Store) resolveStandaloneSources(ctx context.Context, list []StandaloneCamera, viewer *Principal) (map[int64]CameraStreamSource, error) {
+	if !ValidStandaloneList(list) {
 		return nil, ErrStandaloneAllowlist
 	}
 	if s.DB == nil {
@@ -79,14 +97,19 @@ func (s Store) ResolveStandaloneSources(ctx context.Context, list []StandaloneCa
 	if err := tx.QueryRowContext(ctx, mode).Scan(&total, &standalone); err != nil || total != 1 || standalone != 1 {
 		return nil, ErrStandaloneSource
 	}
-	const query = `SELECT address, port, path, username, password FROM cams
- WHERE id = ? AND owner = ? AND enabled = 1 AND connection_resource_id IS NULL
- AND CAST(protocol AS BINARY) = 'rtsp'
- AND OCTET_LENGTH(address) + OCTET_LENGTH(path) + OCTET_LENGTH(username) + OCTET_LENGTH(password) <= 16384`
+	where := " FROM cams AS cam WHERE TRUE"
+	var args []any
+	if viewer != nil {
+		where, args = cameraVisibility(*viewer)
+	}
+	query := `SELECT cam.address, cam.port, cam.path, cam.username, cam.password` + where + `
+ AND cam.id = ? AND cam.owner = ? AND cam.enabled = 1 AND cam.connection_resource_id IS NULL
+ AND CAST(cam.protocol AS BINARY) = 'rtsp'
+ AND OCTET_LENGTH(cam.address) + OCTET_LENGTH(cam.path) + OCTET_LENGTH(cam.username) + OCTET_LENGTH(cam.password) <= 16384`
 	sources := make(map[int64]CameraStreamSource, len(list))
 	for _, c := range list {
 		var src CameraStreamSource
-		err := tx.QueryRowContext(ctx, query, c.CameraID, c.OwnerID).Scan(&src.Address, &src.Port, &src.Path, &src.Username, &src.Password)
+		err := tx.QueryRowContext(ctx, query, append(args, c.CameraID, c.OwnerID)...).Scan(&src.Address, &src.Port, &src.Path, &src.Username, &src.Password)
 		if err != nil || !usableStandaloneSource(c.CameraID, src) {
 			return nil, ErrStandaloneSource
 		}
