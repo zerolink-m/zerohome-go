@@ -96,6 +96,7 @@ type server struct {
 	webRTCSource               WebRTCSource
 	recordingRoot              string
 	recordingReaders           *RecordingReaders
+	retentionPreview           *retentionPreviewHandler
 	recordingFileLimit         pointLimiter
 	recordingSnapshotLimit     pointLimiter
 	recordingSnapshotSlots     chan struct{}
@@ -157,6 +158,13 @@ func NewWithAccountsAndMedia(version string, repo SessionRepository, config Auth
 	if err != nil {
 		return nil, err
 	}
+	if cfg := media.RetentionPreview; cfg != nil {
+		preview, ok := repo.(retentionPreviewRepository)
+		if !ok || s.recordingReaders == nil || cfg.MaxAge <= 0 || cfg.External == nil {
+			return nil, fmt.Errorf("recording retention preview requires repository, root, positive age and external activity source")
+		}
+		s.retentionPreview = &retentionPreviewHandler{repo: preview, maxAge: cfg.MaxAge, source: s.recordingReaders.ActivitySource(cfg.External)}
+	}
 	// Staging and isolated media constructors must not inherit ordinary motion opt-ins.
 	s.enableCameraMotionControl = media.EnableCameraMotionControl
 	s.allowQuiescentMotionEventDelete = media.AllowQuiescentMotionEventDelete
@@ -166,6 +174,9 @@ func NewWithAccountsAndMedia(version string, repo SessionRepository, config Auth
 }
 
 func newServerWithAccountsAndMedia(version string, repo SessionRepository, config AuthConfig, media MediaConfig) (*server, error) {
+	if media.RetentionPreview != nil {
+		return nil, fmt.Errorf("recording retention preview requires ordinary mode")
+	}
 	if media.EnableCameraMotionControl {
 		return nil, fmt.Errorf("camera motion control requires ordinary mode")
 	}
@@ -385,6 +396,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.serveSessionItems(w, r) || s.serveSessions(w, r) ||
 			s.serveRuntimePatch(w, r) || s.serveRuntimeRead(w, r) || s.serveNodePatch(w, r) || s.serveNodeRead(w, r) ||
 			s.enableCameraMotionControl && s.serveCameraMotionControl(w, r) ||
+			s.retentionPreview != nil && s.serveRetentionPreview(w, r) ||
 			s.allowQuiescentMotionEventDelete && s.serveMotionEventDelete(w, r) ||
 			s.serveMotionPhoto(w, r) || s.serveMotionRead(w, r) || s.serveRecordingSnapshot(w, r) || s.serveRecordingFile(w, r) || s.serveRecordingRead(w, r) || s.serveCameraSnapshot(w, r) || s.serveCameraStream(w, r) || s.serveUfanetHLSFixture(w, r, s.fixtureUfanetHLS) || s.serveLocalHLS(w, r) || s.serveWebRTCWS(w, r, s.webRTCSource) ||
 			s.servePTZFixture(w, r, s.fixturePTZ) || s.serveTuyaFixture(w, r, s.fixtureTuya) || s.serveCameraCreate(w, r) || s.serveCameraPatch(w, r) ||
