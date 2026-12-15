@@ -1,4 +1,4 @@
-// Package local reads a known Tuya 3.3 outlet through a caller-authorized,
+// Package local reads and controls a known Tuya 3.3 outlet through a caller-authorized,
 // single-device exchange. It has no network or device discovery implementation.
 package local
 
@@ -14,11 +14,12 @@ import (
 )
 
 var (
-	ErrMetadata  = errors.New("tuya local: invalid device metadata")
-	ErrVersion   = errors.New("tuya local: unsupported protocol version")
-	ErrScope     = errors.New("tuya local: missing or mismatched transport")
-	ErrTransport = errors.New("tuya local: status exchange failed")
-	ErrStatus    = errors.New("tuya local: invalid status response")
+	ErrMetadata    = errors.New("tuya local: invalid device metadata")
+	ErrVersion     = errors.New("tuya local: unsupported protocol version")
+	ErrScope       = errors.New("tuya local: missing or mismatched transport")
+	ErrTransport   = errors.New("tuya local: status exchange failed")
+	ErrStatus      = errors.New("tuya local: invalid status response")
+	ErrUnconfirmed = errors.New("tuya local: write unconfirmed")
 )
 
 type Metadata struct {
@@ -31,6 +32,7 @@ type Metadata struct {
 // Transport must be independently scoped to the authorized device, not built
 // from untrusted metadata. Exchange must honor ctx and return one complete
 // response (at most MaxFrameSize bytes) from a fresh, nonpersistent exchange.
+// It must never replay a control request or serve a cached status response.
 // Tuya 3.3's CRC detects corruption, not peer impersonation.
 type Transport struct {
 	DeviceID string
@@ -38,21 +40,28 @@ type Transport struct {
 	Exchange func(ctx context.Context, query []byte) ([]byte, error)
 }
 
-// ReadStatus returns only explicitly selected boolean DPS channels. With no
-// selection it reads DPS 1, matching the Python OutletDevice status path.
-// A missing or non-boolean requested channel fails the entire reading.
-func ReadStatus(ctx context.Context, m Metadata, transport Transport, channels ...uint8) (map[uint8]bool, error) {
+func validateScope(m Metadata, transport Transport) error {
 	if m.Version != "" && m.Version != "3.3" {
-		return nil, ErrVersion
+		return ErrVersion
 	}
 	ip, err := netip.ParseAddr(m.IP)
 	if err != nil || ip.Zone() != "" || !ip.Unmap().IsGlobalUnicast() || len(m.LocalKey) != 16 ||
 		len(m.DeviceID) == 0 || len(m.DeviceID) > 64 ||
 		strings.IndexFunc(m.DeviceID, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
-		return nil, ErrMetadata
+		return ErrMetadata
 	}
 	if transport.Exchange == nil || transport.IP != ip || transport.DeviceID != m.DeviceID {
-		return nil, ErrScope
+		return ErrScope
+	}
+	return nil
+}
+
+// ReadStatus returns only explicitly selected boolean DPS channels. With no
+// selection it reads DPS 1, matching the Python OutletDevice status path.
+// A missing or non-boolean requested channel fails the entire reading.
+func ReadStatus(ctx context.Context, m Metadata, transport Transport, channels ...uint8) (map[uint8]bool, error) {
+	if err := validateScope(m, transport); err != nil {
+		return nil, err
 	}
 	if len(channels) == 0 {
 		channels = []uint8{1}
@@ -78,10 +87,14 @@ func ReadStatus(ctx context.Context, m Metadata, transport Transport, channels .
 	if err != nil {
 		return nil, ErrTransport
 	}
-	plain, ok := statusPayload(block, frame)
+	plain, ok := responsePayload(block, frame, dpQuery)
 	if !ok {
 		return nil, ErrStatus
 	}
+	return parseStatus(plain, selected)
+}
+
+func parseStatus(plain []byte, selected map[uint8]bool) (map[uint8]bool, error) {
 	var status struct {
 		DPS   map[string]json.RawMessage `json:"dps"`
 		Error json.RawMessage            `json:"Error"`
