@@ -4,6 +4,6 @@ package main
 
 import "errors"
 
-func startMediaWorker(int64) (stagingCLIRuntime, error) {
+func startMediaWorker(*workerConfig) (stagingCLIRuntime, error) {
 	return nil, errors.New("media worker requires Linux")
 }

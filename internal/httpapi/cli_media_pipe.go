@@ -129,72 +129,106 @@ func NewWithAccountsAndMediaWorker(version string, repo SessionRepository, confi
 }
 
 func adoptCLIMediaPipe() (*os.File, error) {
-	fdFlags, err := unix.FcntlInt(cliMediaFD, unix.F_GETFD, 0)
-	if err != nil || fdFlags&unix.FD_CLOEXEC != 0 {
-		return nil, errCLIMediaFD
-	}
-	flags, err := unix.FcntlInt(cliMediaFD, unix.F_GETFL, 0)
-	if err != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY {
-		return nil, errCLIMediaFD
-	}
-	var stat unix.Stat_t
-	if err := unix.Fstat(cliMediaFD, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFIFO {
-		return nil, errCLIMediaFD
-	}
-	// An inherited writer alias on stdio could mask worker EOF.
-	for fd := 0; fd < cliMediaFD; fd++ {
-		var other unix.Stat_t
-		if err := unix.Fstat(fd, &other); err != nil || (stat.Dev == other.Dev && stat.Ino == other.Ino) {
-			return nil, errCLIMediaFD
-		}
-	}
-	link, err := os.Readlink("/proc/self/fd/3")
-	if err != nil || !strings.HasPrefix(link, "pipe:[") || !strings.HasSuffix(link, "]") {
-		return nil, errCLIMediaFD
-	}
-	// Use a non-pollable directory FD so the audit itself creates no Go
-	// poller descriptors. Its own entry is visible during enumeration.
-	dirFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	files, err := adoptMediaPipes(1)
 	if err != nil {
 		return nil, errCLIMediaFD
 	}
-	dir := os.NewFile(uintptr(dirFD), "descriptor audit")
-	defer dir.Close()
-	// Descriptors marked close-on-exec could not have survived the exec.
-	// Go can open such descriptors itself before main (e.g. cgroup or poller).
-	// Bound the audit and fail closed if the descriptor table is unexpected.
-	const auditLimit = 32
-	names, err := dir.Readdirnames(auditLimit)
-	if err != nil || len(names) == auditLimit {
-		return nil, errCLIMediaFD
+	return files[0], nil
+}
+
+var errMediaFDs = errors.New("expected only distinct inherited anonymous media read pipes starting at fd 3")
+
+// Audit the complete table before changing flags or registering any pipe
+// with Go's poller. Even the directory scan uses only raw descriptors.
+func auditMediaPipes(end int) error {
+	type identity struct{ dev, ino uint64 }
+	seen := make(map[identity]bool)
+	for fd := 0; fd < end; fd++ {
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil {
+			return errMediaFDs
+		}
+		key := identity{uint64(st.Dev), st.Ino}
+		if fd >= cliMediaFD {
+			if seen[key] || st.Mode&unix.S_IFMT != unix.S_IFIFO {
+				return errMediaFDs
+			}
+			flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+			if err != nil || flags&unix.FD_CLOEXEC != 0 {
+				return errMediaFDs
+			}
+			flags, err = unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+			if err != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY {
+				return errMediaFDs
+			}
+			link, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+			if err != nil || link != "pipe:["+strconv.FormatUint(st.Ino, 10)+"]" {
+				return errMediaFDs
+			}
+		}
+		seen[key] = true
+	}
+	dir, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return errMediaFDs
+	}
+	defer unix.Close(dir)
+	var buf [4096]byte
+	n, err := unix.ReadDirent(dir, buf[:])
+	if err != nil || n == 0 {
+		return errMediaFDs
+	}
+	_, _, names := unix.ParseDirent(buf[:n], -1, nil)
+	if n, err := unix.ReadDirent(dir, buf[:]); err != nil || n != 0 || len(names) >= 32 {
+		return errMediaFDs
 	}
 	for _, name := range names {
-		n, err := strconv.Atoi(name)
+		fd, err := strconv.Atoi(name)
 		if err != nil {
-			return nil, errCLIMediaFD
+			return errMediaFDs
 		}
-		if n <= cliMediaFD || n == dirFD {
+		if fd < end || fd == dir {
 			continue
 		}
-		flags, err := unix.FcntlInt(uintptr(n), unix.F_GETFD, 0)
+		// Runtime-owned descriptors cannot have survived exec.
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 		if err != nil || flags&unix.FD_CLOEXEC == 0 {
-			return nil, errCLIMediaFD
+			return errMediaFDs
 		}
 	}
-	if _, err := unix.FcntlInt(cliMediaFD, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-		return nil, errCLIMediaFD
+	return nil
+}
+
+func adoptMediaPipes(count int) ([]*os.File, error) {
+	end := cliMediaFD + count
+	if err := auditMediaPipes(end); err != nil {
+		return nil, err
 	}
-	// os.NewFile registers an inherited descriptor only if it is nonblocking.
-	if err := unix.SetNonblock(cliMediaFD, true); err != nil {
-		_ = unix.Close(cliMediaFD)
-		return nil, errCLIMediaFD
+	files := make([]*os.File, 0, count)
+	// After successful audit we own the entire set, including any raw tail.
+	success := false
+	defer func() {
+		if !success {
+			for _, f := range files {
+				_ = f.Close()
+			}
+			for fd := cliMediaFD + len(files); fd < end; fd++ {
+				_ = unix.Close(fd)
+			}
+		}
+	}()
+	for fd := cliMediaFD; fd < end; fd++ {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil || unix.SetNonblock(fd, true) != nil {
+			return nil, errMediaFDs
+		}
+		f := os.NewFile(uintptr(fd), "CLI media pipe")
+		files = append(files, f)
+		if f.SetReadDeadline(time.Time{}) != nil {
+			return nil, errMediaFDs
+		}
 	}
-	pipe := os.NewFile(cliMediaFD, "CLI media pipe")
-	if err := pipe.SetReadDeadline(time.Time{}); err != nil {
-		_ = pipe.Close()
-		return nil, errCLIMediaFD
-	}
-	return pipe, nil
+	success = true
+	return files, nil
 }
 
 func receiveCLIMediaPipe(parent context.Context, id int64, pipe cliReadPipe, opts stagingpipe.ReceiveOptions) *CLIMediaPipe {

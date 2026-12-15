@@ -7,17 +7,32 @@ import (
 	"strings"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/zerolink-m/zerohome-go/internal/store"
 )
 
-// isolated-v1 is an operator assertion, not a sandbox. Only a trusted
-// supervisor with a private anonymous pipe and an independently confined,
-// single-source worker may enable it. Never take worker settings from HTTP.
-func mediaWorkerCamera(env []string) (int64, error) {
-	var mode, camera, dsn string
+type workerConfig struct {
+	single  int64
+	cameras []store.StandaloneCamera
+}
+
+// Both modes require a trusted supervisor and a separate, confined worker
+// per pipe. Neither the mode nor the source digest establishes isolation.
+func mediaWorkerConfig(env []string) (*workerConfig, error) {
+	var mode, camera, raw, dsn string
+	var hasList, unsupported bool
 	var requested, incompatible bool
 	for _, entry := range env {
 		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "ZEROHOME_") {
+			switch key {
+			case "ZEROHOME_MEDIA_WORKER", "ZEROHOME_MEDIA_ALLOWLIST", "ZEROHOME_MYSQL_DSN", "ZEROHOME_APP_VERSION", "ZEROHOME_LEGACY_SESSION_SECRET", "ZEROHOME_LEGACY_SESSION_ALGORITHM":
+			default:
+				unsupported = true
+			}
+		}
 		switch key {
+		case "ZEROHOME_MEDIA_ALLOWLIST":
+			raw, hasList, requested = value, true, true
 		case "ZEROHOME_MEDIA_WORKER":
 			mode = value
 			requested = true
@@ -40,24 +55,37 @@ func mediaWorkerCamera(env []string) (int64, error) {
 			incompatible = incompatible || value != ""
 		default:
 			if strings.HasPrefix(key, "ZEROHOME_MEDIA_") {
-				return 0, errors.New("unsupported media worker setting")
+				return nil, errors.New("unsupported media worker setting")
 			}
 			incompatible = incompatible || strings.HasPrefix(key, "ZEROHOME_STAGING_")
 		}
 	}
 	if !requested {
-		return 0, nil
+		return nil, nil
 	}
-	id, err := strconv.ParseInt(camera, 10, 64)
-	if mode != "isolated-v1" || err != nil || id <= 0 || strconv.FormatInt(id, 10) != camera {
-		return 0, errors.New("media requires ZEROHOME_MEDIA_WORKER=isolated-v1 and a positive decimal ZEROHOME_MEDIA_CAMERA_ID")
+	result := new(workerConfig)
+	if mode == "isolated-multi-v1" {
+		if unsupported || !hasList {
+			return nil, errors.New("multi-camera media requires only an operator allowlist and ordinary database settings")
+		}
+		list, err := store.ParseStandaloneAllowlist(raw)
+		if err != nil {
+			return nil, err
+		}
+		result.cameras = list
+	} else {
+		id, err := strconv.ParseInt(camera, 10, 64)
+		if hasList || mode != "isolated-v1" || err != nil || id <= 0 || strconv.FormatInt(id, 10) != camera {
+			return nil, errors.New("media requires ZEROHOME_MEDIA_WORKER=isolated-v1 and a positive decimal ZEROHOME_MEDIA_CAMERA_ID")
+		}
+		result.single = id
 	}
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil || cfg.Net != "unix" || !filepath.IsAbs(cfg.Addr) || cfg.DBName == "" {
-		return 0, errors.New("media worker requires a Unix socket ZEROHOME_MYSQL_DSN with a database")
+		return nil, errors.New("media worker requires a Unix socket ZEROHOME_MYSQL_DSN with a database")
 	}
 	if incompatible || motionS3Configured(env) {
-		return 0, errors.New("media worker requires loopback, numeric port and no staging or conflicting opt-ins")
+		return nil, errors.New("media worker requires loopback, numeric port and no staging or conflicting opt-ins")
 	}
-	return id, nil
+	return result, nil
 }

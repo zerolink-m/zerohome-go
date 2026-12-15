@@ -546,11 +546,11 @@ func mediaFixtureDB(t *testing.T, binary, dir string) string {
 }
 
 func mediaHandlerChild(t *testing.T, mode string) {
-	id, err := mediaWorkerCamera(os.Environ())
+	worker, err := mediaWorkerConfig(os.Environ())
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipe, err := startMediaWorker(id)
+	pipe, err := startMediaWorker(worker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func mediaHandlerChild(t *testing.T, mode string) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO sessions VALUES (1,7,'fixture-UA','127.0.0.1',1,UNIX_TIMESTAMP(),1,1,SHA2(?,256))`, token); err != nil {
 		t.Fatal(err)
 	}
-	h, err := pipe.newHandler("", store.Store{DB: db}, httpapi.AuthConfig{}, httpapi.MediaConfig{})
+	h, err := pipe.newHandler(ctx, "", store.Store{DB: db}, httpapi.AuthConfig{}, httpapi.MediaConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}

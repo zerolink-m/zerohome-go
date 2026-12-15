@@ -142,7 +142,7 @@ func configureDatabase(parent context.Context, version, dsn string, staging *sta
 	repo := store.Store{DB: db, RecordingRoot: media.RecordingRoot}
 	var handler http.Handler
 	if pipe != nil {
-		handler, err = pipe.newHandler(version, repo, config, media)
+		handler, err = pipe.newHandler(ctx, version, repo, config, media)
 	} else {
 		handler, err = httpapi.NewWithAccountsAndMedia(version, ordinaryRepository(repo, cloud), config, media)
 	}
@@ -275,12 +275,12 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 	if _, err := tuyaSyncRequested(env, os.Getenv("ZEROHOME_MYSQL_DSN"), false); err != nil {
 		return err
 	}
-	workerID, err := mediaWorkerCamera(env)
+	worker, err := mediaWorkerConfig(env)
 	if err != nil {
 		return err
 	}
 	stagingRequested := stagingClusterRequested(env) || os.Getenv(stagingCLIEnableEnv) == "1"
-	if factory != nil && (workerID != 0 || stagingRequested) {
+	if factory != nil && (worker != nil || stagingRequested) {
 		return errors.New("notifications require ordinary mode")
 	}
 	if factory != nil && os.Getenv("ZEROHOME_MYSQL_DSN") == "" {
@@ -308,9 +308,9 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 	var pipe stagingCLIRuntime
 	var pipeDone <-chan struct{}
 	errCLIPipeStopped := errStagingCLIPipeStopped
-	if workerID != 0 {
+	if worker != nil {
 		errCLIPipeStopped = errors.New("media worker pipe stopped unexpectedly")
-		pipe, err = startMediaWorker(workerID)
+		pipe, err = startMediaWorker(worker)
 	} else if staging != nil {
 		// Audit readiness output and adopt the media input before Go initializes
 		// its network poller and before any DB or HTTP activity.
@@ -350,6 +350,13 @@ func runWithNotifications(factory notificationFactory, poll *queueReadiness) err
 		return err
 	}
 	defer closeService()
+	if worker != nil && worker.cameras != nil {
+		// Join database monitors before closing their pool, even on listen failure.
+		defer pipe.Close()
+		if err := pipe.WaitReady(startupCtx); err != nil {
+			return errCLIPipeStopped
+		}
+	}
 	if host == "" {
 		host = "127.0.0.1"
 	}
